@@ -428,8 +428,9 @@ Item {
         }
     }
 
+    function refreshSessions() { root.client.send("session.list", {}, function(r) { if (r.ok) root.sessions = r.data || []; }); }
     function load() {
-        root.client.send("session.list", {}, function(r) { if (r.ok) root.sessions = r.data || []; });
+        root.refreshSessions();
         root.reload();
         root.client.send("providers.list", {}, function(r) { if (r.ok) root.providers = r.data || []; });
         if (root.tab === "providers") {
@@ -454,8 +455,7 @@ Item {
     property string error: ""   // the last failed request made from here, shown under the search field
     onProvModeChanged: { root.formEpoch++; if (root.provMode !== "form") { provKey.text = ""; root.testMessage = ""; root.testingProvider = false; } }
     onTabChanged: { root.error = ""; root.provMode = ""; root.narrowNotes = false; root.load(); }
-    // closing drops a typed key; opening reloads, since Meetings and Notes ready open it on the tab it already has (#146)
-    onVisibleChanged: { if (!visible) { root.provMode = ""; root.narrowNotes = false; } else root.load(); }
+    onVisibleChanged: { if (!visible) { root.provMode = ""; root.narrowNotes = false; } }   // closing drops a typed key
     onPromptModeChanged: root.loadPrompt()
     onPromptKindChanged: root.loadPrompt()
     Component.onCompleted: root.load()

@@ -136,7 +136,8 @@ Item {
 
     // Hooks for tests/shots.sh.
     function openModelPicker() { root.library = true; lib.tab = "settings"; }
-    function showLibrary(tab) { root.library = true; lib.tab = tab; }
+    // The same tab fires no onTabChanged, so Meetings and Notes ready > Open refresh the list themselves (#146).
+    function showLibrary(tab) { var same = lib.tab === tab; root.library = true; lib.tab = tab; if (same && tab === "restore") lib.refreshSessions(); }
     function recordHook(consent) { backend.startRecording(consent); }
     function candidateHook(what) { lib.candidateHook(what); }
     function voiceHook(what) {
