@@ -428,8 +428,9 @@ Item {
         }
     }
 
+    function refreshSessions() { root.client.send("session.list", {}, function(r) { if (r.ok) root.sessions = r.data || []; }); }
     function load() {
-        root.client.send("session.list", {}, function(r) { if (r.ok) root.sessions = r.data || []; });
+        root.refreshSessions();
         root.reload();
         root.client.send("providers.list", {}, function(r) { if (r.ok) root.providers = r.data || []; });
         if (root.tab === "providers") {

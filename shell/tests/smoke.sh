@@ -293,6 +293,11 @@ want = {
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if not str(d.get("openOutside", "")).startswith("this meeting"):
     bad.append(f"openOutside: want 'this meeting'..., got {d.get('openOutside')!r}")
+# #146: Open with the Library already on Restore refreshes the list just before it asks for the notes.
+dlog = [l.rstrip("\n") for l in open(sys.argv[2])]
+last = max(i for i, l in enumerate(dlog[:len(dlog) - dlog[::-1].index("test.action") - 1]) if l == "notes.get")
+if dlog[last - 1] != "session.list":
+    bad.append(f"Open on an open Library must refresh session.list first, got {dlog[last - 1]!r}")
 if not str(d.get("openListed", "")).startswith("Fake standup"):
     bad.append(f"openListed: want 'Fake standup'..., got {d.get('openListed')!r}")
 # Each notify-send call, argument by argument: the title only, Copy only for local == false, nothing for
@@ -368,6 +373,12 @@ if "record.stop reason=bar" not in log:
 pauses = [json.loads(l.split(" ", 2)[2]) for l in log if l.startswith("payload record.pause ")]
 if pauses != [{"on": True}, {"on": False}, {"on": True}]:
     bad.append(f"record.pause payloads: {pauses}")
+# #146: Meetings opens the Library on the Restore tab it already has; each open must still reload the list.
+def between(a, b):
+    i = log.index(a); j = log.index(b, i + 1)
+    return "session.list" in log[i:j]
+if not between("test.answer_done", "chat.ask_recent") or not between("chat.ask_recent", "chat.catch_up"):
+    bad.append("each Meetings must send session.list (#146)")
 for cmd in ("chat.catch_up", "chat.ask_recent", "bookmark.now"):
     if count("payload " + cmd) != 2:
         bad.append(f"{cmd}: want 2 requests, got {count('payload ' + cmd)}")
