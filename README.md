@@ -100,6 +100,21 @@ Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
 at most says **Paused**, **Mic off** or **Sys off**, that an answer is ready,
 or **Cloud** when chat or speech leaves this machine.
 
+When you stop:
+
+- **Notes ready.** A notification offers **Open** (the meeting's notes in
+  the Library) and **Copy summary**. A local-only interview gets no Copy
+  summary.
+- **Not a meeting?** A session with no call app and no calendar event
+  during it, and fewer than 10 lines or under 2 minutes, gets "‹title›
+  looks like it wasn't a meeting" with **Discard** and **Keep**. Nothing is
+  deleted unless you choose Discard; the Library shows the same offer on
+  the notes. Interviews are never offered. A session with fewer than 3
+  lines keeps its "Session · HH:MM" name instead of getting an AI title.
+
+**Copy** sits under each answer, on each transcript line and on the notes.
+While recording, the screen does not blank or lock for idle.
+
 ## Modes
 
 Pick one from the mode menu in the header.
@@ -124,6 +139,21 @@ sync"); choose or create one before you record.
   meeting, a callout offers Discussed, Done or Not related (at most one every
   three minutes).
 - **Search:** recaps are searchable together with titles and transcripts.
+- **Fewer, cleaner items.** When you stop, items that say the same thing
+  are merged, an action that only restates a decision folds into it, and
+  actions nobody took on go under a collapsed **Mentioned (n)** row (also
+  in the export). A due phrase that resolves gets its date, as
+  `2026-12-10 (next Wednesday)`. Nothing is deleted.
+- **Names spelled one way.** Each meeting has a glossary: the calendar
+  invite's attendees (through `gog`), the selected profile's terms and
+  your transcript corrections. The notes and items prompts get it, and
+  owners are written in its spelling. The transcript itself is not
+  changed. Online speech engines get it as a hint; Parakeet does not.
+- **Series from the calendar.** A recurring calendar meeting with no
+  series shows **Make series "‹name›"** (or **Join "‹name›"**) on its
+  notes, with "Also add N earlier meetings" from the last 90 days. Later
+  occurrences then join the series by themselves when they start, which
+  brings in Last time and the open items.
 
 ### Interviews you run
 
@@ -313,6 +343,10 @@ written again whenever its notes are regenerated:
   The files are readable by you only, but if the folder syncs, they sync.
   Interviews are exported too (`local_only: true` in the frontmatter marks
   a local-only one). Voice data, keys and settings are never exported.
+- The frontmatter carries `attendees` (as `[[Name]]` links, from the
+  calendar invite), `series` (`[[Series name]]`) and `tags` (`meetingai`,
+  the mode and a series slug), so Obsidian links meetings to people and
+  series. Interviews keep `candidate` and never list attendees.
 
 ### Automatic screenshots
 
@@ -353,6 +387,9 @@ Catch-up and ask open the overlay at the answer. The catch-up window is
 `settings.catchUpMinutes` (1 to 60). Each key runs
 `omarchy-shell meetingai <catchUp|askRecent|bookmark|meetings|pause>`, and
 any key can be set to null under `keybindings`.
+
+`layerRules.blur` and `layerRules.noAnimation` (both off by default) add
+Hyprland layer rules for the overlay to the same generated binds file.
 
 Inside the overlay: `1`, `2`, `3` send a suggestion; `Escape` closes a
 dialog, then a drawer, then the overlay; everything is reachable with `Tab`.
