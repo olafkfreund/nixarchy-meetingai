@@ -454,7 +454,8 @@ Item {
     property string error: ""   // the last failed request made from here, shown under the search field
     onProvModeChanged: { root.formEpoch++; if (root.provMode !== "form") { provKey.text = ""; root.testMessage = ""; root.testingProvider = false; } }
     onTabChanged: { root.error = ""; root.provMode = ""; root.narrowNotes = false; root.load(); }
-    onVisibleChanged: { if (!visible) { root.provMode = ""; root.narrowNotes = false; } }   // closing drops a typed key
+    // closing drops a typed key; opening reloads, since Meetings and Notes ready open it on the tab it already has (#146)
+    onVisibleChanged: { if (!visible) { root.provMode = ""; root.narrowNotes = false; } else root.load(); }
     onPromptModeChanged: root.loadPrompt()
     onPromptKindChanged: root.loadPrompt()
     Component.onCompleted: root.load()

@@ -368,6 +368,9 @@ if "record.stop reason=bar" not in log:
 pauses = [json.loads(l.split(" ", 2)[2]) for l in log if l.startswith("payload record.pause ")]
 if pauses != [{"on": True}, {"on": False}, {"on": True}]:
     bad.append(f"record.pause payloads: {pauses}")
+# #146: each Meetings opens the Library already on Restore; each of the 2 opens must reload the list
+if count("session.list") < 2:
+    bad.append(f"Meetings must reload the Library's list each time it opens: {count('session.list')} session.list")
 for cmd in ("chat.catch_up", "chat.ask_recent", "bookmark.now"):
     if count("payload " + cmd) != 2:
         bad.append(f"{cmd}: want 2 requests, got {count('payload ' + cmd)}")
