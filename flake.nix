@@ -433,6 +433,8 @@
               && has "blur = true" both
               && has ''namespace = "^nixarchy-meetingai$"'' both
               && !(has "no_screen_share" both)
+              && !(has "no_screen_share" noAnim)
+              && !(has "no_screen_share" blur)
               && has "no_screen_share = true" hidden
               && !(has "blur" hidden)
               && !(has "no_anim" hidden)
