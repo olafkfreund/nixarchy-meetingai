@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 144
 intent: intent/2026-12-07-144-hide-from-screen-share.md
 ---
