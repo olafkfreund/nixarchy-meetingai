@@ -13,6 +13,7 @@
   grim,
   slurp,
   libnotify,
+  jq,
 }:
 
 rustPlatform.buildRustPackage {
@@ -67,6 +68,14 @@ rustPlatform.buildRustPackage {
           libnotify
         ]
       }
+    install -Dm755 packaging/nixarchy-meetingai-menu $out/bin/nixarchy-meetingai-menu
+    wrapProgram $out/bin/nixarchy-meetingai-menu \
+      --prefix PATH : ${
+        lib.makeBinPath [
+          jq
+          libnotify
+        ]
+      }:$out/bin
   '';
 
   meta = {
