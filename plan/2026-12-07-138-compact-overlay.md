@@ -16,6 +16,9 @@ files:
   - src/core/models/settings.rs
   - src/daemon/session.rs
   - shell/Overlay.qml
+  - shell/Header.qml
+  - shell/tests/keys.sh
+  - shell/tests/harness-keys.qml
   - shell/Library.qml
   - shell/Service.qml
   - shell/tests/fake-daemon.py
@@ -67,100 +70,154 @@ dependencies: []
 
 ## Steps
 
-1. **Settings** in `src/core/models/settings.rs`:
-   - fields after `overlay_h` in `Settings` (line 180+): `compact_x`,
-     `compact_y`, `compact_w` and `compact_h` (`i32`, default -1), and
-     `overlay_compact` (`bool`, default false);
-   - load: `int("compact_*")` and `flag("overlay_compact", …)` (~line
-     429);
-   - pairs: add them beside `overlay_*` (~line 516), with `.max(-1)` on
-     the ints;
-   - update the "Writes all 39 setting keys" doc count;
-   - extend `overlay_geometry_defaults_to_minus_one_and_round_trips`
-     (line 552) to the compact keys and `overlay_compact`.
-   - `src/daemon/session.rs:147`: `NUMERIC_SETTINGS` gains the four
-     `compact_*` keys (array length 12). `settings.set` accepts them
-     because `settings_map` is built from the same pairs.
+1. **Settings.**
+   - `src/core/models/settings.rs`:
+     - after `overlay_h` in `Settings` (line 180+), add `compact_x`,
+       `compact_y`, `compact_w` and `compact_h` (`i32`, default -1) and
+       `overlay_compact` (`bool`, default false);
+     - load: `int("compact_*")` and `flag("overlay_compact", …)` (~line
+       429);
+     - `pairs()` (line 436): array length 41 → 46, the new pairs beside
+       `overlay_*`, with `.max(-1)` on the ints;
+     - the "Writes all 39 setting keys" doc becomes the real count;
+     - the exhaustive literal in
+       `non_default_settings_round_trip_through_database` (line 624) sets
+       non-default compact values and `overlay_compact: true`;
+     - `overlay_geometry_defaults_to_minus_one_and_round_trips` (line
+       552) covers the compact keys.
+   - `src/daemon/session.rs:147`: the four `compact_*` keys join
+     `NUMERIC_SETTINGS` (length 12). `overlay_compact` is not added: it
+     stays a JSON boolean. `settings.set` accepts all five because
+     `settings_map` is built from `pairs()` (`session.rs:6812`, `:6867`).
+   - `session.rs` daemon test at ~line 9273, after the `overlay_w`
+     assertions:
+     - `settings.get` returns `compact_w == -1` (a JSON number) and
+       `overlay_compact == false` (a JSON bool);
+     - after `settings.set compact_w 420` and `overlay_compact true`,
+       they read back as `420` and `true`, with those JSON types.
 
-   → verify by `cargo test settings`; then `cargo test` and `cargo clippy -- -D warnings`.
-   Red: before the change, the extended test fails to compile or fails.
-   Traps: keep `overlay_compact` out of `NUMERIC_SETTINGS`.
-2. **Compact view** in `shell/Overlay.qml`:
-   - `readonly property bool compact: backend.settings.overlay_compact === true || backend.settings.overlay_compact === "true"`,
-     set through a `setCompact(on)` function that calls
-     `backend.setSetting("overlay_compact", on)`;
-   - the `geom` block (lines 81-91) picks the key prefix (`compact_` or
-     `overlay_`), the default size and the minimums from `compact`. The
-     compact default x is `winW - w - edgeGap` and y is `edgeGap`;
-   - `saveGeom` and `resetGeom` (lines 109-113) use the active prefix;
-   - the `PanelWindow` (line 286):
-     - `keyboardFocus: root.compact ? WlrKeyboardFocus.None : WlrKeyboardFocus.OnDemand`;
-     - `mask: Region { item: (backend.recording || root.compact) ? card : full }`;
-     - the scrim and the click-outside `MouseArea` are disabled when
-       `compact`;
-   - inside `card`: when `compact`, show a compact header row
-     (`objectName: "compactHeader"`, a drag area through the same
-     `beginGrab` and `dragTo`, then expand and close `IconButton`s) and
-     the `NowCard` filling the rest, or the empty-state `UiText`. The
-     full layout's items get `visible: !root.compact`;
-   - full header: a compact `IconButton` (`objectName: "compactButton"`)
-     and a `Shortcut { sequence: "Ctrl+."; enabled: !root.compact }`;
-   - `open()` (line 123): the `library`, `meeting` and model-picker paths
-     call `setCompact(false)` first;
-   - `shell/Library.qml:446`: also filter keys starting with `compact_`.
+   → verify with `cargo test settings`, `cargo test` and
+   `cargo clippy -- -D warnings`. Red: the daemon assertion fails while
+   `compact_w` is missing from `NUMERIC_SETTINGS`.
+2. **Compact view** in `shell/Overlay.qml` and `shell/Header.qml`.
+   - `Overlay.qml`:
+     - `readonly property bool compact: backend.settings.overlay_compact === true`;
+       `setCompact(on)` calls `backend.setSetting("overlay_compact", on)`;
+       `toggleCompact()` is `setCompact(!compact)`;
+     - `geom` (lines 81-91) takes the key prefix (`compact_` or
+       `overlay_`), the default size and the minimums from `compact`. In
+       compact the default is about 420×220 (`Style.space`) at x =
+       `winW - w - edgeGap`, y = `edgeGap`, with a minimum of about
+       300×140;
+     - `endGrab()` (line 105) and `resetGeom()` (line 113) write all four
+       keys of the active prefix only;
+     - the `PanelWindow` (line 286):
+       - `keyboardFocus: root.compact ? WlrKeyboardFocus.None : WlrKeyboardFocus.OnDemand`;
+       - `mask: Region { item: (backend.recording || root.compact) ? card : full }`;
+       - the scrim `Rectangle` and the click-outside `MouseArea` (lines
+         300-302) get `&& !root.compact`;
+     - inside `card`, when compact:
+       - a compact header (`objectName: "compactHeader"`) with the same
+         `MouseArea` as `Header.qml:49-56`: press, move, release
+         (`endGrab`), double-click (`resetGeom`), then `IconButton`s
+         `expandButton` (→ `setCompact(false)`) and `compactClose`
+         (→ `close()`);
+       - the existing `NowCard` (line 585) filling the rest, or a
+         `UiText` (`objectName: "compactEmpty"`) saying "Listening…" or
+         "No answer yet";
+       - every full-layout item gets `visible: !root.compact`; the
+         NowCard is reparented or bound so it shows in both views;
+     - full view: `Shortcut { sequence: "Ctrl+."; enabled: root.opened && !root.compact; onActivated: root.setCompact(true) }`;
+     - `open()` (line 123):
+       - read `wasOpen = root.opened` before setting it;
+       - `p.compact === true`: `setCompact(wasOpen ? !root.compact : true)`
+         (the global key toggles an open overlay and opens a closed one
+         in compact);
+       - `p.library`, `p.meeting` and `openModelPicker()` (line 138) call
+         `setCompact(false)` first;
+       - `p.view === "answer"` keeps the current view;
+       - `composer.focusInput()` (line 132) and `onLibraryChanged` (line
+         28) skip it when compact.
+   - `Header.qml`: a `compactButton` `IconButton` in `hdrRight` before
+     `settings` (line 128), with a signal `compactClicked` that the
+     overlay connects to `setCompact(true)`.
+   - `shell/Library.qml:446`: also hide keys starting with `compact_`.
 
-   → verify with `nix develop .#shell -c bash shell/tests/lint.sh`, plus
-   step 4's smoke.
-   Traps: the composer must not get focus in compact (`Qt.callLater`
-   focusInput in `open()` and `onLibraryChanged` is skipped there). If
-   `keyboardFocus` does not apply live while mapped, toggle
-   `win.visible` around the change, and record it under Deviations.
-3. **IPC and bind:**
-   - `shell/Service.qml`:
-     - `function compact()`: if the overlay is closed, summon it with
-       `{"compact":true}`; otherwise call the overlay's toggle;
-     - `IpcHandler` gains `function compact(): string`;
-   - `Overlay.qml`'s `open()` handles `p.compact === true` with
-     `setCompact(true)`, and exposes `toggleCompact()` for the service,
-     the way `catchUp` reaches it;
+   → verify with `nix develop .#shell -c bash shell/tests/lint.sh` and
+   step 4.
+   Traps: if `keyboardFocus` does not apply live while mapped, toggle
+   `win.visible` around the change and record it under Deviations.
+3. **IPC and bind.**
+   - `shell/Service.qml`: `function compact()` is
+     `root.shell.summon("nixarchy.meetingai", "{\"compact\":true}")`, the
+     same bridge as `meetings()` (line 289). `IpcHandler` gains
+     `function compact(): string { root.compact(); return "ok"; }`. The
+     toggle-or-open logic is in `Overlay.open()` (step 2), which sees
+     whether it was already open.
    - `nix/hm-module.nix`:
-     - `defaultKeybindings.compact = "SUPER + ALT + SHIFT + W"`;
-     - the `keys.compact` entry is
-       `[ "Meeting AI: compact view" "omarchy-shell meetingai compact" ]`;
-     - the option description lists `compact`;
-   - `flake.nix` `hm-binds`: add `[ "W" "compact" ]` and update the
-     message ("six").
+     - `defaultKeybindings.compact = "SUPER + ALT + SHIFT + W"` (line
+       93);
+     - `keys.compact = [ "Meeting AI: compact view" "omarchy-shell meetingai compact" ]`
+       (line 108);
+     - the option description lists `compact` (line 376).
+   - `flake.nix` `hm-binds` (line 299):
+     - insert `[ "W" "compact" ]` **before** `[ "H" "pause" ]`, so
+       `lib.init` still drops only `pause` for the `noPause` case;
+     - rename `five` to `binds6` and fix the message.
 
    → verify with
    `nix build .#checks.x86_64-linux.hm-binds .#checks.x86_64-linux.shell`.
-   Traps: check how `meetings()` reaches the overlay (`root.shell.summon`
-   with a payload) and reuse that path; no new socket command.
-4. **Tests:**
-   - `shell/tests/fake-daemon.py`: `settings.get` includes the five new
-     keys (-1 and false), and `settings.set` stores them.
-   - `shell/tests/smoke.sh`, with a new block in the desktop harness
-     (`harness-desktop.qml`) or a new case:
-     1. after `toggleCompact()`, `compactHeader` is visible, and the
-        composer, transcript and Library are not;
-     2. the IPC `compact` on a closed overlay opens it in compact;
-     3. `open('{"meeting":"m1"}')` from compact lands in full with the
-        Library at m1;
-     4. a drag in compact sends `settings.set` for `compact_x` and
-        `compact_y`, not `overlay_*`.
-   - `shell/tests/live-shots.sh` and `ci.sh`: a `compact` scenario (the
-     live fixture with compact on) at 100% and 150%, with geometry checks
-     showing that nothing clips at the default size.
+4. **Tests.**
+   - `shell/tests/fake-daemon.py`:
+     - `settings.get` includes the five keys (ints -1, bool false), and
+       `settings.set` stores them with their JSON types;
+     - `--compact` counts as live (line 81) and starts with
+       `overlay_compact: true` and a streamed answer.
+   - `shell/tests/harness-desktop.qml` (the streamed-answer and copy probe
+     at line 68), new phases run after the existing ones:
+     1. `toggleCompact()`: `compactHeader` and the `NowCard` are
+        visible and hold the streamed answer's text, and `copyAnswer`
+        copies it. The composer, transcript, Library and `compactButton`
+        are not visible, and the composer has no `activeFocus`.
+     2. While idle (not recording), the window mask item is `card`,
+        so a click outside the card does not close the overlay.
+     3. Closed, then `open('{"compact":true}')`: opens in compact. The
+        same payload again goes to full, and once more back to compact
+        (the IPC verb's path).
+     4. `open('{"meeting":"m1"}')` from compact lands in full with the
+        Library at m1. `openModelPicker()` from compact lands in full.
+        `open('{"view":"answer"}')` keeps compact.
+     5. Geometry:
+        - in compact, a drag and a resize send all four `compact_*`
+          values and no `overlay_*`;
+        - in full, distinct values send the four `overlay_*` values;
+        - switching back restores each view's own rectangle;
+        - double-clicking `compactHeader` resets only the `compact_*`
+          keys (to -1).
+   - `shell/tests/smoke.sh`: assert these phases from the harness output
+     (`out.*` keys), and check the log for the `settings.set` payloads
+     of phase 5.
+   - `shell/tests/keys.sh` and `harness-keys.qml`:
+     - `compactButton` joins the required Tab stops (line 37);
+     - `Ctrl+.` in full sets compact, and in compact the harness
+       confirms the composer cannot take focus.
+   - `shell/tests/live-shots.sh`:
+     - scenario `compact` maps to the live harness and passes
+       `--compact`;
+     - the crop function (line 50) uses the compact rectangle in this
+       scenario: top right, 420×220 at `edgeGap`;
+     - the geometry check (line 185) runs. `ci.sh` adds `compact` to the
+       scenario list, which already runs at 100% and 150% with
+       `MEETINGAI_GEOMETRY=1`.
+     - The shot must contain the answer text (`GEO` dump) and sit at the
+       expected top-right position at both scales.
 
-   → verify:
-
-   ```bash
-   nix develop .#shell -c bash shell/tests/smoke.sh
-   SCENARIO=compact bash shell/tests/live-shots.sh <out>
-   ```
-
-   Red: case 1 fails before step 2.
-5. **README:** the compact view under the overlay section, and the new
-   key in the keys table. Regenerate the options block with
+   → verify with `nix develop .#shell -c bash shell/tests/ci.sh` (lint,
+   smoke, keys, every shot with geometry). Red: phase 1 fails before
+   step 2.
+5. **README:** the compact view under the overlay section, and
+   `SUPER + ALT + SHIFT + W` in the keys table (`README.md` `###
+   Keybindings`, ~line 370). Regenerate the options block with
    `nix build .#docs` and paste it between the markers.
 
    → verify with `nix flake check`.
@@ -198,3 +255,12 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 7 findings
+- codex r1 F1 the IPC path cited `catchUp` (a daemon call), not the summon bridge; open/closed toggling is untested past the first step => fixed (step 3 uses summon like `meetings()`; step 2 `open()` reads `wasOpen`; step 4 phase 3 goes closed→compact→full→compact)
+- codex r1 F2 a header-only compact view would pass; no Now card, focus or idle-mask check => fixed (step 4 phases 1-2 use the streamed-answer and copy probe, composer `activeFocus` and the idle mask)
+- codex r1 F3 only x/y checked on drag, so a resize or reset could hit the full view's keys; the save function is `endGrab()` => fixed (step 2 names `endGrab`/`resetGeom` and the header MouseArea handlers; step 4 phase 5 checks all four keys in both views and the reset)
+- codex r1 F4 shots assume a centred 900×760 crop, the geometry check needs MEETINGAI_GEOMETRY, and `--compact` is not a live fixture => fixed (step 4: crop, live mapping, ci.sh at both scales with geometry)
+- codex r1 F5 the header controls are in `Header.qml`, keys.sh needs the new stop, and `openModelPicker()` is a separate entry point => fixed (files list; step 2 Header.qml and `openModelPicker`; step 4 keys checks)
+- codex r1 F6 the Rust model test can't catch a missing `NUMERIC_SETTINGS` entry; the array length and the exhaustive literal were unnamed => fixed (step 1 daemon JSON-type test, length 41→46, literal at line 624)
+- codex r1 F7 appending `compact` after `pause` breaks `lib.init five` => fixed (step 3 inserts it before `pause`)
