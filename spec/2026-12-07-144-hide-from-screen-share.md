@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 144
 intent: intent/2026-12-07-144-hide-from-screen-share.md
 ---
@@ -8,53 +8,51 @@ intent: intent/2026-12-07-144-hide-from-screen-share.md
 
 ## Design
 
-**Measure first, then build or close.** The code is only written if a
-live check shows Hyprland honours `no_screen_share` on a layer surface.
+### What the live check found (2026-12-07, Hyprland 0.57.0)
 
-### 1. Live check on p620
+`hyprctl eval 'hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, no_screen_share = true })'`
+was accepted. A `grim` capture with the overlay open then showed the
+**whole monitor the overlay was on (DP-1) black**, and the other monitor
+intact. After `hyprctl reload` the overlay showed again.
 
-1. Announce on the agent bus (the check changes Hyprland's live rules).
-2. Open the overlay (`omarchy-shell meetingai show`).
-3. Add the rule at runtime:
-   `hyprctl eval 'hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, no_screen_share = true })'`.
-   Record the reply. An error such as an unknown field is a result in
-   itself: it means "not supported for layers".
-4. Capture the screen two ways, with the overlay open:
-   - `grim` of the whole output (wlr-screencopy, the path screenshot
-     tools and many recorders use);
-   - a browser screen share of the whole screen through
-     xdg-desktop-portal-hyprland, the path calls use. Concretely: a
-     `getDisplayMedia` test page in Chromium, with a frame of the shared
-     stream saved to a file.
-5. Remove the test rule with `hyprctl reload` and check the overlay is
-   visible in a `grim` capture again.
+The rule hides the entire layer surface, not just the card. The full
+overlay's surface fills its monitor (2560×1440): it needs that size for
+the dimmed background and for click-outside-to-close. So in the full
+view the rule blanks the whole monitor, which fails the original "rest
+of the screen intact" test. The owner chose to tie the feature to the
+compact view (#138).
 
-Result **hidden in both** (the overlay's area is blacked out or missing,
-the rest of the screen is intact): build step 2. Result **visible in
-either path**: skip step 2 and close as in step 3.
+### The option, tied to the compact view
 
-### 2. If it works: the option
-
-- `nix/hm-module.nix`, beside `layerRules.noAnimation` and
-  `layerRules.blur`:
-  `noScreenShare = lib.mkEnableOption "hide the overlay from screen shares and screenshots (a Hyprland layer rule in …)";`
-  Off by default.
-- The same file's `meetingai-binds.lua` text gains, when on:
-  `hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, no_screen_share = true })`.
-- `flake.nix`'s `hm-layer-rules` check gains: no `no_screen_share` by
-  default; present with the option on; absent from the noAnimation-only
-  and blur-only outputs.
-- README: the option under the keybindings and layer-rules note, saying
-  it also hides the overlay from your own screenshots.
-- The compact view (#138) uses the same layer, so the rule covers it.
-
-### 3. If it does not work
-
-- Add a short `docs/eval/2026-12-screen-share-layer.md`: the Hyprland
-  version, the commands, what each capture showed.
-- README: one line saying the overlay is visible in screen shares; close
-  the overlay (`SUPER + ALT + M`) or share a single window instead.
-- Close #144 with a link to that document.
+- **#138 makes the compact view's layer surface only as big as its
+  card.** The compact view has no dimmed background and no
+  click-outside, so it doesn't need the full-screen surface. This is an
+  amendment to #138's plan; it needs no change to #138's spec, which
+  already has only the card taking input in compact.
+- **`layerRules.noScreenShare`**, off by default, next to
+  `noAnimation` and `blur` in `nix/hm-module.nix`. It writes
+  `hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, no_screen_share = true })`
+  into `meetingai-binds.lua`.
+- With it on:
+  - **compact view:** only the card is hidden from shares and
+    screenshots;
+  - **full view:** the monitor the overlay is on shows black in shares
+    and screenshots for as long as it is open. Hyprland matches layer
+    rules by namespace only, and both views share one.
+  - The option text and the README say both plainly: use the compact
+    view while presenting.
+- `flake.nix`'s `hm-layer-rules` check: `no_screen_share` is absent by
+  default and from the noAnimation-only and blur-only outputs, and
+  present with the option on.
+- **Order:** #144 merges after #138, and is checked on p620 after both
+  deploy:
+  - with the option on and compact open: a `grim` capture and a browser
+    screen share (Chromium `getDisplayMedia`) of the whole screen show
+    the card's area hidden, and the rest of that monitor intact;
+  - with the full view open: that monitor is black, as documented.
+- The eval result goes in `docs/eval/2026-12-screen-share-layer.md`:
+  the version, the command, what each capture showed. No screenshots
+  with meeting content are committed.
 
 ## Alternatives rejected
 
@@ -66,23 +64,38 @@ either path**: skip step 2 and close as in step 3.
   user loses their own screenshots of the overlay.
 - **A window rule.** The overlay is a layer surface, not a window, so a
   window rule never matches it.
+- **Record and close** (the spec's earlier not-working branch). The owner
+  chose to tie the option to the compact view instead.
+- **A card-sized surface in the full view too.** The dimmed background
+  and click-outside-to-close would need reworking, which is the biggest
+  change for the least gain.
+- **A second namespace for compact, so the rule matches only compact.**
+  #138 rejected a second layer surface: every rule would be written
+  twice, and the two views' state would be split.
 
 ## Risks
 
-- p620's desktop only. The runtime rule lasts until `hyprctl reload`. A
-  failed eval changes nothing.
-- Hyprland may hide the layer from the portal share but not from `grim`,
-  or the other way round. The check records both. Only "hidden in both"
-  counts as works, so the option never claims more than it does.
-- A future Hyprland may rename the field. The flake check only proves the
-  line is written. The README names the Hyprland version that was
-  checked.
+- p620's desktop only.
+- **Full view blanks its monitor with the option on.** That is
+  documented and opt-in, but a user who forgets can show the other side
+  a black monitor. The option text says so.
+- **Portal and `grim` may differ.** Hyprland might hide the layer from
+  the portal share but not from `grim`, or the other way round. The
+  post-deploy check records both. If the browser share still shows the
+  compact card, the option text names what it does hide, or the option
+  is withdrawn before #144 is closed.
+- **Resizing a mapped layer surface.** #138 must show that moving and
+  resizing a card-sized surface works on Quickshell; that is #138's risk.
+- **A future Hyprland may rename the field.** The flake check only
+  proves the line is written. The README names the Hyprland version
+  that was checked.
 
 ## Verification
 
-- Step 1's captures, saved under the scratchpad and described in the PR
-  (and in the eval doc if it fails). No meeting content in them: the
-  overlay is shown with an empty session.
-- If built: `nix flake check` (`hm-layer-rules`) passes; on p620 with
-  the option on, after deploy, a `grim` capture with the overlay open does
-  not show it.
+- `nix flake check` passes (`hm-layer-rules`, the README options
+  check).
+- On p620, after #138 and #144 deploy with the option on:
+  - compact open: a `grim` capture and a browser screen share hide the
+    card's area only;
+  - full open: the monitor is black, as documented;
+  - option off (`hyprctl reload` after unsetting it): everything shows.
