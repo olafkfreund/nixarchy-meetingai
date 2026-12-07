@@ -367,6 +367,16 @@ The Library lists a meeting's screenshots beside its notes, where you can previe
 - **Images are full resolution.** On a 2560×1440 screen we measured about 0.6 MB each, so a full 60 is about 40 MB in the database, or about 90 MB for an area across two monitors. Busy or video-heavy frames may be larger.
 - **Exports are plain files** named `auto-NN`, and the export folder may sync elsewhere. Deleting a screenshot also removes the app's file from the meeting's export folder. Files you changed, or copied under another name, stay. With automatic export off, or if you've since changed the export folder, the notes there keep its caption, and the app tells you. Copies already synced elsewhere are not removed.
 
+### Find a meeting from the Omarchy menu
+
+`nixarchy-meetingai-menu` lists your recent meetings (up to 40, newest first) in the Omarchy menu's picker. Typing filters them by title and date; full-text search across notes and transcripts stays in the Library. Local-only interviews never appear. Picking one opens its notes in the overlay.
+
+Add it as a row in the Omarchy menu with nixarchy's NixOS option, which leaves your own `~/.config/omarchy/extensions/omarchy-menu.jsonc` alone:
+
+```nix
+programs.nixarchy.menu.extraEntries.meetings = { icon = "󰍩"; label = "Meetings"; description = "Find a past meeting"; action = "nixarchy-meetingai-menu"; };
+```
+
 ### Keybindings
 
 | Action | Key |
