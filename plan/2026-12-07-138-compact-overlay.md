@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 138
 spec: spec/2026-12-07-138-compact-overlay.md
 tiers:
