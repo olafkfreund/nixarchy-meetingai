@@ -102,6 +102,7 @@ let
     bookmark = "SUPER + ALT + SHIFT + K";
     meetings = "SUPER + ALT + SHIFT + L";
     pause = "SUPER + ALT + SHIFT + H";
+    compact = "SUPER + ALT + SHIFT + W";
   };
 
   # option name -> [ description command ]
@@ -145,6 +146,10 @@ let
     meetings = [
       "Meeting AI: past meetings"
       "omarchy-shell meetingai meetings"
+    ];
+    compact = [
+      "Meeting AI: compact view"
+      "omarchy-shell meetingai compact"
     ];
     pause = [
       "Meeting AI: pause or resume recording"
@@ -376,7 +381,8 @@ in
         Hyprland keys, written to {file}`~/.config/hypr/meetingai-binds.lua`:
         overlay, record, stop, mic, system, screenshot, catchup (catch me up on
         the last minutes), ask (about what was just said), bookmark (this
-        moment), meetings (past meetings) and pause (pause or resume).
+        moment), meetings (past meetings), pause (pause or resume) and compact
+        (switch between the compact answer view and the full overlay).
         Load it from bindings.lua with `pcall(require, "hypr.meetingai-binds")`;
         activation prints that line once when bindings.lua lacks it.
         Set an entry to null to drop it.

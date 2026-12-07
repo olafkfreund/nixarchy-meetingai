@@ -327,19 +327,21 @@
                   lib.hasInfix ''o.bind("SUPER + ALT + SHIFT + ${key}",'' l
                   && lib.hasSuffix ''"omarchy-shell meetingai ${fn}")'' l
                 ) (lib.splitString "\n" text);
-              five = [
+              # pause last: noPause drops it, and lib.init leaves the rest.
+              six = [
                 [ "U" "catchUp" ]
                 [ "Q" "askRecent" ]
                 [ "K" "bookmark" ]
                 [ "L" "meetings" ]
+                [ "W" "compact" ]
                 [ "H" "pause" ]
               ];
             in
             assertThat "hm-binds" (
-              lib.all (k: has binds (builtins.elemAt k 0) (builtins.elemAt k 1)) five
+              lib.all (k: has binds (builtins.elemAt k 0) (builtins.elemAt k 1)) six
               && !(lib.hasInfix "meetingai pause" noPause)
-              && lib.all (k: has noPause (builtins.elemAt k 0) (builtins.elemAt k 1)) (lib.init five)
-            ) "meetingai-binds.lua must hold the five key-command binds, and a null key must drop only its bind";
+              && lib.all (k: has noPause (builtins.elemAt k 0) (builtins.elemAt k 1)) (lib.init six)
+            ) "meetingai-binds.lua must hold the six key-command binds, and a null key must drop only its bind";
           hm-echo-cancel = assertThat "hm-echo-cancel" (
             minimal.xdg.configFile ? ${echoFile}
             && !(echoOff.xdg.configFile ? ${echoFile})

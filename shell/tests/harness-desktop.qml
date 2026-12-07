@@ -6,7 +6,8 @@ import Quickshell
 // casts, Open for a meeting outside the list and for a listed one, a single-action offer (keep), and idle
 // inhibit on its own surface while recording, with the overlay closed and no bar.
 // The fake (--desktop) streams one plain line, one shortened line and an answer with no answer.done.
-// Phases are 400 ms apart.
+// Then the compact view (#138): the key on a closed overlay, toggling, payloads that force full, and
+// each view's geometry. Phases are 400 ms apart.
 ShellRoot {
     id: root
     property int phase: 0
@@ -131,7 +132,62 @@ ShellRoot {
                 tc.send("test.recording", { on: false });
             } else if (root.phase === 58) {
                 root.out.inhibitOffAfterStop = !svc.inhibitSurface.visible && !svc.idleInhibitor.enabled;
-                root.out.summoned = root.summoned;
+                root.out.summoned = root.summoned.slice();   // the compact phases summon too
+                svc.compact();   // #138: the global key on a closed overlay opens it in compact
+            } else if (root.phase === 59) {
+                var d = overlay.compactDump(), now = root.find(card, "compactNow"), scr = Quickshell.screens[0];
+                b = now ? root.find(now, "copyAnswer") : null;
+                root.click(b);
+                root.out.compactOpen = { compact: d.compact, opened: d.opened, header: !!root.find(card, "compactHeader"), answer: !!now && root.texts(now).indexOf("Ship it") >= 0,
+                    copied: !!b && root.clip() === "Ship it **Thursday**.", hidden: ["quick", "compactButton", "rowMore", "settings", "meetingLanguage"].filter(function(n) { return !!root.find(card, n); }) };
+                root.out.compactSurface = { anchors: d.anchors, sizeIsCard: d.winSize[0] === d.geom.w && d.winSize[1] === d.geom.h, margins: d.margins[0] === d.geom.x && d.margins[1] === d.geom.y,
+                    screen: d.screen[0] === scr.width && d.screen[1] === scr.height, noFocus: d.noFocus, maskIsCard: d.maskIsCard, scrim: d.scrim,
+                    topRight: d.geom.y > 0 && d.geom.y < scr.height / 4 && d.geom.x > scr.width / 2 && d.geom.x + d.geom.w < scr.width };
+                svc.compact();   // open: to full
+            } else if (root.phase === 60) {
+                var f = overlay.compactDump(), fs = Quickshell.screens[0];
+                root.out.toggleFull = { compact: f.compact, anchors: f.anchors, fillsScreen: f.winSize[0] === fs.width && f.winSize[1] === fs.height, focus: !f.noFocus, scrim: f.scrim, button: !!root.find(card, "compactButton") };
+                svc.compact();   // and back to compact
+            } else if (root.phase === 61) {
+                root.out.toggleBack = overlay.compactDump().compact;
+                overlay.open('{"view":"answer"}');
+                root.out.answerKeeps = overlay.compactDump().compact;
+                overlay.open('{"meeting":"1"}');
+            } else if (root.phase === 62) {   // the requested meeting, in the full view
+                root.out.meetingFull = !overlay.compactDump().compact && overlay.compactDump().library && root.texts(root.find(card, "notesTitle")).trim() === root.out.openListed;
+                overlay.setCompact(true);
+                overlay.openModelPicker();
+                root.out.pickerFull = !overlay.compactDump().compact;
+                overlay.library = false;
+                overlay.setCompact(true);
+            } else if (root.phase === 63) {   // compact geometry: a move (-40, +40), then a resize (+30 down), saved to compact_* only
+                var before = overlay.compactDump();
+                root.out.geomStart = { compact: before.compactKeys, overlay: before.overlayKeys, geom: [before.geom.x, before.geom.y, before.geom.w, before.geom.h] };
+                // The card-sized window moves with the drag, so the pointer, still on the same screen spot,
+                // reports window coordinates shifted by the move; the card must stay where it went.
+                overlay.beginGrab(500, 500); overlay.dragTo("m", 460, 540); overlay.dragTo("m", 500, 500); overlay.endGrab();
+                overlay.beginGrab(500, 500); overlay.dragTo("b", 500, 530); overlay.endGrab();
+            } else if (root.phase === 64) {
+                var c = overlay.compactDump();
+                root.out.geomCompact = { compact: c.compactKeys, overlay: c.overlayKeys, geom: [c.geom.x, c.geom.y, c.geom.w, c.geom.h] };
+                overlay.setCompact(false);
+            } else if (root.phase === 65) {   // full geometry: a move (-30, -20), then a resize (+60 right)
+                var fb = overlay.compactDump();
+                root.out.fullStart = [fb.geom.x, fb.geom.y, fb.geom.w, fb.geom.h];
+                overlay.beginGrab(500, 500); overlay.dragTo("m", 470, 480); overlay.endGrab();
+                overlay.beginGrab(500, 500); overlay.dragTo("r", 560, 500); overlay.endGrab();
+            } else if (root.phase === 66) {
+                var g = overlay.compactDump();
+                root.out.geomFull = { compact: g.compactKeys, overlay: g.overlayKeys };
+                overlay.setCompact(true);
+            } else if (root.phase === 67) {
+                var r = overlay.compactDump(), hdr = root.find(card, "compactHeader");
+                root.out.geomRestored = [r.geom.x, r.geom.y, r.geom.w, r.geom.h];
+                if (hdr) hdr.children[0].doubleClicked(null);   // the compact header's double-click resets
+            } else if (root.phase === 68) {
+                var z = overlay.compactDump();
+                root.out.geomReset = { compact: z.compactKeys, overlay: z.overlayKeys };
+                root.out.summonedAll = root.summoned;
                 console.log("DESKTOP " + JSON.stringify(root.out));
                 Qt.quit();
             }

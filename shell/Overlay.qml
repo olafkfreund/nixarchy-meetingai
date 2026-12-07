@@ -25,7 +25,7 @@ Item {
     property string seriesError: ""
     property bool autoShotsAsked: false   // the privacy confirmation is shown once per shell session
     property string autoShotsNotice: ""
-    onLibraryChanged: { backend.libraryOpen = root.library; if (!root.library) Qt.callLater(function() { composer.focusInput(); }); }
+    onLibraryChanged: { backend.libraryOpen = root.library; if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); }); }
     property string previewText: ""
 
     // MarkdownText ignores linkColor and paints links web-blue; inline HTML keeps the theme accent.
@@ -70,29 +70,40 @@ Item {
     onSeriesIdChanged: loadLastTime()
     onMeetingIdChanged: loadLastTime()
     property var liveModels: []
-    // Card geometry. Settings overlay_x/y/w/h (-1 = default, centred) persist it; `live` overrides while dragging.
-    readonly property real minW: 520
-    readonly property real minH: 420
+    // Compact view (#138): only the Now card, top right, on a card-sized surface that takes no keyboard focus.
+    readonly property bool compact: backend.settings.overlay_compact === true
+    // Compared with the stored value, not `compact`: a request before settings load must still be written.
+    function setCompact(on) { if (backend.settings.overlay_compact !== on) { root.live = null; backend.setSetting("overlay_compact", on); } }
+    function toggleCompact() { root.setCompact(!root.compact); }
+    // Card geometry. Settings overlay_x/y/w/h, or compact_x/y/w/h in compact (-1 = default), persist it; `live` overrides while dragging.
+    readonly property string geomKey: root.compact ? "compact_" : "overlay_"
+    readonly property real minW: root.compact ? 300 : 520
+    readonly property real minH: root.compact ? 140 : 420
     readonly property real edgeGap: Style.space(40)
     property var live: null
+    // The area the card moves in: the window in full; the screen in compact, where the window is only the card.
     property real winW: 1200
     property real winH: 800
+    onCompactChanged: win.syncArea()
     function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
     readonly property var geom: {
-        var s = backend.settings, r = root.live;
+        var s = backend.settings, r = root.live, k = root.geomKey, c = root.compact;
         var mw = Math.max(root.minW, root.winW - root.edgeGap * 2), mh = Math.max(root.minH, root.winH - root.edgeGap * 2);
-        var w = r ? r.w : (Number(s.overlay_w) > 0 ? Number(s.overlay_w) : Math.min(mw, Style.space(900)));
-        var h = r ? r.h : (Number(s.overlay_h) > 0 ? Number(s.overlay_h) : Math.min(mh, Style.space(760)));
+        // compact's default grows with the text size, so a larger text still leaves room for the answer
+        var w = r ? r.w : (Number(s[k + "w"]) > 0 ? Number(s[k + "w"]) : Math.min(mw, c ? Style.space(420) * root.ts : Style.space(900)));
+        var h = r ? r.h : (Number(s[k + "h"]) > 0 ? Number(s[k + "h"]) : Math.min(mh, c ? Style.space(220) * root.ts : Style.space(760)));
         w = root.clamp(w, root.minW, mw); h = root.clamp(h, root.minH, mh);
-        var x = r ? r.x : (Number(s.overlay_x) >= 0 ? Number(s.overlay_x) : (root.winW - w) / 2);
-        var y = r ? r.y : (Number(s.overlay_y) >= 0 ? Number(s.overlay_y) : (root.winH - h) / 2);
+        var x = r ? r.x : (Number(s[k + "x"]) >= 0 ? Number(s[k + "x"]) : c ? root.winW - w - root.edgeGap : (root.winW - w) / 2);
+        var y = r ? r.y : (Number(s[k + "y"]) >= 0 ? Number(s[k + "y"]) : c ? root.edgeGap : (root.winH - h) / 2);
         return { x: root.clamp(x, 0, Math.max(0, root.winW - w)), y: root.clamp(y, 0, Math.max(0, root.winH - h)), w: w, h: h };
     }
     property var grab: null
-    function beginGrab(gx, gy) { root.grab = { gx: gx, gy: gy, r: root.geom }; }
+    // Pointer positions arrive in window coordinates; in compact the window moves with the card, so add its offset.
+    function screenPt(gx, gy) { return root.compact ? { x: gx + win.margins.left, y: gy + win.margins.top } : { x: gx, y: gy }; }
+    function beginGrab(gx, gy) { var p = root.screenPt(gx, gy); root.grab = { gx: p.x, gy: p.y, r: root.geom }; }
     // edges: any of "l" "r" "t" "b"; "m" moves
     function dragTo(edges, gx, gy) {
-        var g = root.grab, o = g.r, dx = gx - g.gx, dy = gy - g.gy;
+        var g = root.grab, o = g.r, p = root.screenPt(gx, gy), dx = p.x - g.gx, dy = p.y - g.gy;
         var mw = Math.max(root.minW, root.winW - root.edgeGap * 2), mh = Math.max(root.minH, root.winH - root.edgeGap * 2);
         var n = { x: o.x, y: o.y, w: o.w, h: o.h };
         if (edges === "m") { n.x = o.x + dx; n.y = o.y + dy; }
@@ -106,11 +117,12 @@ Item {
         var g = root.live;
         root.grab = null;
         if (!g) return;
-        backend.setSetting("overlay_x", Math.round(g.x)); backend.setSetting("overlay_y", Math.round(g.y));
-        backend.setSetting("overlay_w", Math.round(g.w)); backend.setSetting("overlay_h", Math.round(g.h));
+        var k = root.geomKey;
+        backend.setSetting(k + "x", Math.round(g.x)); backend.setSetting(k + "y", Math.round(g.y));
+        backend.setSetting(k + "w", Math.round(g.w)); backend.setSetting(k + "h", Math.round(g.h));
         root.live = null;
     }
-    function resetGeom() { ["overlay_x", "overlay_y", "overlay_w", "overlay_h"].forEach(function(k) { backend.setSetting(k, -1); }); }
+    function resetGeom() { var k = root.geomKey; ["x", "y", "w", "h"].forEach(function(e) { backend.setSetting(k + e, -1); }); }
     readonly property string profileName: {
         var p = backend.profiles.filter(function(q) { return q.selected; });
         return p.length ? String(p[0].name) : "";
@@ -121,23 +133,28 @@ Item {
     Timer { running: root.opened && backend.recording; interval: 1000; repeat: true; triggeredOnStart: true; onTriggered: root.now = Date.now() }
 
     function open(payloadJson) {
+        var wasOpen = root.opened;
         root.opened = true;
         root.setupDismissed = false;
         var p = {};
         try { p = JSON.parse(payloadJson || "{}") || {}; } catch (e) { p = {}; }
+        // The compact key toggles an open overlay and opens a closed one in compact; asking for a surface means full.
+        var meeting = p.meeting !== undefined && p.meeting !== null && p.meeting !== "";
+        if (typeof p.library === "string" || meeting) root.setCompact(false);
+        else if (p.compact === true) root.setCompact(wasOpen ? !root.compact : true);
         if (typeof p.library === "string") root.showLibrary(p.library);
         else if (p.view === "answer") { root.library = false; root.nowOpen = true; }
         root.loadModels();
-        if (p.meeting !== undefined && p.meeting !== null && p.meeting !== "") root.showMeeting(String(p.meeting));
-        else Qt.callLater(function() { composer.focusInput(); });
+        if (meeting) root.showMeeting(String(p.meeting));
+        else if (!root.compact) Qt.callLater(function() { composer.focusInput(); });
     }
     // Past meetings at one meeting's notes, whether or not it is in the loaded list.
-    function showMeeting(id) { root.showLibrary("restore"); lib.selectById(id); }
+    function showMeeting(id) { root.setCompact(false); root.showLibrary("restore"); lib.selectById(id); }
 
     // Hooks for tests/shots.sh.
-    function openModelPicker() { root.library = true; lib.tab = "settings"; }
+    function openModelPicker() { root.setCompact(false); root.library = true; lib.tab = "settings"; }
     // The same tab fires no onTabChanged, so Meetings and Notes ready > Open refresh the list themselves (#146).
-    function showLibrary(tab) { var same = lib.tab === tab; root.library = true; lib.tab = tab; if (same && tab === "restore") lib.refreshSessions(); }
+    function showLibrary(tab) { root.setCompact(false); var same = lib.tab === tab; root.library = true; lib.tab = tab; if (same && tab === "restore") lib.refreshSessions(); }
     function recordHook(consent) { backend.startRecording(consent); }
     function candidateHook(what) { lib.candidateHook(what); }
     function voiceHook(what) {
@@ -193,6 +210,17 @@ Item {
         else root.close();
     }
     function geometryRoot() { return card; }   // tests/geometry.js walks this item
+    function compactDump() {   // tests/harness-desktop.qml: the compact view's surface, focus and stored geometry (#138)
+        var st = backend.settings, keys = ["x", "y", "w", "h"];
+        return {
+            compact: root.compact, opened: root.opened, library: root.library,
+            anchors: [win.anchors.top, win.anchors.left, win.anchors.bottom, win.anchors.right], fullAnchors: win.anchors.bottom && win.anchors.right, winSize: [win.width, win.height], margins: [win.margins.left, win.margins.top],
+            screen: [root.winW, root.winH], geom: root.geom, noFocus: win.WlrLayershell.keyboardFocus === WlrKeyboardFocus.None,
+            maskIsCard: win.mask.item === card, scrim: win.contentItem.children.some(function(c) { return c.objectName === "scrim" && c.visible; }),
+            answerRoom: compactNow.answerRoom, answerLine: metrics.nowBody,
+            compactKeys: keys.map(function(k) { return Number(st["compact_" + k]); }), overlayKeys: keys.map(function(k) { return Number(st["overlay_" + k]); })
+        };
+    }
     readonly property real ctl: metrics.ctl
 
     function close() {
@@ -200,6 +228,15 @@ Item {
         if (root.shell && typeof root.shell.hide === "function") root.shell.hide(root.pluginId);
     }
 
+    // Ctrl+= / Ctrl+- / Ctrl+0: text size; Ctrl+.: compact view. Also tests/harness-keys.qml.
+    function ctrlKey(key) {
+        if (key === Qt.Key_Period) root.setCompact(true);
+        else if (key === Qt.Key_Equal || key === Qt.Key_Plus) root.bumpScale(10);
+        else if (key === Qt.Key_Minus) root.bumpScale(-10);
+        else if (key === Qt.Key_0) root.bumpScale(0);
+        else return false;
+        return true;
+    }
     function bumpScale(delta) {
         var cur = Math.round(backend.textScale * 100);
         backend.setSetting("text_scale", delta === 0 ? 100 : Math.max(80, Math.min(160, cur + delta)));
@@ -286,24 +323,36 @@ Item {
     PanelWindow { // qmllint disable uncreatable-type
         id: win
         visible: root.opened
-        anchors { top: true; bottom: true; left: true; right: true }
+        // Full: the whole screen (scrim, click outside to close). Compact: only the card, so a
+        // no_screen_share layer rule (#144) hides the card and not the whole monitor.
+        anchors { top: true; left: true; bottom: !root.compact; right: !root.compact }
+        margins.top: root.compact ? root.geom.y : 0
+        margins.left: root.compact ? root.geom.x : 0
+        implicitWidth: root.compact ? root.geom.w : 0   // full is anchored to every edge; reading geom there would loop through winW
+        implicitHeight: root.compact ? root.geom.h : 0
         color: "transparent"
         exclusionMode: ExclusionMode.Ignore
         WlrLayershell.namespace: "nixarchy-meetingai"
         WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: WlrKeyboardFocus.OnDemand
+        WlrLayershell.keyboardFocus: root.compact ? WlrKeyboardFocus.None : WlrKeyboardFocus.OnDemand
 
         // While recording the window only takes input over the card; clicks elsewhere reach the apps below.
-        onWidthChanged: root.winW = width
-        onHeightChanged: root.winH = height
-        mask: Region { item: backend.recording ? card : full }
+        function syncArea() {
+            if (!root.compact) { root.winW = width; root.winH = height; }
+            else if (screen) { root.winW = screen.width; root.winH = screen.height; }
+        }
+        onWidthChanged: syncArea()
+        onHeightChanged: syncArea()
+        onScreenChanged: syncArea()
+        Connections { target: win.screen; ignoreUnknownSignals: true; function onWidthChanged() { win.syncArea(); } function onHeightChanged() { win.syncArea(); } }
+        mask: Region { item: backend.recording || root.compact ? card : full }
         Item { id: full; anchors.fill: parent }
-        Rectangle { visible: !backend.recording; anchors.fill: parent; color: Commons.Color.menu.scrim }
-        MouseArea { enabled: !backend.recording; anchors.fill: parent; onClicked: root.close() }
+        Rectangle { objectName: "scrim"; visible: !backend.recording && !root.compact; anchors.fill: parent; color: Commons.Color.menu.scrim }
+        MouseArea { enabled: !backend.recording && !root.compact; anchors.fill: parent; onClicked: root.close() }
 
         BorderSurface {
             id: card
-            x: root.geom.x; y: root.geom.y
+            x: root.compact ? 0 : root.geom.x; y: root.compact ? 0 : root.geom.y
             width: root.geom.w
             height: root.geom.h
             radius: metrics.radius
@@ -313,12 +362,7 @@ Item {
             // Escape closes one thing: a dialog or list (they take it themselves), the preview, the Library's narrow notes view, the Library, the Last time drawer, then the overlay
             Keys.onEscapePressed: root.escapePressed()
             Keys.onPressed: function(e) {
-                if (e.modifiers & Qt.ControlModifier) {   // Ctrl+= / Ctrl+- / Ctrl+0: text size
-                    if (e.key === Qt.Key_Equal || e.key === Qt.Key_Plus) { root.bumpScale(10); e.accepted = true; }
-                    else if (e.key === Qt.Key_Minus) { root.bumpScale(-10); e.accepted = true; }
-                    else if (e.key === Qt.Key_0) { root.bumpScale(0); e.accepted = true; }
-                    return;
-                }
+                if (e.modifiers & Qt.ControlModifier) { e.accepted = root.ctrlKey(e.key); return; }
                 // 1/2/3 pick a suggestion only when nothing is being typed
                 if (!root.library && composer.empty && e.key >= Qt.Key_1 && e.key <= Qt.Key_3 && !(e.modifiers & ~Qt.KeypadModifier)) {
                     root.pickSuggestion(e.key - Qt.Key_0);
@@ -328,7 +372,66 @@ Item {
 
             MouseArea { anchors.fill: parent }
 
+            Column {   // compact view: a thin header and the Now card
+                id: compactView
+                objectName: "compactView"
+                visible: root.compact
+                x: Style.spacing.md; y: Style.spacing.sm
+                width: parent.width - Style.spacing.md * 2
+                height: parent.height - Style.spacing.sm * 2
+                spacing: Style.spacing.xs
+                Item {
+                    id: compactHeader
+                    objectName: "compactHeader"
+                    width: parent.width
+                    height: metrics.ctl
+                    MouseArea {   // drag to move; double-click resets the compact size and position
+                        anchors.fill: parent
+                        cursorShape: pressed ? Qt.ClosedHandCursor : Qt.ArrowCursor
+                        onPressed: function(m) { var g = mapToItem(null, m.x, m.y); root.beginGrab(g.x, g.y); }
+                        onPositionChanged: function(m) { if (pressed) { const g = mapToItem(null, m.x, m.y); root.dragTo("m", g.x, g.y); } }
+                        onReleased: root.endGrab()
+                        onDoubleClicked: { root.live = null; root.resetGeom(); }
+                    }
+                    UiText {
+                        anchors.left: parent.left; anchors.right: compactButtons.left; anchors.rightMargin: Style.spacing.xs
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText; elide: Text.ElideRight
+                        text: "Meeting AI" + (backend.recording ? " · " + root.elapsed : "")
+                        color: Commons.Color.popups.text; opacity: metrics.dim; font.pixelSize: metrics.caption
+                    }
+                    Row {
+                        id: compactButtons
+                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                        spacing: Style.spacing.xs
+                        IconButton { objectName: "expandButton"; ts: metrics.ts; iconText: String.fromCodePoint(0xf0293); tooltipText: "Full view"; onClicked: root.setCompact(false) }
+                        IconButton { objectName: "compactClose"; ts: metrics.ts; iconText: String.fromCodePoint(0xf0156); tooltipText: "Close"; onClicked: root.close() }
+                    }
+                }
+                NowCard {
+                    id: compactNow
+                    objectName: "compactNow"
+                    daemon: backend
+                    theme: metrics
+                    status: root.status
+                    themedLinks: root.themedLinks
+                    open: true
+                    collapsible: false
+                    visible: backend.now.turn >= 0 || backend.answering || backend.now.body !== "" || !!backend.now.error
+                    width: parent.width
+                    height: parent.height - compactHeader.height - parent.spacing
+                }
+                UiText {
+                    objectName: "compactEmpty"
+                    visible: !compactNow.visible
+                    width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap
+                    text: backend.recording ? "Listening…" : "No answer yet"
+                    color: Commons.Color.popups.text; opacity: metrics.dim; font.pixelSize: metrics.body
+                }
+            }
+
             Column {
+                visible: !root.compact
                 x: Style.spacing.lg; y: Style.spacing.lg
                 width: parent.width - Style.spacing.lg * 2
                 height: parent.height - Style.spacing.lg * 2
@@ -347,6 +450,7 @@ Item {
                     onGrabEnded: root.endGrab()
                     onResetRequested: { root.live = null; root.resetGeom(); }
                     onSettingsClicked: { root.library = !root.library; lib.tab = "settings"; }
+                    onCompactClicked: root.setCompact(true)
                 }
                 Rectangle { width: parent.width; height: 1; color: Qt.alpha(Commons.Color.popups.border, 0.4) }
 
@@ -857,7 +961,7 @@ Item {
 
             // Scrollable preview of a chip or a sent reference.
             Rectangle {
-                visible: root.previewText !== ""
+                visible: root.previewText !== "" && !root.compact   // kept for the full view
                 anchors.fill: parent
                 anchors.margins: Style.space(40)
                 color: root.solid
@@ -895,7 +999,7 @@ Item {
             Grip { edges: "tr"; cursorShape: Qt.SizeBDiagCursor; x: parent.width - 12; y: 0; width: 12; height: 12 }
             Grip { edges: "bl"; cursorShape: Qt.SizeBDiagCursor; x: 0; y: parent.height - 12; width: 12; height: 12 }
 
-            Confirm { id: confirm; theme: metrics; anchors.fill: parent }
+            Confirm { id: confirm; theme: metrics; anchors.fill: parent; visible: confirm.opened && !root.compact }   // a pending question waits for the full view
         }
     }
 }

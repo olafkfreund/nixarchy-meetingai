@@ -245,6 +245,13 @@ pub struct Settings {
     pub overlay_y: i32,
     pub overlay_w: i32,
     pub overlay_h: i32,
+    /// Compact view geometry (#138), -1 = default (top right).
+    pub compact_x: i32,
+    pub compact_y: i32,
+    pub compact_w: i32,
+    pub compact_h: i32,
+    /// The overlay opens in the compact view (#138).
+    pub overlay_compact: bool,
 }
 
 impl Default for Settings {
@@ -291,6 +298,11 @@ impl Default for Settings {
             overlay_y: -1,
             overlay_w: -1,
             overlay_h: -1,
+            compact_x: -1,
+            compact_y: -1,
+            compact_w: -1,
+            compact_h: -1,
+            overlay_compact: false,
         }
     }
 }
@@ -430,10 +442,15 @@ impl Settings {
             overlay_y: int("overlay_y"),
             overlay_w: int("overlay_w"),
             overlay_h: int("overlay_h"),
+            compact_x: int("compact_x"),
+            compact_y: int("compact_y"),
+            compact_w: int("compact_w"),
+            compact_h: int("compact_h"),
+            overlay_compact: flag("overlay_compact", defaults.overlay_compact),
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 41] {
+    fn pairs(&self) -> [(&'static str, String); 46] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -517,10 +534,15 @@ impl Settings {
             ("overlay_y", self.overlay_y.max(-1).to_string()),
             ("overlay_w", self.overlay_w.max(-1).to_string()),
             ("overlay_h", self.overlay_h.max(-1).to_string()),
+            ("compact_x", self.compact_x.max(-1).to_string()),
+            ("compact_y", self.compact_y.max(-1).to_string()),
+            ("compact_w", self.compact_w.max(-1).to_string()),
+            ("compact_h", self.compact_h.max(-1).to_string()),
+            ("overlay_compact", self.overlay_compact.to_string()),
         ]
     }
 
-    /// Writes all 39 setting keys to `database`, normalizing bounded fields.
+    /// Writes all 46 setting keys to `database`, normalizing bounded fields.
     pub fn save(&self, database: &Database) -> Result<()> {
         let conn = database.connection();
         for (key, value) in self.pairs() {
@@ -556,6 +578,15 @@ mod tests {
         Settings::set(&db, "overlay_x", "-40").unwrap();
         let loaded = Settings::load(&db).unwrap();
         assert_eq!((loaded.overlay_w, loaded.overlay_x), (700, -1));
+        assert_eq!((loaded.compact_w, loaded.overlay_compact), (-1, false));
+        Settings::set(&db, "compact_w", "420").unwrap();
+        Settings::set(&db, "compact_y", "-7").unwrap();
+        Settings::set(&db, "overlay_compact", "true").unwrap();
+        let loaded = Settings::load(&db).unwrap();
+        assert_eq!(
+            (loaded.compact_w, loaded.compact_y, loaded.overlay_compact),
+            (420, -1, true)
+        );
         let copy = Database::open_in_memory().unwrap();
         loaded.save(&copy).unwrap();
         assert_eq!(Settings::load(&copy).unwrap(), loaded);
@@ -665,6 +696,11 @@ mod tests {
             overlay_y: 20,
             overlay_w: 700,
             overlay_h: 500,
+            compact_x: 30,
+            compact_y: 40,
+            compact_w: 420,
+            compact_h: 220,
+            overlay_compact: true,
         };
         custom.save(&database).unwrap();
         assert_eq!(Settings::load(&database).unwrap(), custom);

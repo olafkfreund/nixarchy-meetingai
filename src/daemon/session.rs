@@ -144,7 +144,7 @@ const MANAGED_SETTINGS: [&str; 13] = [
     "meeting_context",
 ];
 /// Settings the shell shows as numbers rather than strings.
-const NUMERIC_SETTINGS: [&str; 8] = [
+const NUMERIC_SETTINGS: [&str; 12] = [
     "inactivity_stop_minutes",
     "catch_up_minutes",
     "capture_delay_seconds",
@@ -153,6 +153,10 @@ const NUMERIC_SETTINGS: [&str; 8] = [
     "overlay_y",
     "overlay_w",
     "overlay_h",
+    "compact_x",
+    "compact_y",
+    "compact_w",
+    "compact_h",
 ];
 
 /// Where the daemon keeps its data.
@@ -9282,6 +9286,26 @@ mod routing_tests {
             700
         );
         assert!(!MANAGED_SETTINGS.contains(&"overlay_w"));
+        // The compact view's geometry is numeric and its flag a boolean (#138).
+        let got = call("settings.get", json!({})).await.unwrap();
+        assert_eq!(
+            (got["compact_w"].clone(), got["overlay_compact"].clone()),
+            (json!(-1), json!(false))
+        );
+        call("settings.set", json!({"key": "compact_w", "value": 420}))
+            .await
+            .unwrap();
+        call(
+            "settings.set",
+            json!({"key": "overlay_compact", "value": true}),
+        )
+        .await
+        .unwrap();
+        let got = call("settings.get", json!({})).await.unwrap();
+        assert_eq!(
+            (got["compact_w"].clone(), got["overlay_compact"].clone()),
+            (json!(420), json!(true))
+        );
         std::fs::remove_dir_all(root).ok();
     }
 

@@ -21,6 +21,7 @@ Item {
     signal grabEnded()
     signal resetRequested()
     signal settingsClicked()
+    signal compactClicked()
 
     // Nerd Font Material Design glyphs (nf-md-*), monochrome
     readonly property string iRecord: String.fromCodePoint(0xf044b)
@@ -125,6 +126,7 @@ Item {
             font.pixelSize: root.theme.caption
         }
         ModePicker { id: picker; daemon: root.daemon; theme: root.theme; bounds: root; Layout.alignment: Qt.AlignVCenter }
+        IconButton { objectName: "compactButton"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; iconText: String.fromCodePoint(0xf0294); tooltipText: "Compact view (Ctrl+.)"; onClicked: root.compactClicked() }
         IconButton { id: gear; objectName: "settings"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; iconText: root.iCog; active: root.library; tooltipText: "Settings"; onClicked: root.settingsClicked() }
     }
 }

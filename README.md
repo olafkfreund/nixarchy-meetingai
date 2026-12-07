@@ -115,6 +115,15 @@ When you stop:
 **Copy** sits under each answer, on each transcript line and on the notes.
 While recording, the screen does not blank or lock for idle.
 
+**Compact view.** `SUPER + ALT + SHIFT + W`, the compact button in the
+header or `Ctrl+.` shrinks the overlay to the latest question and its
+answer (with Copy), top right, next to the call window. It takes no
+keyboard focus, so typing stays in the call, and clicks beside it reach the
+call. Drag its top bar to move it (double-click resets it); it keeps its
+own size and place, and the overlay reopens in the view you used last.
+**Full view** (or the same key) goes back. Past meetings, a meeting from
+Notes ready and Settings always open the full view.
+
 ## Modes
 
 Pick one from the mode menu in the header.
@@ -392,10 +401,11 @@ programs.nixarchy.menu.extraEntries.meetings = { icon = "󰍩"; label = "Meeting
 | Bookmark this moment | `SUPER + ALT + SHIFT + K` |
 | Past meetings | `SUPER + ALT + SHIFT + L` |
 | Pause or resume recording | `SUPER + ALT + SHIFT + H` |
+| Compact or full view | `SUPER + ALT + SHIFT + W` |
 
 Catch-up and ask open the overlay at the answer. The catch-up window is
 `settings.catchUpMinutes` (1 to 60). Each key runs
-`omarchy-shell meetingai <catchUp|askRecent|bookmark|meetings|pause>`, and
+`omarchy-shell meetingai <catchUp|askRecent|bookmark|meetings|pause|compact>`, and
 any key can be set to null under `keybindings`.
 
 `layerRules.blur` and `layerRules.noAnimation` (both off by default) add
@@ -683,7 +693,8 @@ attribute set of string
 Hyprland keys, written to ` ~/.config/hypr/meetingai-binds.lua `:
 overlay, record, stop, mic, system, screenshot, catchup (catch me up on
 the last minutes), ask (about what was just said), bookmark (this
-moment), meetings (past meetings) and pause (pause or resume)\.
+moment), meetings (past meetings), pause (pause or resume) and compact
+(switch between the compact answer view and the full overlay)\.
 Load it from bindings\.lua with ` pcall(require, "hypr.meetingai-binds") `;
 activation prints that line once when bindings\.lua lacks it\.
 Set an entry to null to drop it\.
@@ -702,6 +713,7 @@ attribute set of (null or string)
   ask = "SUPER + ALT + SHIFT + Q";
   bookmark = "SUPER + ALT + SHIFT + K";
   catchup = "SUPER + ALT + SHIFT + U";
+  compact = "SUPER + ALT + SHIFT + W";
   meetings = "SUPER + ALT + SHIFT + L";
   mic = "SUPER + ALT + SHIFT + M";
   overlay = "SUPER + ALT + M";
