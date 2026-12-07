@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Pick a recent meeting in the Omarchy menu and open its notes in the Meeting AI overlay (#139).
+# The Omarchy menu runs this from a row added with programs.nixarchy.menu.extraEntries.
+set -euo pipefail
+
+say() { notify-send -a nixarchy-meetingai "Meeting AI" "$1" || true; }
+
+# --agent: only the agent origin drops local-only interviews.
+reply=$(nixarchy-meetingai ctl --agent session.list 2>/dev/null) || reply=""
+if ! jq -e '.ok == true' >/dev/null 2>&1 <<<"$reply"; then
+    say "Meeting AI is not running"
+    exit 0
+fi
+
+# One row per meeting, newest first as the daemon sends them: glyph, title, then "date · id".
+# started_at is SQLite UTC text ("2026-12-07 11:57:38"); show it in local time.
+mapfile -t rows < <(jq -r '
+    .data[] | select(.kind == "meeting")
+    | ((.title // "") | gsub("[\t\n\r]"; " ")) as $t
+    | ((.started_at // "") | tostring) as $s
+    | (try ($s + "Z" | sub(" "; "T") | fromdateiso8601 | strflocaltime("%a %-d %b %H:%M")) catch $s) as $d
+    | "󰍩\t\(if $t == "" then "Untitled meeting" else $t end)\t\($d) · \(.id)"
+' <<<"$reply")
+if [ "${#rows[@]}" -eq 0 ]; then
+    say "No meetings yet"
+    exit 0
+fi
+
+pick=$(omarchy-menu-select "Meetings" "${rows[@]}") && rc=0 || rc=$?
+if [ "$rc" -eq 1 ]; then exit 0; fi   # cancelled
+if [ "$rc" -ne 0 ]; then
+    say "Could not open the menu"
+    exit 1
+fi
+
+id=${pick##* · }
+listed=0   # only an id this menu offered, whatever the picker returns
+for row in "${rows[@]}"; do [ "${row##* · }" = "$id" ] && listed=1; done
+if [ "$listed" != 1 ] || ! [[ $id =~ ^[A-Za-z0-9-]{1,64}$ ]]; then
+    say "Could not open that meeting"
+    exit 1
+fi
+omarchy-shell shell summon nixarchy.meetingai "$(jq -nc --arg m "$id" '{meeting: $m}')"

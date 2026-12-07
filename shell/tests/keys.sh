@@ -18,7 +18,7 @@ export XDG_RUNTIME_DIR="$work/run"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/fake.log" --interviewer &
 sleep 0.5
-timeout 25 quickshell -p "$work/cfg" > "$work/qs.out" 2> "$work/qs.err" || true
+timeout 27 quickshell -p "$work/cfg" > "$work/qs.out" 2> "$work/qs.err" || true
 python3 - "$work/qs.out" <<'PY'
 import re, sys
 keys = [l.split("KEY ", 1)[1].strip() for l in open(sys.argv[1], errors="replace") if "KEY " in l]
@@ -34,9 +34,12 @@ for a, b in zip(stops, stops[1:]):
         bad.append(f"Tab did not move the focus from {a}")
         break
 names = set(re.findall(r'"([^"]+)"\)', " ".join(stops)))
-for need in ["record", "modePicker", "settings", "tab-candidate", "candidateNew", "attachCv", "attachJob", "generate", "questionText", "questionCompetency", "addQuestion", "deleteCandidate"]:
+for need in ["record", "modePicker", "compactButton", "settings", "tab-candidate", "candidateNew", "attachCv", "attachJob", "generate", "questionText", "questionCompetency", "addQuestion", "deleteCandidate"]:
     if need not in names:
         bad.append(f"Tab never reached '{need}'")
+comp = next((k for k in keys if k.startswith("compact ")), "")
+if comp != 'compact {"before":false,"after":true,"noFocus":true}':
+    bad.append(f"Ctrl+. must switch the full view to compact, without keyboard focus: {comp or 'no probe'}")
 print(f"keys: {len(stops)} stops, {len(names)} named items reached")
 for m in bad:
     print("FAIL", m)

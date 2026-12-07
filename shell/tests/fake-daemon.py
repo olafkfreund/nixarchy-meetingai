@@ -69,6 +69,7 @@ delete_export = "--delete-export" in sys.argv
 series_suggest = "--series-suggest" in sys.argv   # series.suggest offers: make (meeting 1, reply delayed 0.6 s) and join (meeting 3)
 discard = "--discard" in sys.argv   # meeting.discardable events (ids 10, 99, 98, 97), notes.get discardable for 3, 10 and 99, and session.discard answers
 library = "--library" in sys.argv or series_suggest or discard     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
+compact_arg = "--compact" in sys.argv   # #138: start in the compact view, with the live fixture
 desktop = "--desktop" in sys.argv   # copy buttons, notes-ready casts and recording toggles driven by the harness's test.* commands
 DESK = {"refuse_summary": False}
 LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": "# Quick recap\nfake" if discard else ""}
@@ -78,7 +79,7 @@ window_states = "--window-states" in sys.argv
 call_win_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--call-window=")), "bound:Zoom" if window_states or stopping_arg else "")
 paused_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--autoshots-paused=")), "countdown" if stopping_arg else None)
 for_call = "--for-call" in sys.argv or bool(stopping_arg)
-live = "--live" in sys.argv or k8s or team or iv or err or drop or bool(stopping_arg) or inactivity_arg is not None or window_states
+live = "--live" in sys.argv or compact_arg or k8s or team or iv or err or drop or bool(stopping_arg) or inactivity_arg is not None or window_states
 scale = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--scale=")), 100)
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 live_ago = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--live-since=")), 754_000)   # --live-since=<ms-ago>: where the recording started
@@ -210,7 +211,7 @@ if discard:
     DATA["session.list"].append({"id": 10, "kind": "meeting", "title": "Short test call", "started_at": "2026-10-29 07:00:00", "duration_seconds": 15, "line_count": 2})
 if locked:
     settings["locked"] = ["chat_provider", "meeting_mode", "text_scale", "export_folder"]
-settings.update(overlay_x=-1, overlay_y=-1, overlay_w=-1, overlay_h=-1)
+settings.update(overlay_x=-1, overlay_y=-1, overlay_w=-1, overlay_h=-1, compact_x=-1, compact_y=-1, compact_w=-1, compact_h=-1, overlay_compact=compact_arg)
 size = next((a.split("=")[1] for a in sys.argv if a.startswith("--size=")), "")   # --size=WxH: start with a non-default card
 if size:
     settings.update(overlay_w=int(size.split("x")[0]), overlay_h=int(size.split("x")[1]))

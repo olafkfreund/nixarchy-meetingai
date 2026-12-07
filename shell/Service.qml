@@ -287,6 +287,8 @@ Item {
         client.send("bookmark.now", {}, function(r) { root.notifyError(r.ok ? "Bookmarked" : (r.error || "request failed")); });
     }
     function meetings() { if (root.shell) root.shell.summon("nixarchy.meetingai", "{\"library\":\"restore\"}"); }
+    // Opens a closed overlay in compact; Overlay.open() toggles an open one (#138).
+    function compact() { if (root.shell) root.shell.summon("nixarchy.meetingai", "{\"compact\":true}"); }
     function pause() {
         client.send("record.pause", { on: client.state.paused !== true }, function(r) { if (!r.ok) root.notifyError(r.error || "request failed"); });
     }
@@ -306,6 +308,7 @@ Item {
         function askRecent(): string { root.askRecent(); return "ok"; }
         function bookmark(): string { root.bookmark(); return "ok"; }
         function meetings(): string { root.meetings(); return "ok"; }
+        function compact(): string { root.compact(); return "ok"; }
         function pause(): string { root.pause(); return "ok"; }
         function toggle(): string {
             return root.shell && root.shell.toggle("nixarchy.meetingai", "{}") ? "ok" : "unavailable";

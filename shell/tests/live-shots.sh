@@ -57,6 +57,11 @@ if len(sys.argv) > 5 and "x" in sys.argv[5]:
 print("%d,%d %dx%d" % (x + (w - cw) / 2, y + (h - ch) / 2, cw, ch))' $layer $size
 }
 sleep 3.4; g=$(geom)
+# compact (#138): on Hyprland the layer is the card itself; headless reports the whole output, so take its top-right quarter
+if [ "$scenario" = compact ]; then
+    read -r lx ly lw lh < "$work/layer"
+    if [ "$HEADLESS" = 1 ]; then g="$((${lx%.*} + ${lw%.*} / 2)),${ly%.*} $((${lw%.*} / 2))x$((${lh%.*} / 2))"; else g="${lx%.*},${ly%.*} ${lw%.*}x${lh%.*}"; fi
+fi
 # name:seconds to wait before the crop (the harness opens Settings at 16 s)
 case $scenario in
     r5) frames="1-resized:1 2-profiles:4.5 3-prompts:4" ;;
@@ -66,6 +71,7 @@ case $scenario in
     team|team-minor) frames="1-items:3 1b-items-open:2.2 2-last-time:3.8 3-settings:4" ;;
     interviewer) frames="1-consent:0.1 2-bank:5.5 3-candidate:9.5 4-new:2 5-attach:2 6-delete:2" ;;   # banner at ~3.5 s, bank after consent at 6 s, Candidate tab after 16 s
     providers) frames="1-opencode-error:5.1 2-providers-tab:5.5" ;;   # opencode's list fails at ~8 s; the Providers tab opens at 13 s
+    compact) frames="1-question:1 2-answering:2.4 3-ready:3" ;;   # before the harness opens Settings at 16 s
     k8s) frames="1-answering:2 2-ready:9 3-settings:4 4-mode:2" ;;
     call) frames="1-chip:0.3 2-maybe:0.6 3-recording:0.6" ;;   # a Zoom call (outlined dot + chip), then a maybe (dim dot), then recording (filled dot + timer)
     stopping) frames="1-overlay:0.5 2-bar:0.3" ;;
@@ -96,7 +102,7 @@ done
 if [ "$scenario" = window-states ]; then sleep 0.4; kill "$qs" 2>/dev/null || true; fi
 wait "$qs" || true
 # QML problems: an ERROR, a binding loop, a TypeError, a ReferenceError, any file.qml:line (our own GEO/PROV/KEY dumps are not problems)
-if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE '; then echo "FAIL: QML problems above" >&2; exit 1; fi
+if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE '; then echo "FAIL: QML problems above" >&2; exit 1; fi
 case $scenario in
     stopping)
         python3 - "$work/qs.out" "$work/fake.log" <<'PY'
@@ -186,5 +192,21 @@ fi
 if [ "${MEETINGAI_GEOMETRY:-}" = 1 ]; then
     grep -a "GEO {" "$work/qs.out" > "$out/geometry.log" || true
     python3 "$here/tests/check-geometry.py" "$out/geometry.log"
+    if [ "$scenario" = compact ]; then   # the compact view showed the answer, its Copy and the way back
+        # one snapshot (before the harness opens Settings at 16 s) with Copy and Full view and no full-view header,
+        # and room for at least two lines of the answer once it has arrived
+        grep -a '"n":"expandButton"' "$out/geometry.log" | grep -a '"n":"copyAnswer"' | grep -avq '"n":"settings"' \
+            || { echo "FAIL (compact): no snapshot of the compact view with Copy and Full view" >&2; exit 1; }
+        python3 - "$work/qs.out" <<'PY' || exit 1
+import json, sys
+d = [json.loads(l[l.index("COMPACT ") + 8:]) for l in open(sys.argv[1], errors="replace") if "COMPACT {" in l]
+room = [x["answerRoom"] / x["answerLine"] for x in d if x.get("compact") and x.get("answerRoom", 0) > 0]
+if not room or max(room) < 2:
+    sys.exit(f"FAIL (compact): the answer gets {max(room) if room else 0:.1f} lines of room, want at least 2")
+pos = [x for x in d if x.get("compact")]
+if not pos or not all(p["geom"]["x"] > p["screen"][0] / 2 and 0 < p["geom"]["y"] < p["screen"][1] / 4 and p["geom"]["x"] + p["geom"]["w"] <= p["screen"][0] for p in pos):
+    sys.exit(f"FAIL (compact): the card must sit top right on the screen: {[(p['geom'], p['screen']) for p in pos][:2]}")
+PY
+    fi
 fi
 ls "$out"

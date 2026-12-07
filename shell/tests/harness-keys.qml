@@ -18,4 +18,6 @@ ShellRoot {
         onTriggered: { root.n++; console.log("KEY " + root.n + " " + overlay.focusProbe(true)); if (root.n >= 150) stepper.stop(); }
     }
     Timer { interval: 5000; running: true; onTriggered: { overlay.focusStart(); stepper.start(); } }
+    // #138: Ctrl+. in the full view switches to compact, which takes no keyboard focus.
+    Timer { interval: 23500; running: true; onTriggered: { var before = overlay.compact; overlay.ctrlKey(Qt.Key_Period); console.log("KEY compact " + JSON.stringify({ before: before, after: overlay.compact, noFocus: overlay.compactDump().noFocus })); } }
 }

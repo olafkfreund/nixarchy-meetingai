@@ -229,6 +229,23 @@
           };
         in
         {
+          # The Omarchy menu's meeting picker (#139) against fakes; ./shell alone is the shell check's source, so it is separate.
+          menu =
+            pkgs.runCommand "menu-check"
+              {
+                nativeBuildInputs = with pkgs; [
+                  bash
+                  coreutils
+                  jq
+                  shellcheck
+                ];
+                TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+              }
+              ''
+                shellcheck ${./packaging/nixarchy-meetingai-menu} ${./shell/tests/menu.sh}
+                bash ${./shell/tests/menu.sh} ${./packaging/nixarchy-meetingai-menu}
+                touch $out
+              '';
           # The QML suite (lint, smoke, keys, every live-shots scenario with geometry checks, contrast) in a headless sway.
           shell =
             pkgs.runCommand "shell-check"
@@ -310,19 +327,21 @@
                   lib.hasInfix ''o.bind("SUPER + ALT + SHIFT + ${key}",'' l
                   && lib.hasSuffix ''"omarchy-shell meetingai ${fn}")'' l
                 ) (lib.splitString "\n" text);
-              five = [
+              # pause last: noPause drops it, and lib.init leaves the rest.
+              six = [
                 [ "U" "catchUp" ]
                 [ "Q" "askRecent" ]
                 [ "K" "bookmark" ]
                 [ "L" "meetings" ]
+                [ "W" "compact" ]
                 [ "H" "pause" ]
               ];
             in
             assertThat "hm-binds" (
-              lib.all (k: has binds (builtins.elemAt k 0) (builtins.elemAt k 1)) five
+              lib.all (k: has binds (builtins.elemAt k 0) (builtins.elemAt k 1)) six
               && !(lib.hasInfix "meetingai pause" noPause)
-              && lib.all (k: has noPause (builtins.elemAt k 0) (builtins.elemAt k 1)) (lib.init five)
-            ) "meetingai-binds.lua must hold the five key-command binds, and a null key must drop only its bind";
+              && lib.all (k: has noPause (builtins.elemAt k 0) (builtins.elemAt k 1)) (lib.init six)
+            ) "meetingai-binds.lua must hold the six key-command binds, and a null key must drop only its bind";
           hm-echo-cancel = assertThat "hm-echo-cancel" (
             minimal.xdg.configFile ? ${echoFile}
             && !(echoOff.xdg.configFile ? ${echoFile})
