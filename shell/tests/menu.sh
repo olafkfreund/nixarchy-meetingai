@@ -11,10 +11,11 @@ mkdir "$work/bin"
 
 cat >"$work/bin/nixarchy-meetingai" <<'EOF'
 #!/usr/bin/env bash
-[ "$*" = "ctl --agent session.list" ] || exit 64
+[ $# = 3 ] && [ "$1" = ctl ] && [ "$2" = --agent ] && [ "$3" = session.list ] || exit 64
 case $MENU_CASE in
     down) exit 1 ;;
     chats) echo '{"id":1,"ok":true,"data":[{"id":"c1","kind":"chat","title":"A chat","updated_at":1796387081954}]}' ;;
+    baddate) echo '{"id":1,"ok":true,"data":[{"id":"m-bad","kind":"meeting","title":"Odd","started_at":"bad"},{"id":"m-ok","kind":"meeting","title":"Fine","started_at":"2026-12-01 09:00:00"}]}' ;;
     tab) printf '%s\n' '{"id":1,"ok":true,"data":[{"id":"m-tab","kind":"meeting","title":"Plan\tning","started_at":"2026-12-03 09:00:00","duration_seconds":60,"line_count":3,"capture_interrupted":false}]}' ;;
     *) cat <<'J'
 {"id":1,"ok":true,"data":[
@@ -71,5 +72,12 @@ run chats "" 0
 run two 'x · ;rm' 0
 [ "$rc" = 1 ] && [ -z "$(log shell)" ] || fail "bad id"
 
+# 8: a well-formed id the menu never offered
+run two "Standup${tab}Tue 1 Dec 10:00 · not-listed" 0
+[ "$rc" = 1 ] && [ -z "$(log shell)" ] || fail "unlisted id"
+# 9: an unparsable date keeps its row (raw text) and the rows after it
+run baddate "" 1
+[ "$(tail -n +2 "$MENU_LOG.select")" = "󰍩${tab}Odd${tab}bad · m-bad${nl}󰍩${tab}Fine${tab}Tue 1 Dec 10:00 · m-ok" ] || fail "bad date: $(log select)"
+
 if [ "$fails" != 0 ]; then echo "menu: $fails failed"; exit 1; fi
-echo "menu: 7 cases ok"
+echo "menu: 9 cases ok"

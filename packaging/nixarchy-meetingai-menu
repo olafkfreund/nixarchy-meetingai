@@ -17,8 +17,8 @@ fi
 mapfile -t rows < <(jq -r '
     .data[] | select(.kind == "meeting")
     | ((.title // "") | gsub("[\t\n\r]"; " ")) as $t
-    | (try (.started_at + "Z" | sub(" "; "T") | fromdateiso8601 | strflocaltime("%a %-d %b %H:%M"))
-       catch (.started_at // "")) as $d
+    | ((.started_at // "") | tostring) as $s
+    | (try ($s + "Z" | sub(" "; "T") | fromdateiso8601 | strflocaltime("%a %-d %b %H:%M")) catch $s) as $d
     | "󰍩\t\(if $t == "" then "Untitled meeting" else $t end)\t\($d) · \(.id)"
 ' <<<"$reply")
 if [ "${#rows[@]}" -eq 0 ]; then
@@ -34,7 +34,9 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 id=${pick##* · }
-if ! [[ $id =~ ^[A-Za-z0-9-]{1,64}$ ]]; then
+listed=0   # only an id this menu offered, whatever the picker returns
+for row in "${rows[@]}"; do [ "${row##* · }" = "$id" ] && listed=1; done
+if [ "$listed" != 1 ] || ! [[ $id =~ ^[A-Za-z0-9-]{1,64}$ ]]; then
     say "Could not open that meeting"
     exit 1
 fi
