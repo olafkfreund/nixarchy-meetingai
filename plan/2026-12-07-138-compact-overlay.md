@@ -281,7 +281,33 @@ ignored by older builds, so no migration is needed.
 
 ## Deviations
 
-None yet.
+- **Step 2, `winW`/`winH`:** these stay writable properties, because
+  `harness-library.qml` sets them to simulate narrow screens. The full view
+  sets them from the window as before; compact sets them from the screen
+  (`win.syncArea()`).
+- **Step 2, size binding:** the window's `implicitWidth`/`implicitHeight`
+  read `geom` only in compact. Reading them in full made a binding loop
+  through `winW`.
+- **Step 2, default size:** compact's default size grows with the text
+  size (`Style.space(420) * ts` × `Style.space(220) * ts`). The step 4 shot
+  at 150% showed 420×220 leaves the answer 0.6 lines of room.
+- **Step 2, Now card:** compact has its own `NowCard` instance
+  (`compactNow`) rather than reparenting the full view's.
+- **Step 2, `showLibrary()`:** it also switches to full, so every internal
+  route to the Library leaves compact, not only `open()`'s payloads.
+- **Step 2, Ctrl keys:** they moved into `ctrlKey(key)`, called by the
+  card's `Keys.onPressed` (no `Shortcut`). The headless session has no key
+  injector, so `harness-keys.qml` calls `ctrlKey(Qt.Key_Period)`. That
+  checks the handler, not key delivery.
+- **Step 4, shots:**
+  - the crop is the monitor's top-right quarter, not the exact card
+    rectangle;
+  - "contains the answer" is a `COMPACT` dump from `harness-live.qml`:
+    the answer must have at least two lines of room, using a new
+    `NowCard.answerRoom`. The `GEO` dump lists only text that fits
+    entirely in its clip, so it can't show a long, scrolling answer.
+- **Files added beyond the list:** `shell/NowCard.qml` (`answerRoom`) and
+  `shell/tests/harness-live.qml` (the `COMPACT` dump).
 
 ## Evidence
 

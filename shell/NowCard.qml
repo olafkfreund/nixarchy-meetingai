@@ -23,6 +23,7 @@ Rectangle {
     readonly property string iRight: String.fromCodePoint(0xf0142)
 
     readonly property real extras: (nowWait.visible ? nowWait.height + nowCol.spacing : 0) + (nowErr.visible ? nowErr.implicitHeight + nowCol.spacing : 0) + (nowSrc.visible ? nowSrc.height + nowCol.spacing : 0) + (nowRenamed.visible ? nowRenamed.implicitHeight + nowCol.spacing : 0) + (copyAnswer.visible ? copyAnswer.implicitHeight + nowCol.spacing : 0)
+    readonly property real answerRoom: nowFlick.visible ? nowFlick.height : 0   // tests: how much of the answer is on screen (#138)
     readonly property real nowWant: !root.open ? nowHead.height + root.theme.padY * 2 : nowHead.height + (nowQ.visible ? nowQ.implicitHeight : 0) + answerText.height + nowCol.spacing * 2 + root.extras + root.theme.padY * 2
 
     radius: root.theme.radius

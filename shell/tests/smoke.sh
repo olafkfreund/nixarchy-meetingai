@@ -290,7 +290,27 @@ want = {
     "summoned": ['{"meeting":"99"}', '{"meeting":"1"}'],
     "inhibitOffIdle": True, "inhibitOnRecording": True, "inhibitOffAfterStop": True,
 }
+# #138: the compact view. Moves and resizes go to the active view's keys only; reset clears only compact.
+want.update({
+    "compactOpen": {"compact": True, "opened": True, "header": True, "answer": True, "copied": True, "hidden": []},
+    "compactSurface": {"fullAnchors": False, "sizeIsCard": True, "margins": True, "screenKept": True, "noFocus": True, "maskIsCard": True, "scrim": False, "topRight": True},
+    "toggleFull": {"compact": False, "fullAnchors": True, "focus": True, "scrim": True, "button": True},
+    "toggleBack": True, "answerKeeps": True, "meetingFull": True, "pickerFull": True,
+})
+if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:
+    bad.append(f"the compact key must summon with compact:true each time: {d.get('summonedAll')}")
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
+gs, gc, gf, gr = d.get("geomStart", {}), d.get("geomCompact", {}), d.get("geomFull", {}), d.get("geomReset", {})
+if gs.get("compact") != [-1, -1, -1, -1] or gs.get("overlay") != [-1, -1, -1, -1]:
+    bad.append(f"geometry must start at defaults: {gs}")
+if -1 in gc.get("compact", [-1]) or gc.get("overlay") != gs.get("overlay") or gc.get("compact") != gc.get("geom"):
+    bad.append(f"compact move+resize must save all four compact_* keys and no overlay_*: {gc}")
+if -1 in gf.get("overlay", [-1]) or gf.get("compact") != gc.get("compact"):
+    bad.append(f"full move+resize must save all four overlay_* keys and leave compact_*: {gf}")
+if d.get("geomRestored") != gc.get("geom"):
+    bad.append(f"back in compact the compact rectangle returns: {d.get('geomRestored')} vs {gc.get('geom')}")
+if gr.get("compact") != [-1, -1, -1, -1] or gr.get("overlay") != gf.get("overlay"):
+    bad.append(f"compact reset must clear only compact_*: {gr}")
 if not str(d.get("openOutside", "")).startswith("this meeting"):
     bad.append(f"openOutside: want 'this meeting'..., got {d.get('openOutside')!r}")
 # #146: Open with the Library already on Restore refreshes the list just before it asks for the notes.
@@ -331,7 +351,7 @@ if bad:
     for b in bad:
         print("FAIL (desktop):", b, file=sys.stderr)
     sys.exit(1)
-print("desktop: copy answer, line, shortened line and notes; notes-ready dismiss, Copy, refused Copy, local flags, Open and keep routing; idle inhibit while recording ok")
+print("desktop: copy answer, line, shortened line and notes; notes-ready dismiss, Copy, refused Copy, local flags, Open and keep routing; idle inhibit while recording; compact view, key, payloads and geometry ok")
 PY
 
 # Bar menu, status chips and key commands (#126): menu per state, plain Start, chip priority, answer-ready, the Library and
