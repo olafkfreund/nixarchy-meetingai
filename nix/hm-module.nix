@@ -392,6 +392,12 @@ in
     layerRules = {
       noAnimation = lib.mkEnableOption "no open or close animation for the overlay (a Hyprland layer rule in {file}`~/.config/hypr/meetingai-binds.lua`)";
       blur = lib.mkEnableOption "blur behind the overlay (a Hyprland layer rule in {file}`~/.config/hypr/meetingai-binds.lua`)";
+      noScreenShare = lib.mkEnableOption ''
+        hiding the overlay from screen shares and screenshots (a Hyprland `no_screen_share` layer rule in
+        {file}`~/.config/hypr/meetingai-binds.lua`, checked on Hyprland 0.57). In the compact view only the
+        card is hidden. While the full view is open, its whole monitor shows black in shares and
+        screenshots, because the full view's surface covers the monitor: use the compact view while
+        presenting'';
     };
   };
 
@@ -483,6 +489,9 @@ in
         ''
         + lib.optionalString cfg.layerRules.blur ''
           hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, blur = true })
+        ''
+        + lib.optionalString cfg.layerRules.noScreenShare ''
+          hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, no_screen_share = true })
         '';
       }
     ];

@@ -117,5 +117,9 @@ None yet.
 - 1: `hyprctl eval 'hl.layer_rule({ match = { namespace = "^nixarchy-meetingai$" }, no_screen_share = true })'` → `ok` (Hyprland 0.57.0, 2026-12-07)
 - 1: `grim` with the overlay open and the rule on → DP-1 (the overlay's monitor, 2560×1440) fully black, DP-3 intact; `hyprctl layers` showed the overlay layer at 0,0 2560x1440
 - 1: `hyprctl reload`, then `grim` → overlay visible again
+- 2: `nix build .#checks.x86_64-linux.hm-layer-rules` → ok (absent by default and with blur or noAnimation alone, present with noScreenShare, no blur or no_anim in that output)
+- 2 red: the same check with the Lua line misspelled (`no_screen_sharing`) → `layer rules must follow layerRules.noAnimation, blur and noScreenShare independently, and be absent by default`
+- 2: `nix build .#checks.x86_64-linux.docs-match` → ok (README options block regenerated with `nix build .#docs`)
+- 3: docs/eval/2026-12-screen-share-layer.md
 
 ## Review triage

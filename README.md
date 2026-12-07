@@ -410,6 +410,11 @@ any key can be set to null under `keybindings`.
 
 `layerRules.blur` and `layerRules.noAnimation` (both off by default) add
 Hyprland layer rules for the overlay to the same generated binds file.
+`layerRules.noScreenShare` (off by default) hides the overlay from screen
+shares and screenshots. In the compact view only the card is hidden; while
+the full view is open its whole monitor shows black, so use the compact view
+while presenting ([measured](docs/eval/2026-12-screen-share-layer.md) on
+Hyprland 0.57).
 
 Inside the overlay: `1`, `2`, `3` send a suggestion; `Escape` closes a
 dialog, then a drawer, then the overlay; everything is reachable with `Tab`.
@@ -761,6 +766,39 @@ true
 
 
 Whether to enable no open or close animation for the overlay (a Hyprland layer rule in ` ~/.config/hypr/meetingai-binds.lua `)\.
+
+
+
+*Type:*
+boolean
+
+
+
+*Default:*
+
+```nix
+false
+```
+
+
+
+*Example:*
+
+```nix
+true
+```
+
+
+
+## programs\.nixarchy-meetingai\.layerRules\.noScreenShare
+
+
+
+Whether to enable hiding the overlay from screen shares and screenshots (a Hyprland ` no_screen_share ` layer rule in
+` ~/.config/hypr/meetingai-binds.lua `, checked on Hyprland 0\.57)\. In the compact view only the
+card is hidden\. While the full view is open, its whole monitor shows black in shares and
+screenshots, because the full view’s surface covers the monitor: use the compact view while
+presenting\.
 
 
 
