@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 138
 intent: intent/2026-12-07-138-compact-overlay.md
 ---
