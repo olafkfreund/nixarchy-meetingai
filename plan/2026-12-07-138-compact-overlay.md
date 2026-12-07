@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 138
 spec: spec/2026-12-07-138-compact-overlay.md
 tiers:
@@ -47,8 +47,17 @@ dependencies: []
   - Hidden: tabs, mode switch, transcript, suggestions, items, composer
     and Library.
 - **Focus:** `WlrLayershell.keyboardFocus` is `None` in compact and
-  `OnDemand` in full. In compact the `mask` is always the card, with no
-  scrim and no click-outside-to-close.
+  `OnDemand` in full. Compact has no scrim and no click-outside-to-close.
+- **Card-sized surface in compact (amendment for #144, owner's choice
+  2026-12-07).**
+  - In compact, the layer surface itself is only as big as the card: it
+    is anchored top-left, with margins at the card's x and y, and sized
+    to its w and h.
+  - Full keeps the full-screen surface.
+  - Only the card takes input in compact, as the spec requires, and
+    Hyprland's `no_screen_share` rule then hides only the card. The
+    #144 live check showed a full-screen surface blanks its whole
+    monitor.
 - **Geometry:**
   - New numeric settings `compact_x`, `compact_y`, `compact_w` and
     `compact_h` (-1 = default) are stored like `overlay_*`.
@@ -113,9 +122,20 @@ dependencies: []
        keys of the active prefix only;
      - the `PanelWindow` (line 286):
        - `keyboardFocus: root.compact ? WlrKeyboardFocus.None : WlrKeyboardFocus.OnDemand`;
-       - `mask: Region { item: (backend.recording || root.compact) ? card : full }`;
+       - anchors: all four edges in full; only `top` and `left` in
+         compact. In compact, `margins.left`/`margins.top` are `geom.x`
+         and `geom.y`, and `implicitWidth`/`implicitHeight` are `geom.w`
+         and `geom.h`;
+       - the `card` sits at 0,0 and fills the window in compact, and at
+         `geom` in full (line 306);
+       - `mask`: unchanged in full; in compact the whole (card-sized)
+         window;
        - the scrim `Rectangle` and the click-outside `MouseArea` (lines
          300-302) get `&& !root.compact`;
+       - `winW`/`winH` (lines 297-298) come from the screen
+         (`win.screen.width`/`height`), not from the window's size. In
+         compact the window is card-sized, so `geom`'s clamps would
+         otherwise collapse.
      - inside `card`, when compact:
        - a compact header (`objectName: "compactHeader"`) with the same
          `MouseArea` as `Header.qml:49-56`: press, move, release
@@ -145,8 +165,14 @@ dependencies: []
 
    → verify with `nix develop .#shell -c bash shell/tests/lint.sh` and
    step 4.
-   Traps: if `keyboardFocus` does not apply live while mapped, toggle
-   `win.visible` around the change and record it under Deviations.
+   Traps:
+   - If `keyboardFocus`, the anchors or the size do not apply live while
+     mapped, toggle `win.visible` around the switch, and record it under
+     Deviations.
+   - A drag in compact moves the surface's margins on every step. If
+     that jitters on p620, move the card inside the window while
+     dragging and set the margins on release (`endGrab`), and record it
+     under Deviations.
 3. **IPC and bind.**
    - `shell/Service.qml`: `function compact()` is
      `root.shell.summon("nixarchy.meetingai", "{\"compact\":true}")`, the
@@ -179,8 +205,13 @@ dependencies: []
         visible and hold the streamed answer's text, and `copyAnswer`
         copies it. The composer, transcript, Library and `compactButton`
         are not visible, and the composer has no `activeFocus`.
-     2. While idle (not recording), the window mask item is `card`,
-        so a click outside the card does not close the overlay.
+     2. In compact, while idle (not recording):
+        - the window's anchors are top and left only;
+        - its size equals the card's (`geom.w`×`geom.h`), and its
+          margins equal `geom.x`/`geom.y`;
+        - `winW`/`winH` still equal the screen size;
+        - the scrim is not visible.
+        Back in full, the window fills the screen again.
      3. Closed, then `open('{"compact":true}')`: opens in compact. The
         same payload again goes to full, and once more back to compact
         (the IPC verb's path).
