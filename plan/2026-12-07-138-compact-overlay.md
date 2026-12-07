@@ -306,10 +306,37 @@ ignored by older builds, so no migration is needed.
     the answer must have at least two lines of room, using a new
     `NowCard.answerRoom`. The `GEO` dump lists only text that fits
     entirely in its clip, so it can't show a long, scrolling answer.
+- **Codex diff review fixes:**
+  - drags in compact use screen coordinates (`screenPt()`);
+  - the preview and the confirm dialog are hidden in compact and kept
+    for the full view;
+  - `setCompact()` compares with the stored value;
+  - errors show in compact;
+  - screen size changes re-sync the area;
+  - the compact Now card cannot collapse (`NowCard.collapsible`).
+
+  On the test side:
+  - the geometry phases check exact deltas, the header double-click, and
+    the daemon's write log;
+  - a drag step follows the moving window;
+  - `meetingFull` checks the requested meeting's title;
+  - the shots crop the layer itself on Hyprland and assert the
+    top-right position.
 - **Files added beyond the list:** `shell/NowCard.qml` (`answerRoom`) and
   `shell/tests/harness-live.qml` (the `COMPACT` dump).
 
 ## Evidence
+
+- 1: `cargo test settings` → 28 passed; `cargo test` → all suites ok; `cargo clippy --all-targets -- -D warnings` → clean
+- 1 red: `cargo test profiles_documents_live_prompt_reset_and_overlay_settings` with `compact_w` missing from `NUMERIC_SETTINGS` → `left: (String("-1"), Bool(false)) right: (Number(-1), Bool(false))`
+- 2: `nix develop .#shell -c bash shell/tests/lint.sh` → exit 0
+- 2 red: `bash shell/tests/smoke.sh` with `screenPt()` returning window coordinates → `FAIL (desktop): compact move (-40,+40) and resize (+30) must be saved to compact_* only`
+- 3: `nix build .#checks.x86_64-linux.hm-binds .#checks.x86_64-linux.hm-layer-rules` → ok
+- 4: `nix develop .#shell -c bash shell/tests/smoke.sh` → `smoke ok` (desktop: compact view, key, payloads and geometry)
+- 4: `nix develop .#shell -c bash shell/tests/keys.sh` → `keys ok` (compactButton reached; Ctrl+. → compact without focus)
+- 4: `SCENARIO=compact SCALE=100|150 MEETINGAI_GEOMETRY=1 bash shell/tests/live-shots.sh` → both exit 0
+- 4 red: the same shots at 150% with the fixed 420×220 default → `FAIL (compact): the answer gets 0.6 lines of room, want at least 2`
+- 5: `nix build .#checks.x86_64-linux.docs-match` → ok
 
 ## Review triage
 
@@ -321,3 +348,14 @@ ignored by older builds, so no migration is needed.
 - codex r1 F5 the header controls are in `Header.qml`, keys.sh needs the new stop, and `openModelPicker()` is a separate entry point => fixed (files list; step 2 Header.qml and `openModelPicker`; step 4 keys checks)
 - codex r1 F6 the Rust model test can't catch a missing `NUMERIC_SETTINGS` entry; the array length and the exhaustive literal were unnamed => fixed (step 1 daemon JSON-type test, length 41→46, literal at line 624)
 - codex r1 F7 appending `compact` after `pause` breaks `lib.init five` => fixed (step 3 inserts it before `pause`)
+- codex-diff r1: 10 findings
+- codex-diff r1 F1 [blocker] compact drags used window coordinates while the window moves => fixed (`screenPt()`; harness drag step that follows the window; red run)
+- codex-diff r1 F2 [blocker] the preview and the confirm dialog stayed over the compact card => fixed (hidden in compact, kept for full)
+- codex-diff r1 F3 a Library or meeting payload before settings load could reopen compact => fixed (`setCompact` compares with the stored value)
+- codex-diff r1 F4 a failed answer showed "No answer yet" in compact => fixed (the error shows the card)
+- codex-diff r1 F5 a resolution change on the same screen left stale bounds => fixed (screen width/height changes re-sync)
+- codex-diff r1 F6 the geometry checks passed a move that did nothing, skipped the double-click and the daemon writes => fixed (exact deltas, header double-click, daemon log)
+- codex-diff r1 F7 the surface and routing checks were loose (one anchor, screen size, meeting) => fixed (all four anchors, real screen size, the meeting's title); composer `activeFocus` rejected: the layer's keyboard focus None is what keeps keys away
+- codex-diff r1 F8 on Hyprland the crop took a quarter of the card-sized layer and position was not asserted => fixed (crop the layer itself; COMPACT dumps assert top right)
+- codex-diff r1 F9 the compact Now card offered a collapse button that did nothing => fixed (`collapsible: false`)
+- codex-diff r1 F10 a wrong summon payload raised NameError before `bad` existed => fixed (checked after `bad` is built)

@@ -293,24 +293,30 @@ want = {
 # #138: the compact view. Moves and resizes go to the active view's keys only; reset clears only compact.
 want.update({
     "compactOpen": {"compact": True, "opened": True, "header": True, "answer": True, "copied": True, "hidden": []},
-    "compactSurface": {"fullAnchors": False, "sizeIsCard": True, "margins": True, "screenKept": True, "noFocus": True, "maskIsCard": True, "scrim": False, "topRight": True},
-    "toggleFull": {"compact": False, "fullAnchors": True, "focus": True, "scrim": True, "button": True},
+    "compactSurface": {"anchors": [True, True, False, False], "sizeIsCard": True, "margins": True, "screen": True, "noFocus": True, "maskIsCard": True, "scrim": False, "topRight": True},
+    "toggleFull": {"compact": False, "anchors": [True, True, True, True], "fillsScreen": True, "focus": True, "scrim": True, "button": True},
     "toggleBack": True, "answerKeeps": True, "meetingFull": True, "pickerFull": True,
 })
+bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:
     bad.append(f"the compact key must summon with compact:true each time: {d.get('summonedAll')}")
-bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 gs, gc, gf, gr = d.get("geomStart", {}), d.get("geomCompact", {}), d.get("geomFull", {}), d.get("geomReset", {})
+x, y, w, h = gs.get("geom", [0, 0, 0, 0])
 if gs.get("compact") != [-1, -1, -1, -1] or gs.get("overlay") != [-1, -1, -1, -1]:
     bad.append(f"geometry must start at defaults: {gs}")
-if -1 in gc.get("compact", [-1]) or gc.get("overlay") != gs.get("overlay") or gc.get("compact") != gc.get("geom"):
-    bad.append(f"compact move+resize must save all four compact_* keys and no overlay_*: {gc}")
-if -1 in gf.get("overlay", [-1]) or gf.get("compact") != gc.get("compact"):
-    bad.append(f"full move+resize must save all four overlay_* keys and leave compact_*: {gf}")
-if d.get("geomRestored") != gc.get("geom"):
-    bad.append(f"back in compact the compact rectangle returns: {d.get('geomRestored')} vs {gc.get('geom')}")
+if gc.get("compact") != [x - 40, y + 40, w, h + 30] or gc.get("overlay") != [-1, -1, -1, -1]:
+    bad.append(f"compact move (-40,+40) and resize (+30) must be saved to compact_* only: start {gs.get('geom')}, got {gc}")
+fx, fy, fw, fh = d.get("fullStart", [0, 0, 0, 0])
+if gf.get("overlay") != [fx - 30, fy - 20, fw + 60, fh] or gf.get("compact") != gc.get("compact"):
+    bad.append(f"full move (-30,-20) and resize (+60) must be saved to overlay_* only: start {d.get('fullStart')}, got {gf}")
+if d.get("geomRestored") != gc.get("compact"):
+    bad.append(f"back in compact the compact rectangle returns: {d.get('geomRestored')} vs {gc.get('compact')}")
 if gr.get("compact") != [-1, -1, -1, -1] or gr.get("overlay") != gf.get("overlay"):
-    bad.append(f"compact reset must clear only compact_*: {gr}")
+    bad.append(f"the compact header's double-click must clear only compact_*: {gr}")
+dlog_all = open(sys.argv[2]).read()
+for k in "xywh":
+    if dlog_all.count(f"settings.set compact_{k}") < 2 or dlog_all.count(f"settings.set overlay_{k}") < 1:
+        bad.append(f"the daemon must receive compact_{k} (save and reset) and overlay_{k}")
 if not str(d.get("openOutside", "")).startswith("this meeting"):
     bad.append(f"openOutside: want 'this meeting'..., got {d.get('openOutside')!r}")
 # #146: Open with the Library already on Restore refreshes the list just before it asks for the notes.

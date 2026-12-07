@@ -57,8 +57,11 @@ if len(sys.argv) > 5 and "x" in sys.argv[5]:
 print("%d,%d %dx%d" % (x + (w - cw) / 2, y + (h - ch) / 2, cw, ch))' $layer $size
 }
 sleep 3.4; g=$(geom)
-# compact (#138): the card is top right on a card-sized surface; crop the monitor's top-right quarter
-if [ "$scenario" = compact ]; then read -r lx ly lw lh < "$work/layer"; g="$((${lx%.*} + ${lw%.*} / 2)),${ly%.*} $((${lw%.*} / 2))x$((${lh%.*} / 2))"; fi
+# compact (#138): on Hyprland the layer is the card itself; headless reports the whole output, so take its top-right quarter
+if [ "$scenario" = compact ]; then
+    read -r lx ly lw lh < "$work/layer"
+    if [ "$HEADLESS" = 1 ]; then g="$((${lx%.*} + ${lw%.*} / 2)),${ly%.*} $((${lw%.*} / 2))x$((${lh%.*} / 2))"; else g="${lx%.*},${ly%.*} ${lw%.*}x${lh%.*}"; fi
+fi
 # name:seconds to wait before the crop (the harness opens Settings at 16 s)
 case $scenario in
     r5) frames="1-resized:1 2-profiles:4.5 3-prompts:4" ;;
@@ -200,6 +203,9 @@ d = [json.loads(l[l.index("COMPACT ") + 8:]) for l in open(sys.argv[1], errors="
 room = [x["answerRoom"] / x["answerLine"] for x in d if x.get("compact") and x.get("answerRoom", 0) > 0]
 if not room or max(room) < 2:
     sys.exit(f"FAIL (compact): the answer gets {max(room) if room else 0:.1f} lines of room, want at least 2")
+pos = [x for x in d if x.get("compact")]
+if not pos or not all(p["geom"]["x"] > p["screen"][0] / 2 and 0 < p["geom"]["y"] < p["screen"][1] / 4 and p["geom"]["x"] + p["geom"]["w"] <= p["screen"][0] for p in pos):
+    sys.exit(f"FAIL (compact): the card must sit top right on the screen: {[(p['geom'], p['screen']) for p in pos][:2]}")
 PY
     fi
 fi

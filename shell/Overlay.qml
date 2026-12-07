@@ -72,7 +72,8 @@ Item {
     property var liveModels: []
     // Compact view (#138): only the Now card, top right, on a card-sized surface that takes no keyboard focus.
     readonly property bool compact: backend.settings.overlay_compact === true
-    function setCompact(on) { if (root.compact !== on) { root.live = null; backend.setSetting("overlay_compact", on); } }
+    // Compared with the stored value, not `compact`: a request before settings load must still be written.
+    function setCompact(on) { if (backend.settings.overlay_compact !== on) { root.live = null; backend.setSetting("overlay_compact", on); } }
     function toggleCompact() { root.setCompact(!root.compact); }
     // Card geometry. Settings overlay_x/y/w/h, or compact_x/y/w/h in compact (-1 = default), persist it; `live` overrides while dragging.
     readonly property string geomKey: root.compact ? "compact_" : "overlay_"
@@ -97,10 +98,12 @@ Item {
         return { x: root.clamp(x, 0, Math.max(0, root.winW - w)), y: root.clamp(y, 0, Math.max(0, root.winH - h)), w: w, h: h };
     }
     property var grab: null
-    function beginGrab(gx, gy) { root.grab = { gx: gx, gy: gy, r: root.geom }; }
+    // Pointer positions arrive in window coordinates; in compact the window moves with the card, so add its offset.
+    function screenPt(gx, gy) { return root.compact ? { x: gx + win.margins.left, y: gy + win.margins.top } : { x: gx, y: gy }; }
+    function beginGrab(gx, gy) { var p = root.screenPt(gx, gy); root.grab = { gx: p.x, gy: p.y, r: root.geom }; }
     // edges: any of "l" "r" "t" "b"; "m" moves
     function dragTo(edges, gx, gy) {
-        var g = root.grab, o = g.r, dx = gx - g.gx, dy = gy - g.gy;
+        var g = root.grab, o = g.r, p = root.screenPt(gx, gy), dx = p.x - g.gx, dy = p.y - g.gy;
         var mw = Math.max(root.minW, root.winW - root.edgeGap * 2), mh = Math.max(root.minH, root.winH - root.edgeGap * 2);
         var n = { x: o.x, y: o.y, w: o.w, h: o.h };
         if (edges === "m") { n.x = o.x + dx; n.y = o.y + dy; }
@@ -211,7 +214,7 @@ Item {
         var st = backend.settings, keys = ["x", "y", "w", "h"];
         return {
             compact: root.compact, opened: root.opened, library: root.library,
-            fullAnchors: win.anchors.bottom && win.anchors.right, winSize: [win.width, win.height], margins: [win.margins.left, win.margins.top],
+            anchors: [win.anchors.top, win.anchors.left, win.anchors.bottom, win.anchors.right], fullAnchors: win.anchors.bottom && win.anchors.right, winSize: [win.width, win.height], margins: [win.margins.left, win.margins.top],
             screen: [root.winW, root.winH], geom: root.geom, noFocus: win.WlrLayershell.keyboardFocus === WlrKeyboardFocus.None,
             maskIsCard: win.mask.item === card, scrim: win.contentItem.children.some(function(c) { return c.objectName === "scrim" && c.visible; }),
             answerRoom: compactNow.answerRoom, answerLine: metrics.nowBody,
@@ -341,6 +344,7 @@ Item {
         onWidthChanged: syncArea()
         onHeightChanged: syncArea()
         onScreenChanged: syncArea()
+        Connections { target: win.screen; ignoreUnknownSignals: true; function onWidthChanged() { win.syncArea(); } function onHeightChanged() { win.syncArea(); } }
         mask: Region { item: backend.recording || root.compact ? card : full }
         Item { id: full; anchors.fill: parent }
         Rectangle { objectName: "scrim"; visible: !backend.recording && !root.compact; anchors.fill: parent; color: Commons.Color.menu.scrim }
@@ -412,7 +416,8 @@ Item {
                     status: root.status
                     themedLinks: root.themedLinks
                     open: true
-                    visible: backend.now.turn >= 0 || backend.answering || backend.now.body !== ""
+                    collapsible: false
+                    visible: backend.now.turn >= 0 || backend.answering || backend.now.body !== "" || !!backend.now.error
                     width: parent.width
                     height: parent.height - compactHeader.height - parent.spacing
                 }
@@ -956,7 +961,7 @@ Item {
 
             // Scrollable preview of a chip or a sent reference.
             Rectangle {
-                visible: root.previewText !== ""
+                visible: root.previewText !== "" && !root.compact   // kept for the full view
                 anchors.fill: parent
                 anchors.margins: Style.space(40)
                 color: root.solid
@@ -994,7 +999,7 @@ Item {
             Grip { edges: "tr"; cursorShape: Qt.SizeBDiagCursor; x: parent.width - 12; y: 0; width: 12; height: 12 }
             Grip { edges: "bl"; cursorShape: Qt.SizeBDiagCursor; x: 0; y: parent.height - 12; width: 12; height: 12 }
 
-            Confirm { id: confirm; theme: metrics; anchors.fill: parent }
+            Confirm { id: confirm; theme: metrics; anchors.fill: parent; visible: confirm.opened && !root.compact }   // a pending question waits for the full view
         }
     }
 }
