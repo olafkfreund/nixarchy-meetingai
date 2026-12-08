@@ -224,7 +224,8 @@ ShellRoot {
                 root.out.briefTeam = root.briefShown(card) && root.shownTexts(card).indexOf("Nothing captured yet") < 0;
                 root.click(root.find(card, "briefClose"));
             } else if (root.phase === 74) {   // closed: the team items come back
-                root.out.briefClosed = !root.find(card, "briefHeader") && root.shownTexts(root.find(card, "itemsPanel")).indexOf("Nothing captured yet") >= 0;
+                root.out.briefClosed = !root.find(card, "briefHeader") && root.shownTexts(root.find(card, "itemsPanel")).indexOf("Nothing captured yet") >= 0
+                    && overlay.lastOpen === false;   // the brief did not open the user's Last time drawer
                 // A Last time request in flight (team + series), then the brief opens: its late reply must not land.
                 tc.send("test.series", { id: "s1" }, function() { overlay.open('{"view":"brief","key":"k1"}'); });
             } else if (root.phase === 76) {

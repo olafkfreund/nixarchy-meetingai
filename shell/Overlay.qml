@@ -74,8 +74,7 @@ Item {
     property int lastSeq: 0       // a reply only lands if no newer request (or the brief) came since
     function openBrief(key) {
         root.library = false;
-        root.briefOpen = true;
-        root.lastOpen = true;
+        root.briefOpen = true;   // ItemsPanel shows the brief's drawer itself; the user's Last time toggle is left alone
         root.brief = {};
         root.lastTime = null;
         const seq = ++root.lastSeq;

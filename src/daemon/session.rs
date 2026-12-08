@@ -1837,7 +1837,9 @@ impl Daemon {
         let mut event = if enabled {
             let out = super::calendar::fetch(&self.gog_program, now).await;
             let spans = out.as_deref().map(super::calendar::spans);
-            candidate = out.as_deref().map(|o| super::calendar::next_linked(o, now));
+            candidate = out
+                .as_deref()
+                .and_then(|o| super::calendar::next_linked(o, now));
             let mut g = self.inner.lock();
             if let Some(spans) = &spans {
                 g.calendar_spans.clone_from(spans);
@@ -1878,6 +1880,17 @@ impl Daemon {
         if !enabled {
             self.set_brief(None);
         } else if let Some(mut next) = candidate {
+            {
+                // A different event replaces the pending brief now, before the attendee lookup
+                // below can wait: the old one's timer must not fire meanwhile.
+                let mut g = self.inner.lock();
+                if g.brief.as_ref().map(brief_key) != next.as_ref().map(brief_key) {
+                    if let Some(timer) = g.brief_timer.take() {
+                        timer.abort();
+                    }
+                    g.brief = None;
+                }
+            }
             if let Some(n) = next.as_mut() {
                 let same = |e: &super::calendar::Event| {
                     e.calendar_id == n.calendar_id && e.event_id == n.event_id
@@ -1887,7 +1900,7 @@ impl Daemon {
                     let g = self.inner.lock();
                     event
                         .as_ref()
-                        .filter(|e| same(e) && !e.attendees.is_empty())
+                        .filter(|e| same(e))
                         .or(g.brief.as_ref().filter(|e| same(e)))
                         .map(|e| e.attendees.clone())
                 };
@@ -6376,7 +6389,8 @@ impl Daemon {
         if let Some(timer) = g.brief_timer.take() {
             timer.abort();
         }
-        g.brief = next;
+        // With the calendar off nothing is pending, even if a poll that began before finishes now.
+        g.brief = next.filter(|_| g.settings.calendar_enabled);
         let Some(e) = g.brief.as_ref() else { return };
         let key = brief_key(e);
         let Some(delay) = brief_delay(
@@ -8974,7 +8988,17 @@ impl Daemon {
                 Ok(json!({"text": text}))
             }
             "settings.get" => Ok(Value::Object(self.settings_reply(&self.inner.lock())?)),
-            "settings.set" => self.settings_set(parse(args)?),
+            "settings.set" => {
+                let args: protocol::SettingSet = parse(args)?;
+                let rearm = matches!(args.key.as_str(), "calendar_enabled" | "brief_minutes");
+                let set = self.settings_set(args);
+                if set.is_ok() && rearm {
+                    // A new lead time re-arms the pending brief; the calendar turned off drops it.
+                    let pending = self.inner.lock().brief.clone();
+                    self.set_brief(pending);
+                }
+                set
+            }
             "settings.search" => self.settings_search(&parse::<protocol::QueryArg>(args)?.query),
             "profiles.list" | "profiles.save" | "profiles.delete" | "profiles.select"
             | "profiles.rename" | "profiles.detach" => self.profiles(cmd, args),
@@ -17705,6 +17729,53 @@ cat "$0.json"
     }
 
     #[tokio::test]
+    async fn a_replaced_brief_never_fires_even_when_its_timer_wakes() {
+        let d = daemon();
+        d.inner.lock().settings.calendar_enabled = true;
+        d.inner.lock().settings.brief_minutes = 1; // nothing due yet
+        let mut events = d.subscribe();
+        let a = brief_event("a", now_ms() + 5 * 60_000);
+        d.set_brief(Some(a.clone()));
+        d.set_brief(Some(brief_event("b", now_ms() + 9 * 60_000)));
+        d.fire_brief(&brief_key(&a)); // A's timer woke after B replaced it
+        assert!(briefs(&mut events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_lead_time_and_the_calendar_switch_rearm_or_drop_the_brief() {
+        let d = daemon();
+        {
+            let mut g = d.inner.lock();
+            store::set(g.db.connection(), "calendar_enabled", "true").unwrap();
+            store::set(g.db.connection(), "brief_minutes", "0").unwrap();
+            g.settings = Settings::load(&g.db).unwrap();
+        }
+        let mut events = d.subscribe();
+        let a = brief_event("a", now_ms() + 60_300);
+        d.set_brief(Some(a.clone()));
+        let set = |key: &str, value: Value| {
+            let (d, key) = (d.clone(), key.to_owned());
+            async move {
+                d.handle("settings.set", json!({"key": key, "value": value}), None)
+                    .await
+                    .unwrap();
+            }
+        };
+        // Off (0), then a one-minute lead: the pending brief is re-armed and due in 0.3 s.
+        set("brief_minutes", json!(1)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(briefs(&mut events).len(), 1);
+        // The calendar turned off drops the pending brief at once.
+        set("calendar_enabled", json!(false)).await;
+        assert!(d.inner.lock().brief.is_none());
+        let r = d
+            .handle("brief.get", json!({"key": brief_key(&a)}), None)
+            .await
+            .unwrap();
+        assert_eq!(r["event"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn brief_get_returns_the_pending_event_its_series_and_last_time() {
         let d = daemon();
         d.inner.lock().settings.calendar_enabled = true;
@@ -17770,6 +17841,21 @@ cat "$0.json"
         );
         assert_eq!(r["last"]["recap"], "Shipped on Friday");
         assert_eq!(r["last"]["items"][0]["text"], "Send the deck");
+        // Privacy that cannot be decided (the active meeting's candidate does not match) hides the
+        // recap too, and keeps the items.
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = Some(m.clone());
+            g.candidate = Some("someone-else".into());
+        }
+        let r = get(&brief_key(&rec)).await;
+        assert_eq!(r["last"]["recap"], "");
+        assert_eq!(r["last"]["items"][0]["text"], "Send the deck");
+        {
+            let mut g = d.inner.lock();
+            g.meeting_id = None;
+            g.candidate = None;
+        }
         // A local-only last meeting keeps its items but not its recap.
         {
             let g = d.inner.lock();

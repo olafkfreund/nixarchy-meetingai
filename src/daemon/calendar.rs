@@ -187,15 +187,22 @@ fn event_of(e: &Value) -> Option<Event> {
 }
 
 /// The brief candidate (#130): the earliest linked, titled event within the window that has not
-/// started. Separate from `pick`, which can still hold a meeting that is ending.
-pub fn next_linked(json: &str, now: i64) -> Option<Event> {
+/// started. Separate from `pick`, which can still hold a meeting that is ending. The outer `None`
+/// means the output was not an event list, so a bad answer never cancels a pending brief.
+pub fn next_linked(json: &str, now: i64) -> Option<Option<Event>> {
     let root: Value = serde_json::from_str(json).ok()?;
+    if !(root.is_array() || root["events"].is_array() || root["items"].is_array()) {
+        return None;
+    }
     let linked_all: Vec<&Value> = events(&root).iter().filter(|e| linked(e)).collect();
-    let mut next = linked_all
+    let Some(mut next) = linked_all
         .iter()
         .filter_map(|e| event_of(e))
         .filter(|e| e.start > now && e.current(now))
-        .min_by_key(|e| e.start)?;
+        .min_by_key(|e| e.start)
+    else {
+        return Some(None);
+    };
     // Another linked event overlapping it: its recurrence is not trusted (as in `pick`).
     next.ambiguous = linked_all.iter().any(|e| {
         let (Some(start), Some(end)) = (moment(&e["start"]), moment(&e["end"])) else {
@@ -205,7 +212,7 @@ pub fn next_linked(json: &str, now: i64) -> Option<Event> {
             && next.start < end
             && (e["id"].as_str().unwrap_or_default() != next.event_id || start != next.start)
     });
-    Some(next)
+    Some(Some(next))
 }
 
 pub fn pick(json: &str, now: i64) -> Option<Event> {
@@ -285,7 +292,11 @@ async fn fetch_events(program: &str, from: i64, to: i64, all_pages: bool) -> Opt
 /// Copy the held attendees when `next` is the same event; true when a raw fetch is still needed.
 pub fn carry(held: Option<&Event>, next: &mut Event) -> bool {
     match held {
-        Some(h) if !next.event_id.is_empty() && h.event_id == next.event_id => {
+        Some(h)
+            if !next.event_id.is_empty()
+                && h.event_id == next.event_id
+                && h.calendar_id == next.calendar_id =>
+        {
             next.attendees.clone_from(&h.attendees);
             false
         }
@@ -534,17 +545,22 @@ mod tests {
             "a",
             "the held event is still A"
         );
-        let next = next_linked(&list, now).unwrap();
+        let next = next_linked(&list, now).unwrap().unwrap();
         assert_eq!((next.event_id.as_str(), next.ambiguous), ("b", false));
-        // Once every linked event has started, there is no candidate.
-        assert!(next_linked(&list, parse_time(&at(10, 1)).unwrap()).is_none());
+        // Once every linked event has started, there is no candidate; an unreadable answer is no list.
+        assert_eq!(
+            next_linked(&list, parse_time(&at(10, 1)).unwrap()),
+            Some(None)
+        );
+        assert_eq!(next_linked("not json", now), None);
+        assert_eq!(next_linked(r#"{"error":"x"}"#, now), None);
         // An overlapping linked event makes the candidate's recurrence untrusted.
         let overlap = json!([
             ev("b", at(10, 0), at(10, 30)),
             ev("c", at(10, 5), at(10, 20))
         ])
         .to_string();
-        assert!(next_linked(&overlap, now).unwrap().ambiguous);
+        assert!(next_linked(&overlap, now).unwrap().unwrap().ambiguous);
     }
 
     #[test]
@@ -591,6 +607,13 @@ mod tests {
         assert!(carry(Some(&held), &mut other));
         assert!(other.attendees.is_empty());
         assert!(carry(None, &mut other));
+        // The same event id in another calendar is another event: its names are not copied.
+        let mut elsewhere = Event {
+            calendar_id: "d".into(),
+            ..ev("a", &[])
+        };
+        assert!(carry(Some(&held), &mut elsewhere));
+        assert!(elsewhere.attendees.is_empty());
     }
 
     #[tokio::test]
