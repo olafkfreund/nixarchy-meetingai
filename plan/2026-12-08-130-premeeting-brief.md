@@ -263,6 +263,8 @@ settings table unused.
   harness gets a visible-only text helper (`shownTexts`): `texts()`
   also collects hidden items. With a brief open, the drawer shows only
   when there is an earlier meeting (the team rule showed an empty one).
+- Step 4: the paragraph is its own `## Before a meeting` section, just
+  before "During a meeting".
 
 ## Evidence
 
@@ -284,6 +286,10 @@ settings table unused.
 - 3: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0
 - 3: `nix develop .#shell -c bash shell/tests/keys.sh` → rc 0
 - 3 red: the desktop run with the Last time reply's sequence check removed → FAIL (desktop): lateReplyIgnored: want True, got False
+
+- 4: 38b86ac
+- 4: `timeout 900 nix build .#checks.x86_64-linux.docs-match` → exit 0
+- 4: the README checker against `origin/main:README.md` → no paragraph missing, anchors ok, keys ok (11)
 
 ## Review triage
 
