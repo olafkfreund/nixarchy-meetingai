@@ -46,6 +46,7 @@ Item {
     function addChip(chip) { root.chips = root.chips.concat([chip]); }
 
     function focusInput() { input.forceActiveFocus(); }
+    function restoreNote(text) { if (input.text === "") input.text = "- " + text; }   // a rejected note comes back to fix
 
     function send() {
         var t = input.text.trim();

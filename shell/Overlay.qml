@@ -551,6 +551,7 @@ Item {
                         onSubmit: function(text, chips) { root.submit(text, chips, backend.quote); }
                         onNote: function(text) {
                             backend.send("notes.typed.add", { text: text }, function(r) {
+                                if (!r.ok) composer.restoreNote(text);
                                 composer.noteStatus = !r.ok ? "Error: " + String(r.error) : (r.data.t === null || r.data.t === undefined) ? "Noted" : "Noted \u00b7 " + backend.fmtTime(r.data.t);
                                 noteClear.restart();
                             });

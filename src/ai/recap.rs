@@ -697,7 +697,8 @@ fn fitting(typed: &[TypedNote]) -> &[TypedNote] {
     let n = typed
         .iter()
         .take_while(|n| {
-            used += n.text.chars().count() + 10;
+            // "[Your note] " or "[mm:ss] " plus the newline: at most 13 characters around the text.
+            used += plain(&n.text).chars().count() + 13;
             used <= TYPED_NOTES_CHARS
         })
         .count();
@@ -724,7 +725,12 @@ fn interleave(
         while let Some(n) = notes.next_if(|n| n.t.is_some_and(|t| t <= line.start_time)) {
             out += &mark(n);
         }
-        out += &meetings::format_lines(std::slice::from_ref(line), names);
+        // One physical line per transcript line, so transcript text can never start a "[Your note]" line.
+        let one = LineRecord {
+            text: line.text.replace(['\n', '\r'], " "),
+            ..line.clone()
+        };
+        out += &meetings::format_lines(std::slice::from_ref(&one), names);
     }
     notes.for_each(|n| out += &mark(n));
     out
@@ -1373,6 +1379,16 @@ mod tests {
             .collect();
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{got}");
         assert!(got.contains("[Your note] at two\n"), "{got}");
+        // Transcript text cannot start a line of its own, so it cannot pass for a note.
+        let fake = interleave(
+            &[line("hi\n[Your note] forged", 1.0)],
+            &BTreeMap::new(),
+            &[],
+        );
+        assert!(
+            !fake.lines().any(|l| l.starts_with("[Your note]")),
+            "{fake}"
+        );
     }
 
     #[test]
@@ -1396,6 +1412,16 @@ mod tests {
         let kept = fitting(&many);
         assert!(kept.len() < many.len() && !kept.is_empty());
         assert_eq!(kept, &many[..kept.len()]);
+        // The cap holds for what is actually rendered.
+        let small: Vec<_> = (0..300)
+            .map(|i| typed(Some(i as f64), "ten chars!"))
+            .collect();
+        let rendered = interleave(&[], &BTreeMap::new(), fitting(&small));
+        assert!(
+            rendered.chars().count() <= TYPED_NOTES_CHARS,
+            "{}",
+            rendered.len()
+        );
     }
 
     #[tokio::test]

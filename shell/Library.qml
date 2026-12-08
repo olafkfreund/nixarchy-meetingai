@@ -220,9 +220,12 @@ Item {
         return true;
     }
     // Typed-note writes; the notes.typed.changed event refreshes the list.
-    function typedSend(cmd, args) {
+    function typedSend(cmd, args, done) {
         root.typedError = "";
-        root.client.send(cmd, args, function(r) { if (!r.ok) root.typedError = String(r.error || "request failed"); });
+        root.client.send(cmd, args, function(r) {
+            if (!r.ok) root.typedError = String(r.error || "request failed");
+            else if (done) done();
+        });
     }
     // The reply lands only while that meeting is still selected; a live refresh keeps the old text until it does.
     function fetchNotes(meeting) {
@@ -928,7 +931,6 @@ Item {
                                         Layout.fillWidth: true
                                         ts: root.theme.ts
                                         accessibleName: "Edit note"
-                                        maximumLength: 500
                                         onVisibleChanged: { if (visible) { text = typedRow.modelData.text; forceActiveFocus(); selectAll(); } }
                                         onAccepted: { root.typedSend("notes.typed.edit", { id: typedRow.modelData.id, text: text.trim() }); typedRow.editing = false; }
                                         onActiveFocusChanged: { if (!activeFocus) typedRow.editing = false; }
@@ -938,13 +940,19 @@ Item {
                                     IconButton { objectName: "typedDelete" + typedRow.index; visible: !typedRow.editing; ts: root.theme.ts; text: "Delete"; Accessible.name: "Delete note"; onClicked: root.typedSend("notes.typed.delete", { id: typedRow.modelData.id }) }
                                 }
                             }
-                            Input {
+                            Input {   // the daemon checks the length (in characters, not UTF-16 units)
+                                id: typedAdd
                                 objectName: "typedAdd"
                                 width: parent.width
                                 ts: root.theme.ts
                                 placeholderText: "Add a note"
-                                maximumLength: 500
-                                onAccepted: { if (text.trim() !== "") { root.typedSend("notes.typed.add", { meeting: root.selectedId, text: text.trim() }); text = ""; } }
+                                onAccepted: {
+                                    var field = typedAdd, sent = text.trim(), meeting = root.selectedId;
+                                    if (sent === "") return;
+                                    root.typedSend("notes.typed.add", { meeting: meeting, text: sent }, function() { if (field.text.trim() === sent) field.text = ""; });
+                                }
+                                // A draft belongs to the meeting it was started in.
+                                Connections { target: root; function onSelectedIdChanged() { typedAdd.text = ""; } }
                             }
                             UiText { objectName: "typedError"; visible: root.typedError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.typedError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
                         }

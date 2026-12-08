@@ -284,25 +284,34 @@ ShellRoot {
             } else if (root.phase === 25) {
                 var cap = root.find(card, "noteCaption");
                 root.out.noteCaption = !!cap && cap.visible && String(cap.text) === "Noted \u00b7 0:42";
+                var tl = root.find(card, "composerInput");
+                tl.text = "- " + "x".repeat(501); comp.send();
+            } else if (root.phase === 26) {   // a rejected note comes back to fix, with the error
+                var tr = root.find(card, "composerInput"), ec = root.find(card, "noteCaption");
+                root.out.rejectedNoteKept = tr.text === "- " + "x".repeat(501) && !!ec && String(ec.text).indexOf("Error:") === 0;
+                tr.text = "";
+                if (c) c.send("test.recap_ready", { meeting: "1" });
                 overlay.showLibrary("restore");
                 noteBtn = root.find(card, "openNotes");
                 if (noteBtn) root.press(noteBtn);
-            } else if (root.phase === 26) {
+            } else if (root.phase === 27) {
                 var add = root.find(card, "typedAdd");
                 root.out.typedSection = !!root.find(card, "typedNotes") && !!add;
+                root.out.regenerateHiddenBeforeTyped = !root.find(card, "regenerateNotes");
                 if (add) { add.text = "added later"; add.accepted(); }
-            } else if (root.phase === 27) {
-                root.out.typedListed = root.visibleText(card, "after \u00b7 added later") !== "";
-                root.out.regenerateAfterTyped = !!root.find(card, "regenerateNotes");
-                root.press(root.find(card, "typedEditButton0"));
             } else if (root.phase === 28) {
+                root.out.typedListed = root.visibleText(card, "after \u00b7 added later") !== "";
+                var rg = root.find(card, "regenerateNotes");
+                root.out.regenerateAfterTyped = !!rg && rg.text === "Regenerate";
+                root.press(root.find(card, "typedEditButton0"));
+            } else if (root.phase === 29) {
                 var te = root.find(card, "typedEdit0");
                 root.out.typedEditOpen = !!te;
                 if (te) { te.text = "edited later"; te.accepted(); }
-            } else if (root.phase === 29) {
+            } else if (root.phase === 30) {
                 root.out.typedEdited = root.visibleText(card, "edited later") !== "";
                 root.press(root.find(card, "typedDelete0"));
-            } else if (root.phase === 30) {
+            } else if (root.phase === 31) {
                 root.out.typedDeleted = root.visibleText(card, "edited later") === "";
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();

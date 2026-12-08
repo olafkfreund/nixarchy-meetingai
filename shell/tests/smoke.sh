@@ -980,7 +980,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/lines.log" --lines &
 fake=$!
 sleep 0.5
-timeout 22 quickshell -p "$work/cfg" > "$work/lines.out" 2> "$work/lines.err" || true
+timeout 24 quickshell -p "$work/cfg" > "$work/lines.out" 2> "$work/lines.err" || true
 kill "$fake" 2>/dev/null || true
 if grep -aE "$qml_bad" "$work/lines.err" "$work/lines.out" | grep -av 'GEO {'; then echo "FAIL (lines): QML errors above" >&2; exit 1; fi
 python3 "$here/tests/check-geometry.py" "$work/lines.out"
@@ -991,7 +991,7 @@ if line is None:
     sys.exit("FAIL (lines): no harness dump")
 d = json.loads(line[line.index("LINES ") + 6:])
 bad = []
-for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted"):
+for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept"):
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 cmds = open(sys.argv[2]).read()
@@ -1001,6 +1001,11 @@ for cmd in ("transcript.edit", "bookmark.set", "bookmarks.list", "notes.get", "i
 for wrong in ("typed add text=with quote", "typed add text=with chip", "chat.send text=- ship it", "chat.send text=ship it"):
     if wrong in cmds:
         bad.append(f"daemon got {wrong!r}")
+if "chat.send text=- with chip\n\nchip body" not in cmds:
+    bad.append("the chip's text did not go with the '-' line")
+log_lines = cmds.splitlines()
+if sum(l.startswith("typed add ") and "x" * 501 not in l for l in log_lines) != 2 or "chat.send text=-" in log_lines:
+    bad.append("a bare '-' must send nothing; want exactly the two typed adds")
 for cmd in ():
     if cmd not in cmds:
         bad.append(f"daemon never received {cmd!r}")

@@ -7850,7 +7850,16 @@ impl Daemon {
         // A recap can still include an older chunk that predates a line edit.
         let stale = unknown_coverage
             || matches!((changed_at, &written_at), (Some(r), Some(w)) if &r >= w)
-            || (written_at.is_none() && !typed.is_empty())
+            // Rolling chunks never read typed notes: only a final recap covers them. A meeting with
+            // no lines cannot be recapped, so it is never offered Generate for its notes alone.
+            || (saved.is_none()
+                && !typed.is_empty()
+                && c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meeting_lines WHERE meeting_id=?1)",
+                    [meeting],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?)
             || meetings::edited_after_chunk(c, meeting).map_err(|e| e.to_string())?;
         Ok(
             json!({"text": text, "stale": stale, "chunks": timeline, "typed": typed,
@@ -11349,6 +11358,19 @@ mod command_tests {
         assert!(!stale(
             d.handle("notes.get", args.clone(), None).await.unwrap()
         ));
+        // A meeting with no lines cannot be recapped: its notes alone never ask for Generate.
+        let empty = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let m = meetings::start(c, "Empty", "", "en", None, Default::default()).unwrap();
+            typed_notes::add(c, &m, None, "ship").unwrap();
+            m
+        };
+        assert!(!stale(
+            d.handle("notes.get", json!({"meeting": empty}), None)
+                .await
+                .unwrap()
+        ));
         // Typed notes but nothing written yet: stale, so "Generate notes" shows.
         let id = d
             .handle(
@@ -11363,6 +11385,8 @@ mod command_tests {
             d.handle("notes.get", args.clone(), None).await.unwrap()
         ));
         let recap = |d: &Arc<Daemon>| {
+            // A change in the same millisecond as the cutoff counts as stale (by design); step past it.
+            std::thread::sleep(Duration::from_millis(5));
             let g = d.inner.lock();
             let c = g.db.connection();
             let cutoff = meetings::begin_recap(c, &meeting).unwrap();
@@ -11398,6 +11422,34 @@ mod command_tests {
         .await
         .unwrap();
         assert!(stale(d.handle("notes.get", args, None).await.unwrap()));
+        // A rolling chunk written after a note, with no final recap, does not cover it.
+        let rolling = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let m = meetings::start(c, "Rolling", "", "en", None, Default::default()).unwrap();
+            meetings::add_line(c, &m, "them", None, "hello", 1.0, 2.0).unwrap();
+            typed_notes::add(c, &m, Some(1.0), "ship").unwrap();
+            meetings::add_chunk(
+                c,
+                &m,
+                &meetings::NoteChunk {
+                    id: 0,
+                    t0: 0.0,
+                    t1: 2.0,
+                    last_line: 1,
+                    body: "Hello.".into(),
+                    created_at: String::new(),
+                    read_at: Some("2999-01-01 00:00:00.000".into()),
+                },
+            )
+            .unwrap();
+            m
+        };
+        assert!(stale(
+            d.handle("notes.get", json!({"meeting": rolling}), None)
+                .await
+                .unwrap()
+        ));
     }
 
     /// A finished meeting with two lines and three typed notes; `chunked` covers its lines with a
