@@ -252,12 +252,26 @@ settings table unused.
 
 - Step 1: `Settings::pairs` returns a fixed-size array; its length went
   from 46 to 47.
+- Step 2: `calendar.rs` gets `event_of` (the event parsing `pick` did
+  inline), shared by `pick` and `next_linked`; `pick`'s existing tests
+  are unchanged and pass.
+- Step 2: `src/db/repos/items.rs` is unchanged: `latest_meeting` and
+  `open_for_series` already take an optional cutoff.
 
 ## Evidence
 
 - 1: f984b36
 - 1: `timeout 900 nix develop -c cargo test --lib -- brief_minutes settings` → 30 passed, 0 failed
 - 1: `timeout 900 nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → exit 0
+
+- 2: e0f7a4d
+- 2: `nix develop -c cargo test --lib brief` → 7 passed (incl. calendar `the_brief_candidate_is_the_next_meeting_even_while_one_is_ending`)
+- 2: `nix develop -c cargo test --lib` → 718 passed, 0 failed
+- 2: `nix develop -c cargo clippy --all-targets -- -D warnings` → finished, no warnings
+- 2: `git diff origin/main -- src | grep '^+.*tracing::'` → one line, `event = "brief_ready"`, no title, names or recap
+- 2 red: `cargo test --lib brief_get_returns` with the local-only recap rule disabled → FAILED
+- 2 red: `cargo test --lib a_brief_is_offered_once` with the briefed check disabled in `set_brief` and `fire_brief` → FAILED
+- 2 red: `cargo test --lib an_armed_brief_yields` with the recording check in `fire_brief` disabled → FAILED
 
 ## Review triage
 
