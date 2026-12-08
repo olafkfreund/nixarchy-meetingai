@@ -250,9 +250,14 @@ settings table unused.
 
 ## Deviations
 
-None yet.
+- Step 1: `Settings::pairs` returns a fixed-size array; its length went
+  from 46 to 47.
 
 ## Evidence
+
+- 1: f984b36
+- 1: `timeout 900 nix develop -c cargo test --lib -- brief_minutes settings` → 30 passed, 0 failed
+- 1: `timeout 900 nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → exit 0
 
 ## Review triage
 
