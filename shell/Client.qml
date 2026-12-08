@@ -51,6 +51,7 @@ Item {
     property string exportPromptMeeting: ""   // set once per session when the daemon emits export.folder_needed
     property bool exportPromptAnswered: false
     signal notesUpdated(var meeting)
+    signal notesTyped(var meeting)   // notes.typed.changed (#128)
     signal notesReady(var meeting, var local)   // a meeting's end-of-meeting notes saved; local may be undefined
     // Copy buttons and the notes-ready notification write the clipboard only here.
     function copy(text) { Quickshell.clipboardText = String(text); }
@@ -407,6 +408,7 @@ Item {
             root.notesUpdated(ev.meeting);
             if (ev.final === true && ev.status === "ready") root.notesReady(ev.meeting, ev.local);
             break;
+        case "notes.typed.changed": root.notesTyped(ev.meeting); break;
         case "notes.processing": root.notesProcessing(ev.meeting, ev.processing === true); break;
         case "export.folder_needed":
             if (!root.exportPromptAnswered && !root.isLocked("export_folder")) root.exportPromptMeeting = String(ev.meeting || "");

@@ -145,6 +145,8 @@ GROUND_SOURCES = [
     {"kind": "notes", "id": "old-1", "t0": 600.0, "t1": 912.0, "speaker": "", "snippet": "Earlier migration notes"},
 ]
 RENAMED = [False]
+TYPED = []            # typed notes (#128): {"id", "meeting", "t", "text"}
+TYPED_STALE = set()   # meetings whose typed notes changed: notes.get says stale
 GROUND_NOW = {"status": "idle", "question": "", "answer": "", "turn": 0, "cite_max": 0, "cite_notes": 0, "sources": [], "suggestions": []}
 LINE_ROWS = [
     {"line": 1, "id": "line-1", "meeting": "m1", "who": "system", "speaker": "Sam", "speaker_key": "0", "text": "Misheard Kafka lag", "t0": 65.0, "t1": 69.0, "edited": False, "bookmarked": False},
@@ -927,6 +929,28 @@ class Handler(socketserver.StreamRequestHandler):
                 else:
                     self.send(reply)
                 continue
+            if cmd.startswith("notes.typed."):
+                a = req.get("args", {})
+                log(f"typed {cmd[12:]} " + " ".join(f"{k}={a[k]}" for k in ("meeting", "id", "text") if k in a))
+                note = next((n for n in TYPED if n["id"] == a.get("id")), None)
+                if cmd == "notes.typed.add":
+                    m = str(a.get("meeting") or state.get("meeting") or "1")
+                    note = {"id": len(TYPED) + 1, "meeting": m, "t": None if a.get("meeting") else 42.0, "text": str(a.get("text", "")).strip()}
+                    TYPED.append(note)
+                    data = {"id": note["id"], "t": note["t"]}
+                elif note is None:
+                    self.send({"id": req["id"], "ok": False, "error": "That note no longer exists."})
+                    continue
+                elif cmd == "notes.typed.edit":
+                    note["text"] = str(a.get("text", "")).strip()
+                    data = {}
+                else:
+                    TYPED.remove(note)
+                    data = {}
+                TYPED_STALE.add(note["meeting"])
+                self.send({"id": req["id"], "ok": True, "data": data})
+                cast({"event": "notes.typed.changed", "meeting": note["meeting"]})
+                continue
             data = state if cmd == "state.get" else settings if cmd == "settings.get" else DATA.get(cmd, {})
             if slow and cmd == "settings.get":
                 threading.Timer(2.5, self.send, args=({"id": req["id"], "ok": True, "data": settings},)).start()
@@ -986,6 +1010,11 @@ class Handler(socketserver.StreamRequestHandler):
                 data = {"status": "writing", "question": "old?", "answer": "OLD1", "turn": 1, "cite_max": 0, "cite_notes": 0, "sources": [], "provider": PROVIDER["provider"], "model": PROVIDER["model"], "suggestions": []}
             elif drop and cmd == "now.get":
                 data = {"status": "writing" if ANSWER["streaming"] else "ready" if ANSWER["body"] else "idle", "question": ANSWER["question"], "answer": ANSWER["body"], "turn": 1, "cite_max": 0, "cite_notes": 0, "sources": [], "provider": PROVIDER["provider"], "model": PROVIDER["model"], "suggestions": ANSWER["suggestions"]}
+            if cmd == "notes.get" and isinstance(data, dict):
+                m = str(req.get("args", {}).get("meeting"))
+                data = {**data, "typed": [{k: n[k] for k in ("id", "t", "text")} for n in TYPED if n["meeting"] == m]}
+                if m in TYPED_STALE:
+                    data["stale"] = True
             if discard and cmd == "notes.get":
                 m = str(req.get("args", {}).get("meeting"))
                 log("payload notes.get meeting=" + m)
