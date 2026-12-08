@@ -39,9 +39,16 @@ view blanks its monitor while open.
 
 ## After deploy (compact view)
 
-To be filled in after #138 and #144 are deployed on p620 with the option
-on:
+2026-12-08, p620 running meetingai `8a20436` (#138), shell restarted, the
+same rule applied at runtime with `hyprctl eval`. `hyprctl layers` showed the
+compact overlay's layer at `4492,40 588x308` on DP-3: card-sized, not the
+monitor.
 
-- compact open, `grim`: _pending_
-- compact open, browser `getDisplayMedia` share of the whole screen: _pending_
-- full open, `grim`: _pending_ (expected: that monitor black)
+| Capture | Rule on | Result |
+|---|---|---|
+| `grim`, whole desktop | no | card visible |
+| `grim -g`, the card's corner of DP-3 | yes | **only the card's rectangle black**; bar and browser around it intact |
+| `grim -o DP-3` | yes | DP-3 intact apart from the card |
+
+Not tested: a browser `getDisplayMedia` share. The full view blanking its
+monitor was measured before (above) and is unchanged.

@@ -121,5 +121,10 @@ None yet.
 - 2 red: the same check with the Lua line misspelled (`no_screen_sharing`) → `layer rules must follow layerRules.noAnimation, blur and noScreenShare independently, and be absent by default`
 - 2: `nix build .#checks.x86_64-linux.docs-match` → ok (README options block regenerated with `nix build .#docs`)
 - 3: docs/eval/2026-12-screen-share-layer.md
+- 3: `hyprctl layers` with compact open on p620 (8a20436) → `nixarchy-meetingai 4492,40 588x308`; `grim -g` with the rule on → only the card's rectangle black, `grim -o DP-3` → rest of DP-3 intact (2026-12-08)
 
 ## Review triage
+
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 the option text claims compact hides only the card, which was not yet measured => fixed (docs/eval/2026-12-screen-share-layer.md: measured on p620 2026-12-08, only the card is black)
+- codex-diff r1 F2 the check lacks negatives for blur or noAnimation set alone => fixed (d6c2c6a)
