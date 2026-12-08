@@ -65,13 +65,13 @@ any provider.
 
 ## Open questions
 
-1. **When:** the calendar lookup reaches 10 minutes ahead today. Is a
-   notification at about 5 minutes before the start right, or do you want
-   it configurable (`settings.briefMinutes`, 0 = off)?
-2. **Where:** a new brief view in the overlay, or reuse the **Last time**
-   drawer with an attendees line added?
-3. **Which events:** every linked event (attendees only for one-offs), or
-   only events that belong to a known series?
-4. **Calendar description:** the issue mentions it. Include the event's
-   description (agenda) in the brief, or leave it out (it can be long and
-   may hold dial-in details)?
+Settled with the owner (2026-12-08):
+
+1. **When:** a setting `brief_minutes`, default 5, 0 turns the brief off;
+   also a Nix option like the other settings.
+2. **Where:** reuse the overlay's **Last time** drawer, with the event's
+   title, start time and attendees added on top.
+3. **Which events:** every event with a call link; a one-off shows its
+   attendees and says there is no earlier meeting.
+4. **Calendar description:** left out (long, and often holds dial-in
+   numbers and passcodes).
