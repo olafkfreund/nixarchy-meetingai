@@ -167,6 +167,20 @@ CREATE TABLE IF NOT EXISTS saved_notes (
 , PRIMARY KEY (kind, ref_id)
 );
 
+-- Notes the user typed during or after a meeting (#128). `t` is the transcript time, NULL = added
+-- after. Deletes are soft (text cleared) so `changed_at` still sees them.
+CREATE TABLE IF NOT EXISTS meeting_typed_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT
+, meeting_id TEXT NOT NULL
+, t REAL
+, text TEXT NOT NULL
+, deleted INTEGER NOT NULL DEFAULT 0
+, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
+, updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now'))
+, FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_typed_notes_meeting ON meeting_typed_notes (meeting_id);
+
 CREATE TABLE IF NOT EXISTS meeting_speakers (
   meeting_id TEXT NOT NULL
 , speaker_key TEXT NOT NULL
