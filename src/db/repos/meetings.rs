@@ -696,12 +696,13 @@ pub fn name_speaker(c: &Connection, meeting_id: &str, key: &str, name: &str) -> 
     )?;
     Ok(())
 }
-/// The later of the last speaker rename and the last line edit.
+/// The latest of the last speaker rename, line edit and typed-note change.
 pub fn changed_at(c: &Connection, meeting_id: &str) -> Result<Option<String>> {
     Ok(c.query_row(
         "SELECT MAX(t) FROM (
            SELECT updated_at AS t FROM meeting_speakers WHERE meeting_id=?1
-           UNION ALL SELECT edited_at FROM meeting_lines WHERE meeting_id=?1)",
+           UNION ALL SELECT edited_at FROM meeting_lines WHERE meeting_id=?1
+           UNION ALL SELECT updated_at FROM meeting_typed_notes WHERE meeting_id=?1)",
         [meeting_id],
         |r| r.get(0),
     )?)

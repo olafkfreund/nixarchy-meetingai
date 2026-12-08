@@ -131,6 +131,7 @@ Item {
 
     Client { id: backend }
     Timer { running: root.opened && backend.recording; interval: 1000; repeat: true; triggeredOnStart: true; onTriggered: root.now = Date.now() }
+    Timer { id: noteClear; interval: 4000; onTriggered: composer.noteStatus = "" }
 
     function open(payloadJson) {
         var wasOpen = root.opened;
@@ -548,6 +549,13 @@ Item {
                         onClearQuote: backend.quote = null
                         onClearCapture: backend.send("capture.clear", {})
                         onSubmit: function(text, chips) { root.submit(text, chips, backend.quote); }
+                        onNote: function(text) {
+                            backend.send("notes.typed.add", { text: text }, function(r) {
+                                if (!r.ok) composer.restoreNote(text);
+                                composer.noteStatus = !r.ok ? "Error: " + String(r.error) : (r.data.t === null || r.data.t === undefined) ? "Noted" : "Noted \u00b7 " + backend.fmtTime(r.data.t);
+                                noteClear.restart();
+                            });
+                        }
                         onPreview: function(text) { root.previewText = text; }
                         onScreenshot: backend.send("screenshot.capture", { region: true })
                         onQuick: root.quick()

@@ -22,6 +22,8 @@ Item {
     readonly property int bigPaste: 2000
     property var chips: []   // { kind: "text"|"file", label, text?, path? }
     signal submit(string text, var chips)
+    signal note(string text)        // a line starting with "-" and nothing attached: a typed note (#128)
+    property string noteStatus: ""  // "Noted · 12:34" or the error, under the field
     signal preview(string text)
     signal screenshot()
     property bool captured: false   // a screenshot waits for the next question (daemon state.capture)
@@ -44,10 +46,19 @@ Item {
     function addChip(chip) { root.chips = root.chips.concat([chip]); }
 
     function focusInput() { input.forceActiveFocus(); }
+    function restoreNote(text) { if (input.text === "") input.text = "- " + text; }   // a rejected note comes back to fix
 
     function send() {
         var t = input.text.trim();
         if (t === "" && root.chips.length === 0 && !root.captured && !root.quote) return;
+        // Anything attached keeps the line a question, so nothing attached is dropped.
+        if (t.charAt(0) === "-" && root.chips.length === 0 && !root.captured && !root.quote) {
+            const n = t.slice(1).trim();
+            if (n === "") return;
+            root.note(n);
+            input.text = "";
+            return;
+        }
         root.submit(t, root.chips);
         input.text = "";
         root.chips = [];
@@ -188,6 +199,8 @@ Item {
                 }
             }
         }
+
+        UiText { objectName: "noteCaption"; visible: root.noteStatus !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.noteStatus; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption }
     }
 
     FontMetrics { id: fm; font.pixelSize: root.theme.body }

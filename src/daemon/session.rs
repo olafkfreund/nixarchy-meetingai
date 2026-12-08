@@ -54,7 +54,7 @@ use crate::{
     },
     db::{
         self, Database, conversations, items, meetings, profiles,
-        repos::{candidates, exports, screenshots},
+        repos::{candidates, exports, screenshots, typed_notes},
         sessions, settings as store, voice,
     },
     speech::{
@@ -5549,6 +5549,11 @@ impl Daemon {
                 lines,
                 shots,
                 docs,
+                typed: typed_notes::list(c, &id)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|n| (n.t, n.text))
+                    .collect(),
             };
 
             snapshot.commit().map_err(|e| e.to_string())?;
@@ -7778,6 +7783,16 @@ impl Daemon {
         self.notes_get_in(&self.inner.lock(), meeting)
     }
 
+    /// `notes.get` for agents and MCP: the privacy check and the read under one guard, refusing
+    /// when privacy cannot be decided (as `notes_summary`).
+    fn notes_get_gated(&self, meeting: &str) -> Result<Value, String> {
+        let g = self.inner.lock();
+        if self.meeting_privacy(&g, meeting) != Some(false) {
+            return Err("This interview is local-only".into());
+        }
+        self.notes_get_in(&g, meeting)
+    }
+
     fn notes_get_in(&self, g: &Inner, meeting: &str) -> Result<Value, String> {
         let c = g.db.connection();
         let capture_interrupted = meetings::get(c, meeting)
@@ -7831,16 +7846,29 @@ impl Daemon {
             }
         };
         let changed_at = meetings::changed_at(c, meeting).map_err(|e| e.to_string())?;
+        let typed = typed_notes::list(c, meeting).map_err(|e| e.to_string())?;
         // A recap can still include an older chunk that predates a line edit.
         let stale = unknown_coverage
-            || matches!((changed_at, written_at), (Some(r), Some(w)) if r >= w)
+            || matches!((changed_at, &written_at), (Some(r), Some(w)) if &r >= w)
+            // Rolling chunks never read typed notes: only a final recap covers them. A meeting with
+            // no lines cannot be recapped, so it is never offered Generate for its notes alone.
+            || (saved.is_none()
+                && !typed.is_empty()
+                && c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meeting_lines WHERE meeting_id=?1)",
+                    [meeting],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?)
             || meetings::edited_after_chunk(c, meeting).map_err(|e| e.to_string())?;
-        Ok(json!({"text": text, "stale": stale, "chunks": timeline,
+        Ok(
+            json!({"text": text, "stale": stale, "chunks": timeline, "typed": typed,
             "capture_interrupted": capture_interrupted,
             "processing": g.artifacts.contains_key(meeting),
             "discardable": Self::discard_allowed(g, meeting),
             "status": recap.as_ref().map(|r| r.status.as_str()),
-            "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}))
+            "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}),
+        )
     }
 
     fn bookmark_set(&self, args: protocol::BookmarkSet) -> Result<Value, String> {
@@ -7871,6 +7899,57 @@ impl Daemon {
             })
             .collect::<Vec<_>>();
         Ok(json!(rows))
+    }
+
+    fn typed_note_add(&self, args: protocol::TypedNoteAdd) -> Result<Value, String> {
+        let g = self.inner.lock();
+        let c = g.db.connection();
+        let (meeting, t) = match args.meeting {
+            Some(m) => {
+                meetings::get(c, &m)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("That meeting no longer exists.")?;
+                (m, None)
+            }
+            None => {
+                let m = g.meeting_id.clone().ok_or(
+                    "No meeting yet: start recording, or add the note to a meeting in the Library",
+                )?;
+                // While recording: the newest line's time (as `last_line`), 0 before anything is said.
+                let t = if Self::recording_live(&g) {
+                    let newest: Option<f64> = c
+                        .query_row(
+                            "SELECT start_time FROM meeting_lines WHERE meeting_id=?1 ORDER BY start_time DESC, rowid DESC LIMIT 1",
+                            [&m],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    Some(newest.unwrap_or(0.0))
+                } else {
+                    None
+                };
+                (m, t)
+            }
+        };
+        let id = typed_notes::add(c, &meeting, t, &args.text).map_err(|e| e.to_string())?;
+        self.emit("notes.typed.changed", json!({"meeting": meeting}));
+        Ok(json!({"id": id, "t": t}))
+    }
+
+    fn typed_note_edit(&self, args: protocol::TypedNoteEdit) -> Result<Value, String> {
+        let g = self.inner.lock();
+        let meeting =
+            typed_notes::edit(g.db.connection(), args.id, &args.text).map_err(|e| e.to_string())?;
+        self.emit("notes.typed.changed", json!({"meeting": meeting}));
+        Ok(json!({}))
+    }
+
+    fn typed_note_delete(&self, args: protocol::TypedNoteId) -> Result<Value, String> {
+        let g = self.inner.lock();
+        let meeting = typed_notes::delete(g.db.connection(), args.id).map_err(|e| e.to_string())?;
+        self.emit("notes.typed.changed", json!({"meeting": meeting}));
+        Ok(json!({}))
     }
 
     fn transcript_edit(&self, args: protocol::TranscriptEdit) -> Result<Value, String> {
@@ -8706,7 +8785,13 @@ impl Daemon {
             "transcript.search" => self.transcript_search(parse(args)?, false),
             "speakers.rename" => self.speakers_rename(parse(args)?),
             "now.get" => Ok(self.now_get()),
+            "notes.get" if origin == "agent" || origin == "mcp" => {
+                self.notes_get_gated(&parse::<protocol::MeetingArg>(args)?.meeting)
+            }
             "notes.get" => self.notes_get(&parse::<protocol::MeetingArg>(args)?.meeting),
+            "notes.typed.add" => self.typed_note_add(parse(args)?),
+            "notes.typed.edit" => self.typed_note_edit(parse(args)?),
+            "notes.typed.delete" => self.typed_note_delete(parse(args)?),
             "notes.summary" => self.notes_summary(&parse::<protocol::MeetingArg>(args)?.meeting),
             "notes.regenerate" => {
                 let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
@@ -11180,6 +11265,348 @@ mod command_tests {
         .unwrap();
         let err = d.handle("notes.summary", args, None).await.unwrap_err();
         assert!(err.starts_with("local_only:"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn typed_notes_add_edit_delete_and_time() {
+        let d = daemon();
+        assert_eq!(
+            d.handle("notes.typed.add", json!({"text": "x"}), None)
+                .await
+                .unwrap_err(),
+            "No meeting yet: start recording, or add the note to a meeting in the Library"
+        );
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let first = d
+            .handle(
+                "notes.typed.add",
+                json!({"text": "- before anything"}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["t"], 0.0);
+        d.handle_live_event(spoken("the later remark", 20.0, true));
+        d.handle_live_event(spoken("an earlier remark", 5.0, true));
+        let mut events = d.subscribe();
+        let added = d
+            .handle("notes.typed.add", json!({"text": " ship on Friday "}), None)
+            .await
+            .unwrap();
+        assert_eq!(added["t"], 20.0, "{added}");
+        let meeting = d.inner.lock().meeting_id.clone().unwrap();
+        let ev = events.recv().await.unwrap();
+        assert_eq!(ev["event"], "notes.typed.changed");
+        assert_eq!(ev["meeting"], meeting.as_str());
+        let id = added["id"].clone();
+        d.handle(
+            "notes.typed.edit",
+            json!({"id": id, "text": "ship on Monday"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(events.recv().await.unwrap()["event"], "notes.typed.changed");
+        let got = d
+            .handle("notes.get", json!({"meeting": meeting}), None)
+            .await
+            .unwrap();
+        assert_eq!(got["typed"][1]["text"], "ship on Monday", "{got}");
+        d.handle("notes.typed.delete", json!({"id": first["id"]}), None)
+            .await
+            .unwrap();
+        assert_eq!(events.recv().await.unwrap()["event"], "notes.typed.changed");
+        let got = d
+            .handle("notes.get", json!({"meeting": meeting}), None)
+            .await
+            .unwrap();
+        assert_eq!(got["typed"].as_array().unwrap().len(), 1, "{got}");
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        // A past meeting, from the Library: no time.
+        let past = d
+            .handle(
+                "notes.typed.add",
+                json!({"meeting": meeting, "text": "after"}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(past["t"].is_null(), "{past}");
+        assert!(
+            d.handle(
+                "notes.typed.add",
+                json!({"meeting": "nope", "text": "x"}),
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_note_changes_make_notes_stale() {
+        let d = daemon();
+        let meeting = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let meeting = meetings::start(c, "One", "", "en", None, Default::default()).unwrap();
+            meetings::add_line(c, &meeting, "them", None, "hello", 1.0, 2.0).unwrap();
+            meeting
+        };
+        let args = json!({"meeting": meeting});
+        let stale = |v: Value| v["stale"].as_bool().unwrap();
+        assert!(!stale(
+            d.handle("notes.get", args.clone(), None).await.unwrap()
+        ));
+        // A meeting with no lines cannot be recapped: its notes alone never ask for Generate.
+        let empty = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let m = meetings::start(c, "Empty", "", "en", None, Default::default()).unwrap();
+            typed_notes::add(c, &m, None, "ship").unwrap();
+            m
+        };
+        assert!(!stale(
+            d.handle("notes.get", json!({"meeting": empty}), None)
+                .await
+                .unwrap()
+        ));
+        // Typed notes but nothing written yet: stale, so "Generate notes" shows.
+        let id = d
+            .handle(
+                "notes.typed.add",
+                json!({"meeting": meeting, "text": "ship"}),
+                None,
+            )
+            .await
+            .unwrap()["id"]
+            .clone();
+        assert!(stale(
+            d.handle("notes.get", args.clone(), None).await.unwrap()
+        ));
+        let recap = |d: &Arc<Daemon>| {
+            // A change in the same millisecond as the cutoff counts as stale (by design); step past it.
+            std::thread::sleep(Duration::from_millis(5));
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let cutoff = meetings::begin_recap(c, &meeting).unwrap();
+            meetings::finish_recap(c, &meeting, Ok(("Summary", &cutoff))).unwrap();
+        };
+        recap(&d);
+        assert!(!stale(
+            d.handle("notes.get", args.clone(), None).await.unwrap()
+        ));
+        d.handle(
+            "notes.typed.edit",
+            json!({"id": id, "text": "ship it"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(stale(
+            d.handle("notes.get", args.clone(), None).await.unwrap()
+        ));
+        recap(&d);
+        d.handle("notes.typed.delete", json!({"id": id}), None)
+            .await
+            .unwrap();
+        assert!(stale(
+            d.handle("notes.get", args.clone(), None).await.unwrap()
+        ));
+        recap(&d);
+        d.handle(
+            "notes.typed.add",
+            json!({"meeting": meeting, "text": "again"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(stale(d.handle("notes.get", args, None).await.unwrap()));
+        // A rolling chunk written after a note, with no final recap, does not cover it.
+        let rolling = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let m = meetings::start(c, "Rolling", "", "en", None, Default::default()).unwrap();
+            meetings::add_line(c, &m, "them", None, "hello", 1.0, 2.0).unwrap();
+            typed_notes::add(c, &m, Some(1.0), "ship").unwrap();
+            meetings::add_chunk(
+                c,
+                &m,
+                &meetings::NoteChunk {
+                    id: 0,
+                    t0: 0.0,
+                    t1: 2.0,
+                    last_line: 1,
+                    body: "Hello.".into(),
+                    created_at: String::new(),
+                    read_at: Some("2999-01-01 00:00:00.000".into()),
+                },
+            )
+            .unwrap();
+            m
+        };
+        assert!(stale(
+            d.handle("notes.get", json!({"meeting": rolling}), None)
+                .await
+                .unwrap()
+        ));
+    }
+
+    /// A finished meeting with two lines and three typed notes; `chunked` covers its lines with a
+    /// saved chunk, so the final pass takes the chunked path.
+    fn noted_meeting(d: &Arc<Daemon>, chunked: bool) -> String {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let m = meetings::start(c, "Review", "", "en", None, Default::default()).unwrap();
+        meetings::add_line(c, &m, "them", None, "we ship on friday", 10.0, 12.0).unwrap();
+        meetings::add_line(
+            c,
+            &m,
+            "you",
+            None,
+            "dev two takes the migration",
+            70.0,
+            72.0,
+        )
+        .unwrap();
+        typed_notes::add(c, &m, Some(10.0), "Ship on Friday").unwrap();
+        typed_notes::add(c, &m, Some(65.0), "Dev 2 owns <b>migration</b>").unwrap();
+        typed_notes::add(c, &m, None, "Book the retro").unwrap();
+        if chunked {
+            let last: i64 = c
+                .query_row(
+                    "SELECT MAX(rowid) FROM meeting_lines WHERE meeting_id=?1",
+                    [&m],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            meetings::add_chunk(
+                c,
+                &m,
+                &meetings::NoteChunk {
+                    id: 0,
+                    t0: 0.0,
+                    t1: 75.0,
+                    last_line: last,
+                    body: "They agreed to ship.".into(),
+                    created_at: String::new(),
+                    read_at: None,
+                },
+            )
+            .unwrap();
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn typed_notes_reach_the_short_notes_prompt_in_place() {
+        let d = daemon();
+        let m = noted_meeting(&d, false);
+        let request = image_test_provider(&d, "[Your note]").await;
+        d.handle("notes.regenerate", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        let sent = sent_request(request).await;
+        let (a, b, c) = (
+            sent.find("[Your note] Ship on Friday").unwrap(),
+            sent.find("we ship on friday").unwrap(),
+            sent.find("[Your note] Dev 2 owns bmigration/b").unwrap(),
+        );
+        let (d2, e) = (
+            sent.find("dev two takes the migration").unwrap(),
+            sent.find("[Your note] Book the retro").unwrap(),
+        );
+        assert!(a < b && b < c && c < d2 && d2 < e, "{sent}");
+        assert!(sent.contains("are anchors"), "{sent}");
+        assert!(!sent.contains("<user_notes>"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn typed_notes_reach_the_chunked_notes_prompt_as_a_block() {
+        let d = daemon();
+        let m = noted_meeting(&d, true);
+        let request = image_test_provider(&d, "<user_notes>").await;
+        d.handle("notes.regenerate", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        let sent = sent_request(request).await;
+        for want in [
+            "[00:00–01:15] They agreed to ship.",
+            "<user_notes>",
+            "[00:10] Ship on Friday",
+            "[01:05] Dev 2 owns bmigration/b",
+            "[after] Book the retro",
+            "</user_notes>",
+            "are anchors",
+        ] {
+            assert!(sent.contains(want), "{want}: {sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_note_writes_refuse_agents_and_reads_keep_privacy() {
+        let d = daemon();
+        let (meeting, cand) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let meeting =
+                meetings::start(c, "Interview", "", "en", None, Default::default()).unwrap();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &meeting).unwrap();
+            typed_notes::add(c, &meeting, None, "ship on Friday").unwrap();
+            (meeting, cand.id)
+        };
+        for origin in ["agent", "mcp"] {
+            for (cmd, args) in [
+                ("notes.typed.add", json!({"meeting": meeting, "text": "x"})),
+                ("notes.typed.edit", json!({"id": 1, "text": "x"})),
+                ("notes.typed.delete", json!({"id": 1})),
+            ] {
+                assert_eq!(
+                    d.handle(cmd, args, Some(origin)).await.unwrap_err(),
+                    "not allowed for agents",
+                    "{origin} {cmd}"
+                );
+            }
+            let got = d
+                .handle("notes.get", json!({"meeting": meeting}), Some(origin))
+                .await
+                .unwrap();
+            assert_eq!(got["typed"][0]["text"], "ship on Friday", "{origin}");
+        }
+        d.handle(
+            "candidate.local_only",
+            json!({"id": cand, "on": true}),
+            None,
+        )
+        .await
+        .unwrap();
+        for origin in ["agent", "mcp"] {
+            assert!(
+                d.handle("notes.get", json!({"meeting": meeting}), Some(origin))
+                    .await
+                    .is_err(),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn gated_notes_get_refuses_when_privacy_is_undecided() {
+        let d = daemon();
+        let meeting = {
+            let mut g = d.inner.lock();
+            let c = g.db.connection();
+            let meeting = meetings::start(c, "One", "", "en", None, Default::default()).unwrap();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &meeting).unwrap();
+            // The session expects another candidate for its active meeting: undecided.
+            g.meeting_id = Some(meeting.clone());
+            g.candidate = Some("someone-else".into());
+            meeting
+        };
+        assert!(d.notes_get_gated(&meeting).is_err());
+        assert!(d.notes_get(&meeting).is_ok());
     }
 
     #[tokio::test]

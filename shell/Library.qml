@@ -41,6 +41,8 @@ Item {
     property string seriesError: ""
     property bool notesProcessing: false   // notes.get / notes.processing: background recap/export in flight
     property var notesChunks: []      // notes.get chunks: the timeline
+    property var notesTyped: []       // notes.get typed: the user's own notes {id, t, text} (#128)
+    property string typedError: ""
     property var meetingItems: []     // items.list of the selected meeting
     readonly property var minorItems: meetingItems.filter(function(i) { return i.minor === true; })
     property bool minorOpen: false    // the "Mentioned (n)" group of minor actions
@@ -217,6 +219,14 @@ Item {
         } else restoreList.forceActiveFocus();
         return true;
     }
+    // Typed-note writes; the notes.typed.changed event refreshes the list.
+    function typedSend(cmd, args, done) {
+        root.typedError = "";
+        root.client.send(cmd, args, function(r) {
+            if (!r.ok) root.typedError = String(r.error || "request failed");
+            else if (done) done();
+        });
+    }
     // The reply lands only while that meeting is still selected; a live refresh keeps the old text until it does.
     function fetchNotes(meeting) {
         var id = String(meeting);
@@ -231,6 +241,7 @@ Item {
             root.recapError = r.ok && r.data ? String(r.data.error || "") : "";
             root.notesProcessing = r.ok && !!r.data && r.data.processing === true;
             root.notesChunks = r.ok && r.data && Array.isArray(r.data.chunks) ? r.data.chunks : [];
+            root.notesTyped = r.ok && r.data && Array.isArray(r.data.typed) ? r.data.typed : [];
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
         });
     }
@@ -465,6 +476,7 @@ Item {
     Connections {
         target: root.client
         function onLibraryError(message) { root.error = message; }
+        function onNotesTyped(meeting) { if (String(meeting) === root.selectedId) root.fetchNotes(meeting); }
         function onNotesUpdated(meeting) {
             root.load();
             if (String(meeting) === root.selectedId) { root.fetchNotes(meeting); root.fetchMeetingView(meeting); }   // in place: no "Loading", the menu stays
@@ -887,6 +899,62 @@ Item {
                             text: root.seriesError
                             color: Commons.Color.popups.text
                             font.pixelSize: root.theme.caption
+                        }
+                        Column {   // the user's typed notes (#128): they steer Generate / Regenerate
+                            objectName: "typedNotes"
+                            visible: root.notesPhase === "ready" || root.notesPhase === "empty"
+                            width: parent.width
+                            spacing: Style.spacing.xs
+                            UiText { textFormat: Text.PlainText; text: "My notes"; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption; font.bold: true }
+                            Repeater {
+                                model: root.notesTyped
+                                delegate: RowLayout {
+                                    id: typedRow
+                                    required property var modelData
+                                    required property int index
+                                    property bool editing: false
+                                    objectName: "typedNote" + index
+                                    width: parent.width
+                                    spacing: Style.spacing.xs
+                                    UiText {
+                                        visible: !typedRow.editing
+                                        Layout.fillWidth: true
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        text: (typedRow.modelData.t === null || typedRow.modelData.t === undefined ? "after" : root.client.fmtTime(typedRow.modelData.t)) + " \u00b7 " + typedRow.modelData.text
+                                        color: Commons.Color.popups.text
+                                        font.pixelSize: root.theme.body
+                                    }
+                                    Input {
+                                        objectName: "typedEdit" + typedRow.index
+                                        visible: typedRow.editing
+                                        Layout.fillWidth: true
+                                        ts: root.theme.ts
+                                        accessibleName: "Edit note"
+                                        onVisibleChanged: { if (visible) { text = typedRow.modelData.text; forceActiveFocus(); selectAll(); } }
+                                        onAccepted: { root.typedSend("notes.typed.edit", { id: typedRow.modelData.id, text: text.trim() }); typedRow.editing = false; }
+                                        onActiveFocusChanged: { if (!activeFocus) typedRow.editing = false; }
+                                        Keys.onEscapePressed: function(e) { typedRow.editing = false; e.accepted = true; }
+                                    }
+                                    IconButton { objectName: "typedEditButton" + typedRow.index; visible: !typedRow.editing; ts: root.theme.ts; text: "Edit"; Accessible.name: "Edit note"; onClicked: typedRow.editing = true }
+                                    IconButton { objectName: "typedDelete" + typedRow.index; visible: !typedRow.editing; ts: root.theme.ts; text: "Delete"; Accessible.name: "Delete note"; onClicked: root.typedSend("notes.typed.delete", { id: typedRow.modelData.id }) }
+                                }
+                            }
+                            Input {   // the daemon checks the length (in characters, not UTF-16 units)
+                                id: typedAdd
+                                objectName: "typedAdd"
+                                width: parent.width
+                                ts: root.theme.ts
+                                placeholderText: "Add a note"
+                                onAccepted: {
+                                    var field = typedAdd, sent = text.trim(), meeting = root.selectedId;
+                                    if (sent === "") return;
+                                    root.typedSend("notes.typed.add", { meeting: meeting, text: sent }, function() { if (field.text.trim() === sent) field.text = ""; });
+                                }
+                                // A draft belongs to the meeting it was started in.
+                                Connections { target: root; function onSelectedIdChanged() { typedAdd.text = ""; } }
+                            }
+                            UiText { objectName: "typedError"; visible: root.typedError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.typedError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
                         }
                         UiText {
                             objectName: "recapAttempt"
