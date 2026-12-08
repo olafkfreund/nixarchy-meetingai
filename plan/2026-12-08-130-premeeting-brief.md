@@ -3,18 +3,21 @@ status: draft
 issue: 130
 spec: spec/2026-12-08-130-premeeting-brief.md
 tiers:
-  1: "standard — a new numeric setting through Rust, the HM module, the generated docs and the settings fixture; existing settings tests"
-  2: "heavy — an owner-only command that returns attendee names and meeting notes, with the local-only recap rule and a timer; red runs required"
-  3: "standard — a notification with an action, the brief view in the overlay, fake-daemon and desktop smoke cases"
-  4: "light — one README paragraph, docs-match check"
+  1: "standard — a new numeric setting through Rust, Nix validation, the HM module, the flake example, the fixture and the generated docs; existing settings tests"
+  2: "heavy — an owner-only command that returns attendee names and meeting notes, the local-only recap rule, and a timer racing polls and recording; red runs required"
+  3: "standard — a notification with an action, the brief view in the overlay in every mode, fake-daemon and desktop smoke cases"
+  4: "light — one README paragraph, docs-match check plus diff review of the text"
 reviewers:
   - codex      # plan reviewer (manager is Claude): read-only second-opinion on this draft
   - codex-diff # diff reviewer: Claude implements every step; a fresh Codex review gets only the plan, the diff and the contract
 files:
   - plan/2026-12-08-130-premeeting-brief.md
   - src/core/models/settings.rs
+  - src/daemon/nix_settings.rs
+  - src/daemon/calendar.rs
   - src/daemon/session.rs
   - src/daemon/protocol.rs
+  - src/db/repos/items.rs
   - nix/hm-module.nix
   - tests/fixtures/nix-settings.json
   - flake.nix
@@ -37,148 +40,197 @@ All steps stay with the manager (sequential; each builds on the last), so
 ## Approved decisions (from the spec)
 
 - **Setting `brief_minutes`:** default 5, 0 = off, range 0–10 (the
-  calendar lookup sees 10 minutes ahead, `calendar.rs:16`). Home Manager
-  option `settings.briefMinutes`, beside `catchUpMinutes`.
-- **Firing:** each calendar poll (`calendar_refresh`, every 5 minutes and
-  on a call change) that holds a linked event not yet started schedules a
-  one-shot timer for `start - brief_minutes`; now if already past. A newer
-  poll replaces the timer. When it fires: calendar on, minutes > 0, not
-  recording, and this event (`calendar_id` + `event_id` + start) not
-  briefed yet (in memory). Then the event `brief.ready { start }`: no
-  title, no names.
-- **`brief.get`** (no arguments, owner-only, in neither allowlist) returns
-  `{ event: { title, start, attendees }, series, last }`, or
-  `{ event: null }`. `series` is `{id, name}` from
-  `items::series_by_recurrence(recurring_id)` when the event is not
-  `ambiguous`; `last` is the `last_time` reply for that series (null
-  without one). If the last meeting's privacy is not `Some(false)`, its
-  recap is emptied; open items stay. No description, no provider.
-- **Notification** (`Service.qml`): `notify-send` "A meeting starts at
-  HH:MM" with the action **Open brief**, which summons the overlay with
-  `{"view":"brief"}`.
-- **Overlay:** `briefOpen` (set by the view, cleared when recording
-  starts or by **×**). While set, `brief.get` fills `brief`, `lastTime`
-  is `brief.last`, `ItemsPanel` shows when `panel || briefOpen` with the
-  drawer open. The drawer's top gets the title and start time, "With: …"
-  ("No attendees listed"), "No earlier meeting in this series" when
-  `last` is null or has no meeting, and **×**. The items list below the
-  drawer stays team-only.
+  lookup sees 10 minutes ahead, `calendar.rs:16`); validated in
+  `nix_settings::valid`; Home Manager option `settings.briefMinutes`.
+- **The candidate is separate from the held event** (`g.calendar` can
+  still be the meeting that is ending, `calendar.rs:209`): each
+  successful poll takes, from the same fetched list, the earliest linked
+  event not yet started; its attendees are read once per (calendar id,
+  event id); it becomes the pending brief and a timer is set for
+  `start - brief_minutes` (now if past). A successful poll replaces the
+  pending brief and its timer; a failed poll leaves them; turning the
+  calendar off drops them.
+- **When the timer fires**, under the lock: calendar on, minutes > 0,
+  not recording, the pending brief is still this key, `now < start`, and
+  the key is not in the briefed set. Briefed keys are kept until their
+  start passes (in memory).
+- **`brief.ready { start, key }`**, key = hash of calendar id + event id
+  + start; never a title or names.
+- **`brief.get { key }`** (owner-only, in neither allowlist) →
+  `{ event: { key, title, start, attendees } | null, series, last }`.
+  `event` is null when the key is not the pending brief. `series` from
+  `items::series_by_recurrence(recurring_id)` unless ambiguous. `last` is
+  the last meeting of that series with no session cutoff (the meeting
+  that just ended counts), its recap (3,000 characters) emptied when
+  `meeting_privacy != Some(false)`, and the series' open items. No
+  description, no provider.
+- **Notification:** "A meeting starts at HH:MM" with **Open brief**,
+  which summons `{"view":"brief","key":…}`. While recording the view is
+  not opened; a stale key shows "This meeting has changed".
+- **Overlay:** `briefOpen` (set by the view, cleared on recording start
+  and by **×**); `brief` from `brief.get`; `lastTime` from `brief.last`,
+  and a late Last time reply never replaces it; the brief takes the
+  panel above NOW in every mode while open, drawer open; closing gives
+  the panel back. The drawer's top: title · time, "With: …" ("No
+  attendees listed"), "No earlier meeting in this series" when `last` is
+  null or has no meeting, **×**. Items list stays team-only.
 - **Not changed:** recording, the series link at start, calendar naming,
   `calendar.json`.
 
 ## Plan-level decisions (the review should check them)
 
-- **The due time is a pure function** `brief_delay(event, now, minutes,
-  briefed) -> Option<i64>` (milliseconds to wait; `None` = no brief): the
-  tests drive it without a timer.
-- **Inner gets `briefed: Option<String>`** (the last briefed key) and
-  `brief_timer: Option<JoinHandle<()>>` (aborted and replaced by each
-  poll). The timer task re-checks everything under the lock when it
-  wakes (event still held and the same key, not recording, setting still
-  > 0), then sets `briefed` and emits, so a late poll or a start of
-  recording during the wait wins.
-- **`brief.get` reads under one lock** (`notes_summary` pattern):
-  `g.calendar`, the series lookup, `last_time` data and `meeting_privacy`.
-  `last_time` is split so its body takes `&Inner` (`last_time_in`),
-  reused by `last_time.get`.
-- **The overlay's `lastTime` source:** `loadLastTime()` uses the brief's
-  `last` while `briefOpen`, else today's series path.
-- **The shell test** uses the desktop harness (it already has the
-  notify-send stub that records arguments and returns a chosen action):
-  the fake gets `test.brief_ready` (casts `brief.ready`) and a `brief.get`
-  reply switchable between a series and a one-off.
+- **`calendar::next_linked(json, now) -> Option<Event>`** (new, in
+  `calendar.rs`): the earliest linked, titled event with `start > now`
+  from the fetched list; reuses the same parsing as `pick`.
+- **Inner gets** `brief: Option<Event>` (the pending brief, attendees
+  filled), `brief_timer: Option<JoinHandle<()>>`, `briefed:
+  HashMap<String, i64>` (key → start; pruned when start passes).
+- **`fn brief_key(e: &Event) -> String`** (sha256 hex of calendar id,
+  event id and start) and **`fn brief_delay(start, now, minutes,
+  briefed: bool) -> Option<i64>`** (pure; unit-tested).
+- **The timer task** captures the key, sleeps, then checks every
+  condition under the lock and emits there; `now` is read after waking.
+- **`last_time_in(g, series, cutoff: Option<&str>)`** replaces the body
+  of `last_time`; `last_time.get` passes the session's meeting (as
+  today), `brief.get` passes `None`.
+- **Shell staleness:** `loadLastTime()` bumps `lastSeq`; every reply
+  (Last time or brief) checks its own sequence before assigning.
+- **Panel:** `Overlay.qml`'s `panel` becomes `root.team || root.iv ||
+  root.briefOpen`; `ItemsPanel` shows the brief header and drawer when
+  `brief` is set, in any mode, and hides the question bank and items
+  while the brief is open.
+- **Shell test:** the desktop harness (notify-send stub records the args
+  and returns the chosen action). The fake reuses `test.cast` for
+  `brief.ready`, and `brief.get` answers from `test.brief_kind`
+  (`series` | `oneoff` | `stale`).
+- **Logging:** new code logs no title, attendee or recap (counts and
+  booleans only); checked by reviewing every `tracing::` line in the
+  diff, recorded in Evidence.
 
 ## Steps
 
 1. Setting.
    - `src/core/models/settings.rs`: `brief_minutes: u32` beside
      `catch_up_minutes` (struct ~227, default 5 ~286, key `BRIEF_MINUTES`
-     ~318, load with clamp 0–10 ~427, save ~513, the test fixture ~684).
-   - `src/daemon/session.rs:147`: add `"brief_minutes"` to
-     `NUMERIC_SETTINGS` (array length +1).
-   - `nix/hm-module.nix`: `brief_minutes = briefMinutes;` (~57) and
-     `briefMinutes = nullable (lib.types.ints.between 0 10) "Minutes
-     before a calendar meeting with a call link that a brief is offered
-     (default 5; 0 turns it off)."` (~301).
-   - `tests/fixtures/nix-settings.json` and the full test config in
-     `flake.nix` (`hm-settings-file`), if it sets every option: add
-     `brief_minutes`.
-   - README's generated options block: `nix build .#docs` and paste
-     between the markers.
-   → verify by `timeout 900 nix develop -c cargo test --lib settings`,
-   a new test `brief_minutes_is_a_numeric_setting_from_0_to_10` (clamp,
-   default, `settings.get` number), and
+     ~318, load ~427 with the same `number` parse and a clamp to 0–10, so
+     an unparsable or negative value gives the default, save ~513, the
+     test fixture ~684).
+   - `src/daemon/session.rs:147`: `"brief_minutes"` in `NUMERIC_SETTINGS`
+     (length +1).
+   - `src/daemon/nix_settings.rs:66`: `"brief_minutes" =>
+     value.parse::<u32>().is_ok_and(|n| n <= 10)`.
+   - `nix/hm-module.nix`: `brief_minutes = briefMinutes;` (~57) and the
+     option `briefMinutes = nullable (lib.types.ints.between 0 10)
+     "Minutes before a calendar meeting with a call link that a brief is
+     offered (default 5; 0 turns it off)."` (~301).
+   - `flake.nix` (~178, the `full` example): `briefMinutes = 3;`;
+     `tests/fixtures/nix-settings.json`: `"brief_minutes": "3"` (the
+     fixture's value format).
+   - README's generated options block: `nix build .#docs`, paste between
+     the markers.
+   → verify by `timeout 900 nix develop -c cargo test --lib settings`
+   with new tests: `brief_minutes` default 5, clamp to 10, `-1` and text
+   give 5, `settings.get` returns a number; `nix_settings` rejects `11`
+   and `-1` for `brief_minutes`; and
    `timeout 900 nix build .#checks.x86_64-linux.docs-match
    .#checks.x86_64-linux.hm-settings-file`.
    Traps: `git stash` is denied (red runs edit with sed and revert);
    re-read after `cargo fmt` before scripted edits.
 
 2. Daemon.
+   - `src/daemon/calendar.rs`: `next_linked`, with tests (back-to-back
+     A 9:30–10:00 and B 10:00: at 9:56 `pick` gives A and `next_linked`
+     gives B; nothing when every linked event has started).
    - `src/daemon/session.rs`:
-     - `fn brief_delay` (free function) and its unit tests: due at
-       `start - minutes`; now when past; `None` when started, minutes 0,
-       or already briefed.
-     - `Inner`: `briefed`, `brief_timer`.
-     - In `calendar_refresh` after `g.calendar` is set (~1877): abort the
-       old timer; if `brief_delay` gives a delay, spawn the timer task.
-     - `fn brief_get(&self)`: under one lock as decided.
-     - `last_time` → `last_time_in(&Inner, series)`.
-     - `dispatch`: `"brief.get" => self.brief_get()`.
-   → verify by `timeout 900 nix develop -c cargo test --lib brief` with:
-     - `brief_delay` cases;
-     - `brief.ready` once with only `start` (and no title or names in
-       the event), none while recording, none twice for the same key
-       (drive the timer with `minutes` so the delay is 0);
-     - `brief.get`: no event; a one-off (attendees, `series: null`,
-       `last: null`); a recurring event matched to a series (last
-       meeting, recap, open items); a local-only last meeting (empty
-       recap, items kept);
+     - `brief_key`, `brief_delay` and their tests;
+     - `Inner`: `brief`, `brief_timer`, `briefed`;
+     - `calendar_refresh` (~1827–1880): on a successful fetch, compute the
+       candidate; when its key differs from the pending one, read its
+       attendees (`fetch_raw` + `attendees`, keyed by calendar and event
+       id); under the lock abort the old timer, store it, and spawn the
+       timer task when `brief_delay` allows. On calendar off, clear all
+       three. A failed fetch leaves them;
+     - `brief_get(key)` under one lock;
+     - `last_time_in` as decided; `last_time.get` unchanged in effect;
+     - `dispatch`: `"brief.get"`.
+   - `src/daemon/protocol.rs`: `BriefGet { key: String }`.
+   - `src/db/repos/items.rs`: only if `latest_meeting` / `open_for_series`
+     need an explicit `None` cutoff they already take `Option<&str>`
+     (check; change nothing otherwise).
+   → verify by `timeout 900 nix develop -c cargo test --lib brief` and
+   `cargo test --lib calendar`, with tests:
+     - `brief.ready` once, payload exactly `{start, key}`; none while
+       recording; none twice for the same key; A → B → A gives A once;
+     - an armed timer (minutes so the delay is short) emits nothing
+       after a newer poll replaced the candidate, after `calendar_enabled`
+       is turned off, after `record.start`, or once `now >= start`;
+     - `brief.get`: no pending brief → `{event:null}`; stale key →
+       `{event:null}`; a one-off → event with attendees, `series:null`,
+       `last:null`; a recurring event with a matched series → `last` with
+       recap and open items; the meeting that just ended (in
+       `resume_meeting`) is the one returned; a known local-only last
+       meeting and a `None` privacy → empty recap, items kept; ambiguous
+       or unmatched recurrence → `series:null`; the full JSON shape;
      - agent and mcp origins refused with "not allowed for agents".
-   Red runs: drop the local-only recap rule → that test fails; drop the
-   `briefed` check → the "not twice" test fails.
-   Traps: never log titles or names (`tracing` fields: counts only);
-   test meetings use generic text (public repo); tests that start a
-   recording must set any stub provider after `record.start`.
+   Red runs: drop the local-only recap rule; drop the briefed check; let
+   the timer emit without re-checking the pending key.
+   Traps: never log titles, names or recap; test data generic (public
+   repo); tests that start a recording set any stub provider after
+   `record.start`; the timer test must not depend on `gog` (feed the
+   fetched JSON through the same functions `calendar_refresh` uses, or
+   split the post-fetch part into a function the test calls).
 
 3. Shell.
-   - `shell/Client.qml`: `signal briefReady(var start)`; the
+   - `shell/Client.qml`: `signal briefReady(var start, string key)`; the
      `brief.ready` case.
-   - `shell/Service.qml`: on `briefReady`, the existing `notifier`
-     component with one action `brief` / "Open brief" and the text "A
-     meeting starts at HH:MM"; the action summons
-     `{"view":"brief"}`.
-   - `shell/Overlay.qml`: `p.view === "brief"` sets `briefOpen`, full
-     view, no Library; `brief` property loaded by `brief.get`;
-     `loadLastTime()` as decided; `briefOpen` cleared on recording start
-     and by the header's **×**; `ItemsPanel` visible on
-     `panel || briefOpen`, `lastOpen` true while the brief is open.
-   - `shell/ItemsPanel.qml`: `property var brief: null`; a header above
-     the drawer (title · time, "With: …", the no-earlier line, **×** →
-     `signal briefClosed`); the "Last time" toggle and drawer show for a
-     brief even without `lastTime.meeting`; the items list stays team-only.
-   - `shell/tests/fake-daemon.py` (desktop mode): `test.brief_ready`,
-     `test.brief_kind` (`series` | `oneoff`), `brief.get`.
-   - `shell/tests/harness-desktop.qml` and `smoke.sh`: the notification
-     args have "Open brief" and no title or attendee; the chosen action
-     opens the brief; the header shows title, time and attendees; one-off
-     shows the no-earlier line; series shows recap and open items; **×**
-     closes; a recording start clears it.
+   - `shell/Service.qml`: on `briefReady`, the existing `notifier` with
+     one action `brief` / "Open brief" and the text "A meeting starts at
+     HH:MM"; the action summons `{"view":"brief","key":key}`, unless
+     recording.
+   - `shell/Overlay.qml`: `p.view === "brief"` → if recording, ignore;
+     else `briefOpen`, full view, no Library, `brief.get {key}`; a null
+     event shows "This meeting has changed" in the brief header; `panel`
+     as decided; `lastSeq` staleness in `loadLastTime()` and the brief
+     reply; `briefOpen` cleared on recording start and by **×**;
+     `lastOpen` true while the brief is open.
+   - `shell/ItemsPanel.qml`: `property var brief: null`; the header above
+     the drawer; the drawer shows for a brief even without
+     `lastTime.meeting`; the question bank and items list hidden while
+     the brief is open; `signal briefClosed`.
+   - `shell/tests/fake-daemon.py` (desktop mode): `test.brief_kind`;
+     `brief.get` replies for `series`, `oneoff`, `stale`; a delayed
+     `last_time.get` reply with a distinctive recap.
+   - `shell/tests/harness-desktop.qml` and `smoke.sh`:
+     - notification args: "Open brief", the time, no title, no attendee;
+     - the chosen action opens the brief; the header shows title, time,
+       attendees ("No attendees listed" when empty);
+     - one-off and a matched series with no history: "No earlier
+       meeting"; series with history: recap and open items;
+     - stale key: "This meeting has changed"; while recording the view
+       does not open;
+     - the drawer's visible height > 0 in team, interviewer and other
+       modes (checked on visible items only), and the team items list
+       hidden while the brief is open and back after **×**;
+     - a delayed Last time reply does not replace the brief's recap;
+     - **×** closes; `record.start` clears.
    → verify by `nix develop .#shell -c bash shell/tests/smoke.sh`, then
    `lint.sh`, then `keys.sh`, each on its own.
    Traps: shell probes only through the suites (`headless.sh`); no
    `/tmp/nm.*` wildcards.
 
-4. `README.md`: a **Before a meeting** paragraph (in "During a meeting"
-   or just before it): the notification, **Open brief**, what the brief
-   shows, `settings.briefMinutes` and 0 to turn it off.
-   → verify by `timeout 900 nix build .#checks.x86_64-linux.docs-match`.
+4. `README.md`: a **Before a meeting** paragraph near "During a meeting":
+   the notification, **Open brief**, what the brief shows, and
+   `settings.briefMinutes` (0 turns it off).
+   → verify by `timeout 900 nix build .#checks.x86_64-linux.docs-match`
+   (options block) and a diff review of the paragraph against the spec.
 
 ## Post-merge
 
 1. nixos_config worktree from origin/main, `nix flake update
    nixarchy-meetingai`, PR, merge when green; `~/.config/nixos` clean on
    main, `git pull --ff-only`; announce on the agent bus; deploy p620;
-   restart the shell. Restart the daemon only when no recording is on.
+   restart the shell. Restart the daemon only after checking no
+   recording is on.
 2. The owner checks a real calendar meeting: the notification about
    5 minutes ahead, and the brief for a recurring standup and a one-off.
 
@@ -203,3 +255,14 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 9 findings
+- codex r1 F1 [blocker] a back-to-back meeting can miss its brief: the held event is still the ending meeting while the next one starts between polls => fixed (spec and plan revised: the candidate is the earliest linked event not yet started, separate from the held event; back-to-back test)
+- codex r1 F2 [blocker] last_time's session cutoff leaves out the meeting that just ended => fixed (plan revised: last_time_in with an explicit cutoff; brief.get passes none; test)
+- codex r1 F3 [blocker] timer replacement and invalidation were underspecified (newer poll, failed fetch, calendar off, late wake) => fixed (spec and plan revised: successful polls replace, failed polls keep, calendar off drops; every condition re-checked under the lock on waking; armed-timer tests)
+- codex r1 F4 [blocker] a late notification click can show another event or open during recording => fixed (spec and plan revised: an opaque key in brief.ready and brief.get; stale key shows "This meeting has changed"; no view while recording; tests)
+- codex r1 F5 [blocker] a late Last time reply can overwrite the brief's privacy-filtered recap => fixed (plan revised: lastSeq staleness on every reply; delayed-reply test)
+- codex r1 F6 remembering one key allows a repeat after A, B, A; attendees keyed by event id only => fixed (plan revised: briefed set until start; attendees keyed by calendar and event id; A-B-A test)
+- codex r1 F7 the drawer can be hidden or mis-sized outside team mode => fixed (spec and plan revised: the brief takes the panel in every mode; visible-height checks in three modes)
+- codex r1 F8 Nix validation and the fixture check were missing or conditional; negative input undefined => fixed (plan revised: nix_settings::valid, the flake example and fixture required, -1 and text give the default)
+- codex r1 F9 the reply shape differed between spec and plan => fixed (spec and plan revised: {event:{key,title,start,attendees}|null, series, last}; full-shape test)
