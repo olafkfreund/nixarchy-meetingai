@@ -5549,6 +5549,11 @@ impl Daemon {
                 lines,
                 shots,
                 docs,
+                typed: typed_notes::list(c, &id)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|n| (n.t, n.text))
+                    .collect(),
             };
 
             snapshot.commit().map_err(|e| e.to_string())?;

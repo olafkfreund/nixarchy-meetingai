@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::db::exports::TrackedExport;
+use crate::db::meetings::format_duration;
 
 const MAX_NAME: usize = 120;
 
@@ -66,6 +67,8 @@ pub struct Export {
     pub lines: Vec<Line>,
     pub shots: Vec<Shot>,
     pub docs: Vec<Doc>,
+    /// The user's typed notes (#128): transcript time (None = added after) and text.
+    pub typed: Vec<(Option<f64>, String)>,
 }
 
 fn clock(secs: f64) -> String {
@@ -270,6 +273,16 @@ fn render_with_files(e: &Export, names: &[String], documents: &[String]) -> Stri
             for i in minor {
                 o += &item_line(i);
             }
+        }
+    }
+    if !e.typed.is_empty() {
+        o += "\n## My notes\n\n";
+        for (t, text) in &e.typed {
+            let text = text.replace(['\n', '\r'], " ");
+            o += &match t {
+                Some(t) => format!("- [{}] {text}\n", format_duration(*t as i64)),
+                None => format!("- {text}\n"),
+            };
         }
     }
     if !e.shots.is_empty() {
@@ -1868,7 +1881,23 @@ mod tests {
                 name: "cv.pdf".into(),
                 data: b"%PDF".to_vec(),
             }],
+            typed: vec![],
         }
+    }
+
+    #[test]
+    fn my_notes_section_only_with_typed_notes() {
+        let mut e = fixture("Sync");
+        assert!(!render(&e).contains("## My notes"));
+        e.typed = vec![
+            (Some(75.0), "ship it".into()),
+            (None, "book the\nretro".into()),
+        ];
+        let s = render(&e);
+        assert!(
+            s.contains("\n## My notes\n\n- [01:15] ship it\n- book the retro\n"),
+            "{s}"
+        );
     }
 
     #[test]
