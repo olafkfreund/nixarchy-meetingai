@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 130
 intent: intent/2026-12-08-130-premeeting-brief.md
 ---
