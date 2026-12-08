@@ -124,6 +124,19 @@ own size and place, and the overlay reopens in the view you used last.
 **Full view** (or the same key) goes back. Past meetings, a meeting from
 Notes ready and Settings always open the full view.
 
+**Typed notes.** While recording, a line that starts with `-` in the
+question box is saved as your own note, not asked:
+`- Dev 2 owns the migration`. The caption under the box says
+"Noted · 12:34". If a file, a quoted line or a screenshot is attached, the
+line is asked as usual.
+- When the notes are written, each typed note is an anchor. It is
+  covered and filled in from what was said around it, and your spelling
+  of names and owners wins.
+- A meeting's page in the Library lists them under **My notes**, where
+  you can add, edit or delete them. After a change, press **Regenerate**.
+- The export adds a `## My notes` section to `notes.md`.
+- The compact view has no question box: open the full view to type a note.
+
 ## Modes
 
 Pick one from the mode menu in the header.
