@@ -94,23 +94,37 @@ service is not running, no provider is ready, speech-to-text is down), a
    questions the other side asks.
 4. Stop (`SUPER + ALT + SHIFT + R`). The notes are written when you stop.
 
+What to press during a call is in [During a meeting](#during-a-meeting); what you get afterwards is in [After the meeting](#after-the-meeting).
+
+## During a meeting
+
+These are the module's default keys; the overlay controls work too.
+
+| Action | Key | In the overlay |
+| --- | --- | --- |
+| Open the overlay | `SUPER + ALT + M` | — |
+| Start recording | `SUPER + ALT + R` | The record button in the header |
+| Stop recording | `SUPER + ALT + SHIFT + R` | The record button again |
+| Pause or resume | `SUPER + ALT + SHIFT + H` | — (**Pause/Resume** on the bar's dot) |
+| Microphone on or off | `SUPER + ALT + SHIFT + M` | The microphone button in the header |
+| System audio on or off | `SUPER + ALT + S` | The speaker button in the header |
+| Compact or full view | `SUPER + ALT + SHIFT + W` | The compact button or `Ctrl+.`; **Full view** goes back |
+| Ask a question | — | Type in the question box and press `Enter` |
+| Get a suggested reply | — | **What should I say?** |
+| Send a suggested follow-up | — | `1`, `2` or `3` with the question box empty (the **Ask next** list) |
+| Ask about what was just said | `SUPER + ALT + SHIFT + Q` | — |
+| Ask about one line | — | The line's **⋯**, then **Ask**; type a question or just press `Enter` |
+| Write a typed note | — | A line starting with `-` in the question box |
+| Region screenshot | `SUPER + ALT + SHIFT + S` | The camera button |
+| Bookmark this moment | `SUPER + ALT + SHIFT + K` | The line's **⋯**, then **Bookmark** |
+| Catch me up | `SUPER + ALT + SHIFT + U` | — |
+| Copy | — | **Copy** under an answer, or a line's **⋯**, then **Copy** |
+
 Click the bar's dot for **Start/Stop recording**, **Pause/Resume**, **Open
 Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
 (which stops the service, not just the recording). Beside the dot, one chip
 at most says **Paused**, **Mic off** or **Sys off**, that an answer is ready,
 or **Cloud** when chat or speech leaves this machine.
-
-When you stop:
-
-- **Notes ready.** A notification offers **Open** (the meeting's notes in
-  the Library) and **Copy summary**. A local-only interview gets no Copy
-  summary.
-- **Not a meeting?** A session with no call app and no calendar event
-  during it, and fewer than 10 lines or under 2 minutes, gets "‹title›
-  looks like it wasn't a meeting" with **Discard** and **Keep**. Nothing is
-  deleted unless you choose Discard; the Library shows the same offer on
-  the notes. Interviews are never offered. A session with fewer than 3
-  lines keeps its "Session · HH:MM" name instead of getting an AI title.
 
 **Copy** sits under each answer, on each transcript line and on the notes.
 While recording, the screen does not blank or lock for idle.
@@ -136,6 +150,36 @@ line is asked as usual.
   you can add, edit or delete them. After a change, press **Regenerate**.
 - The export adds a `## My notes` section to `notes.md`.
 - The compact view has no question box: open the full view to type a note.
+
+To change a key, see [Keybindings](#keybindings). To pick how the copilot behaves, see [Modes](#modes).
+
+## After the meeting
+
+When you stop:
+
+- **Notes ready.** A notification offers **Open** (the meeting's notes in
+  the Library) and **Copy summary**. A local-only interview gets no Copy
+  summary.
+- **Not a meeting?** A session with no call app and no calendar event
+  during it, and fewer than 10 lines or under 2 minutes, gets "‹title›
+  looks like it wasn't a meeting" with **Discard** and **Keep**. Nothing is
+  deleted unless you choose Discard; the Library shows the same offer on
+  the notes. Interviews are never offered. A session with fewer than 3
+  lines keeps its "Session · HH:MM" name instead of getting an AI title.
+
+**The Library.** **Meetings** on the bar's dot, or `SUPER + ALT + SHIFT + L`, opens past meetings. A meeting's page shows its notes, **My notes**, items and bookmarks, with **Regenerate** when something changed and **Open transcript** to bring the meeting back.
+
+### Find a meeting from the Omarchy menu
+
+`nixarchy-meetingai-menu` lists your recent meetings (up to 40, newest first) in the Omarchy menu's picker. Typing filters them by title and date; full-text search across notes and transcripts stays in the Library. Local-only interviews never appear. Picking one opens its notes in the overlay.
+
+Add it as a row in the Omarchy menu with nixarchy's NixOS option, which leaves your own `~/.config/omarchy/extensions/omarchy-menu.jsonc` alone:
+
+```nix
+programs.nixarchy.menu.extraEntries.meetings = { icon = "󰍩"; label = "Meetings"; description = "Find a past meeting"; action = "nixarchy-meetingai-menu"; };
+```
+
+To write each meeting's notes to a folder, see [Exporting meetings](#exporting-meetings).
 
 ## Modes
 
@@ -388,16 +432,6 @@ The Library lists a meeting's screenshots beside its notes, where you can previe
 - **Local-only interviews refuse it,** and interview mode needs recording consent. If a meeting turns Local-only or no longer has consent, capture stops and the app tells you. Screenshots already taken stay in that meeting and are still included if you export it.
 - **Images are full resolution.** On a 2560×1440 screen we measured about 0.6 MB each, so a full 60 is about 40 MB in the database, or about 90 MB for an area across two monitors. Busy or video-heavy frames may be larger.
 - **Exports are plain files** named `auto-NN`, and the export folder may sync elsewhere. Deleting a screenshot also removes the app's file from the meeting's export folder. Files you changed, or copied under another name, stay. With automatic export off, or if you've since changed the export folder, the notes there keep its caption, and the app tells you. Copies already synced elsewhere are not removed.
-
-### Find a meeting from the Omarchy menu
-
-`nixarchy-meetingai-menu` lists your recent meetings (up to 40, newest first) in the Omarchy menu's picker. Typing filters them by title and date; full-text search across notes and transcripts stays in the Library. Local-only interviews never appear. Picking one opens its notes in the overlay.
-
-Add it as a row in the Omarchy menu with nixarchy's NixOS option, which leaves your own `~/.config/omarchy/extensions/omarchy-menu.jsonc` alone:
-
-```nix
-programs.nixarchy.menu.extraEntries.meetings = { icon = "󰍩"; label = "Meetings"; description = "Find a past meeting"; action = "nixarchy-meetingai-menu"; };
-```
 
 ### Keybindings
 
