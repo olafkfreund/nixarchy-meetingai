@@ -421,6 +421,7 @@
               };
               noAnim = lua { noAnimation = true; };
               blur = lua { blur = true; };
+              hidden = lua { noScreenShare = true; };
             in
             assertThat "hm-layer-rules" (
               !(has "layer_rule" (lua { }))
@@ -431,7 +432,13 @@
               && has "no_anim = true" both
               && has "blur = true" both
               && has ''namespace = "^nixarchy-meetingai$"'' both
-            ) "layer rules must follow layerRules.noAnimation and layerRules.blur independently, and be absent by default";
+              && !(has "no_screen_share" both)
+              && !(has "no_screen_share" noAnim)
+              && !(has "no_screen_share" blur)
+              && has "no_screen_share = true" hidden
+              && !(has "blur" hidden)
+              && !(has "no_anim" hidden)
+            ) "layer rules must follow layerRules.noAnimation, blur and noScreenShare independently, and be absent by default";
           docs-match =
             let
               readme = builtins.readFile ./README.md;
