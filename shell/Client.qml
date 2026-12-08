@@ -28,6 +28,7 @@ Item {
     property string lastSpeaker: ""   // last remote speaker, for "who asked"
     property var quote: null             // {line, label}: the transcript line the next question is about (Ask)
     property var lastAsk: null           // the last typed question, for Retry
+    property int askSeq: 0               // bumps per ask, so a late reply only settles its own
     property int minTurn: -1             // the highest turn that has started: replies of earlier turns are dropped
     property int staleTurn: -1           // the turn that was streaming when a new question was asked: its late events are dropped
     property bool awaitingStart: false   // a typed question is waiting for its answer.started: late deltas are dropped
@@ -211,6 +212,7 @@ Item {
     }
 
     function ask(text, attachments, screenshot, noContext, line, app) {
+        root.askSeq++;
         root.lastAsk = { text: text, attachments: attachments || [], screenshot: screenshot === true, noContext: noContext === true, line: String(line || ""), app: app === true };
         root.archiveNow();
         root.staleTurn = root.now.turn;
@@ -224,13 +226,18 @@ Item {
     // A question the daemon builds (a recipe, catch-up): NOW shows `label` until answer.started, and a failure stays in NOW with Retry.
     function askCommand(cmd, args, label) {
         root.lastAsk = { cmd: cmd, args: args, text: label };
+        const seq = ++root.askSeq;
         root.archiveNow();
         root.staleTurn = root.now.turn;
         root.awaitingStart = true;
         root.answering = true;
         root.suggestions = [];
         root.now = { turn: -1, question: label, automatic: false, asker: "You", provider: "", model: "", body: "", error: "" };
-        root.send(cmd, args, function(r) { if (!r.ok) root.answerFailed(String(r.error || "request failed")); });
+        root.send(cmd, args, function(r) {
+            if (!r.ok) root.answerFailed(String(r.error || "request failed"));
+            // Cancelled before it started (another client cancelled): stop waiting, unless a newer ask is pending.
+            else if (r.data && r.data.cancelled && root.askSeq === seq && root.awaitingStart) { root.awaitingStart = false; root.answering = false; }
+        });
     }
     function retry() {
         if (!root.lastAsk) return;

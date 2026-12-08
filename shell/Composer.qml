@@ -52,7 +52,8 @@ Item {
         var words = input.text.slice(1).toLowerCase().split(/\s+/).filter(function(w) { return w !== ""; });
         var all = (root.recording ? [{ kind: "catchup", id: -1, name: "Catch me up" }] : [])
             .concat(root.recipes.map(function(r) { return { kind: "recipe", id: r.id, name: String(r.name) }; }));
-        return all.filter(function(e) { var n = e.name.toLowerCase(); return words.every(function(w) { return n.indexOf(w) >= 0; }); });
+        // At most 8 rows, so the list never outgrows the overlay; typing narrows it.
+        return all.filter(function(e) { var n = e.name.toLowerCase(); return words.every(function(w) { return n.indexOf(w) >= 0; }); }).slice(0, 8);
     }
     readonly property bool pickerOpen: root.matches.length > 0 && !root.pickerDismissed
     // The field's keys; tests call it with a synthetic event to drive the same code.

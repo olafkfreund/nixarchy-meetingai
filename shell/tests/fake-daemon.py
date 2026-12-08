@@ -975,11 +975,16 @@ class Handler(socketserver.StreamRequestHandler):
                 elif cmd == "recipes.delete":
                     RECIPES.remove(found)
                 else:   # recipes.run: the meeting the Library restored must still be the session's
+                    if a.get("meeting") == "cancel":   # cancelled before it started: ok, no turn, no answer
+                        self.send({"id": req["id"], "ok": True, "data": {"turn": None, "cancelled": True}})
+                        continue
                     if a.get("meeting") is not None and str(a.get("meeting")) != str(state.get("meeting") or "1"):
                         self.send({"id": req["id"], "ok": False, "error": "The meeting changed; ask again."})
                         continue
                     data = {"turn": 1}
                 self.send({"id": req["id"], "ok": True, "data": data})
+                if cmd == "recipes.run":   # answered like an ask; the question is the recipe's prompt, as the daemon's
+                    threading.Thread(target=self.typed, args=(found["prompt"],), daemon=True).start()
                 if changed:
                     cast({"event": "recipes.changed"})
                 continue

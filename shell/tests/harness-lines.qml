@@ -395,6 +395,8 @@ ShellRoot {
                 root.out.currentRunsAndCloses = !!su && !overlay.library;
                 if (c) c.send("test.recipes_recording", { on: false });
             } else if (root.phase === 40) {
+                // The answer arrives like an ask's: NOW shows the recipe's prompt as the question (#129).
+                root.out.currentAnswerShown = !!c && String(c.now.question) === "Write a status update." && root.visibleText(card, "Write a status update.") !== "";
                 overlay.showMeeting("3");
             } else if (root.phase === 41) {
                 var rb3 = root.find(card, "meetingRecipes");
@@ -404,15 +406,17 @@ ShellRoot {
                 if (fe) root.press(fe);
             } else if (root.phase === 42) {
                 root.out.otherRunsAndCloses = !overlay.library;
+                root.out.otherAnswerShown = !!c && String(c.now.question) === "Draft a follow-up email.";
                 overlay.showLibrary("restore");
                 var libRoot = root.find(card, "meetingRecipes");
                 // A refused restore runs nothing: call the page's own path with a meeting the fake refuses.
                 var lib = libRoot ? libRoot : null;
                 while (lib && typeof lib.runRecipeOn !== "function") lib = lib.parent;
                 if (lib) lib.runRecipeOn("refused", { id: 2, name: "Status update" });
-                root.out.refusedStaysOpen = !!lib && overlay.library;
+            } else if (root.phase === 43) {   // after the refusal's reply: still in the Library, with the error
+                root.out.refusedStaysOpen = overlay.library && root.visibleText(card, "Stop recording first.") !== "";
                 overlay.showLibrary("prompts");
-            } else if (root.phase === 43) {
+            } else if (root.phase === 44) {
                 var sec = root.find(card, "recipesSection");
                 if (sec) root.press(sec);
                 var i0 = root.find(card, "recipeItem0");
@@ -421,18 +425,21 @@ ShellRoot {
                 root.find(card, "recipeName").text = "Risks";
                 root.find(card, "recipePrompt").text = "List the risks.";
                 root.press(root.find(card, "recipeSave"));
-            } else if (root.phase === 44) {
+            } else if (root.phase === 45) {
                 root.out.recipeSaved = root.visibleText(card, "Risks") !== "";
                 root.press(root.find(card, "recipeItem0"));
                 root.out.recipeEditorFills = root.find(card, "recipeName").text === "Follow-up email";
                 root.press(root.find(card, "recipeDelete"));
-            } else if (root.phase === 45) {
+            } else if (root.phase === 46) {
                 var d0 = root.find(card, "recipeItem0");
                 root.out.recipeDeleted = !!d0 && d0.text === "Status update";
                 root.press(root.find(card, "recipesReset"));
-            } else if (root.phase === 46) {
+            } else if (root.phase === 47) {
                 var names = [0, 1, 2, 3].map(function(i) { var it = root.find(card, "recipeItem" + i); return it ? String(it.text) : ""; });
                 root.out.recipesRestored = names.join("|") === "Follow-up email|Status update|Added elsewhere|Risks";
+                if (c) c.askCommand("recipes.run", { id: 1, meeting: "cancel" }, "Follow-up email");   // cancelled before it starts
+            } else if (root.phase === 48) {
+                root.out.cancelStopsWaiting = !!c && !c.answering && !c.awaitingStart;
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }
