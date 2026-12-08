@@ -203,6 +203,24 @@ pub struct ScreenshotDelete {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TypedNoteAdd {
+    #[serde(default)]
+    pub meeting: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TypedNoteEdit {
+    pub id: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TypedNoteId {
+    pub id: i64,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct MeetingArg {
     pub meeting: String,
 }
