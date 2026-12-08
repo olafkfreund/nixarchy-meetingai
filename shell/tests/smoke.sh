@@ -980,7 +980,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/lines.log" --lines &
 fake=$!
 sleep 0.5
-timeout 24 quickshell -p "$work/cfg" > "$work/lines.out" 2> "$work/lines.err" || true
+timeout 40 quickshell -p "$work/cfg" > "$work/lines.out" 2> "$work/lines.err" || true
 kill "$fake" 2>/dev/null || true
 if grep -aE "$qml_bad" "$work/lines.err" "$work/lines.out" | grep -av 'GEO {'; then echo "FAIL (lines): QML errors above" >&2; exit 1; fi
 python3 "$here/tests/check-geometry.py" "$work/lines.out"
@@ -991,10 +991,35 @@ if line is None:
     sys.exit("FAIL (lines): no harness dump")
 d = json.loads(line[line.index("LINES ") + 6:])
 bad = []
-for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept"):
+for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting"):
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 cmds = open(sys.argv[2]).read()
+log_lines = cmds.splitlines()
+# The "/" picker (#129): Enter, arrows and a click run recipes; /catch runs catch-up; no match is a question.
+if log_lines.count('recipe run {"id": 2}') != 1 or log_lines.count('recipe run {"id": 1}') != 2:
+    bad.append("want recipe 2 run once (Enter) and recipe 1 twice (arrows, click)")
+# Library (#129): the recorded meeting runs with no restore; another meeting is restored, then run with its id.
+runs = [i for i, l in enumerate(log_lines) if l.startswith("recipe run {") and '"meeting"' in l and '"cancel"' not in l]   # the last, cancelled run is checked in the harness
+if [log_lines[i] for i in runs] != ['recipe run {"id": 2, "meeting": "1"}', 'recipe run {"id": 1, "meeting": "3"}']:
+    bad.append("Library runs: " + repr([log_lines[i] for i in runs]))
+elif any(l.startswith("restore id=") for l in log_lines[max(i for i, l in enumerate(log_lines[:runs[0]]) if l.startswith("recipe run")):runs[0]]) or "restore id=3" not in log_lines[runs[0]:runs[1]]:
+    bad.append("Library order: no restore before the recorded meeting's run; meeting 3 is restored between the two runs")
+if "restore id=refused" not in log_lines:
+    bad.append("the refused restore was never attempted")
+elif any(l.startswith("recipe run") and '"cancel"' not in l for l in log_lines[log_lines.index("restore id=refused"):]):
+    bad.append("a recipe ran after a refused restore")
+for cmd in ('recipe save {"name": "Risks", "prompt": "List the risks."}', 'recipe delete {"id": 1}', "recipe reset {}"):
+    if cmd not in log_lines:
+        bad.append(f"daemon never received {cmd!r}")
+for cmd in ("chat.catch_up", "chat.send text=/zzz not a recipe", "typed add text=noted by key"):
+    if cmd not in log_lines:
+        bad.append(f"daemon never received {cmd!r}")
+if sum(l == "recipe list {}" for l in log_lines) < 2:
+    bad.append("recipes were not loaded again after the reconnect")
+for wrong in ("chat.send text=/stat", "chat.send text=/foll", "chat.send text=/catch", "chat.send text=/"):
+    if wrong in log_lines:
+        bad.append(f"a picked entry went out as a question: {wrong!r}")
 for cmd in ("transcript.edit", "bookmark.set", "bookmarks.list", "notes.get", "items.list", "notes.regenerate", "chat.send line=line-1 text=What does this mean, and what should I say? app_request", "typed add text=ship it", "chat.send line=line-1 text=- with quote", "chat.send text=- with chip", "typed add meeting=", "text=added later", "typed edit id=", "text=edited later", "typed delete id="):
     if cmd not in cmds:
         bad.append(f"daemon never received {cmd!r}")
@@ -1004,7 +1029,7 @@ for wrong in ("typed add text=with quote", "typed add text=with chip", "chat.sen
 if "chat.send text=- with chip\n\nchip body" not in cmds:
     bad.append("the chip's text did not go with the '-' line")
 log_lines = cmds.splitlines()
-if sum(l.startswith("typed add ") and "x" * 501 not in l for l in log_lines) != 2 or "chat.send text=-" in log_lines:
+if sum(l.startswith("typed add ") and "x" * 501 not in l and "noted by key" not in l for l in log_lines) != 2 or "chat.send text=-" in log_lines:
     bad.append("a bare '-' must send nothing; want exactly the two typed adds")
 for cmd in ():
     if cmd not in cmds:

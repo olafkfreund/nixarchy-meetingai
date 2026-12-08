@@ -28,6 +28,7 @@ Item {
     property string lastSpeaker: ""   // last remote speaker, for "who asked"
     property var quote: null             // {line, label}: the transcript line the next question is about (Ask)
     property var lastAsk: null           // the last typed question, for Retry
+    property int askSeq: 0               // bumps per ask, so a late reply only settles its own
     property int minTurn: -1             // the highest turn that has started: replies of earlier turns are dropped
     property int staleTurn: -1           // the turn that was streaming when a new question was asked: its late events are dropped
     property bool awaitingStart: false   // a typed question is waiting for its answer.started: late deltas are dropped
@@ -52,6 +53,7 @@ Item {
     property bool exportPromptAnswered: false
     signal notesUpdated(var meeting)
     signal notesTyped(var meeting)   // notes.typed.changed (#128)
+    signal recipesChanged()          // recipes.changed (#129)
     signal notesReady(var meeting, var local)   // a meeting's end-of-meeting notes saved; local may be undefined
     // Copy buttons and the notes-ready notification write the clipboard only here.
     function copy(text) { Quickshell.clipboardText = String(text); }
@@ -210,6 +212,7 @@ Item {
     }
 
     function ask(text, attachments, screenshot, noContext, line, app) {
+        root.askSeq++;
         root.lastAsk = { text: text, attachments: attachments || [], screenshot: screenshot === true, noContext: noContext === true, line: String(line || ""), app: app === true };
         root.archiveNow();
         root.staleTurn = root.now.turn;
@@ -220,7 +223,27 @@ Item {
         root.now = { turn: -1, question: text, automatic: false, asker: "You", provider: "", model: "", body: "", error: "" };
         root.send("chat.send", { text: text, attachments: root.lastAsk.attachments, screenshot: root.lastAsk.screenshot, no_context: root.lastAsk.noContext, line: root.lastAsk.line !== "" ? root.lastAsk.line : undefined, app_request: root.lastAsk.app ? true : undefined }, function(r) { if (!r.ok) root.answerFailed(String(r.error || "request failed")); });
     }
-    function retry() { if (root.lastAsk) root.ask(root.lastAsk.text, root.lastAsk.attachments, root.lastAsk.screenshot, root.lastAsk.noContext, root.lastAsk.line, root.lastAsk.app); }
+    // A question the daemon builds (a recipe, catch-up): NOW shows `label` until answer.started, and a failure stays in NOW with Retry.
+    function askCommand(cmd, args, label) {
+        root.lastAsk = { cmd: cmd, args: args, text: label };
+        const seq = ++root.askSeq;
+        root.archiveNow();
+        root.staleTurn = root.now.turn;
+        root.awaitingStart = true;
+        root.answering = true;
+        root.suggestions = [];
+        root.now = { turn: -1, question: label, automatic: false, asker: "You", provider: "", model: "", body: "", error: "" };
+        root.send(cmd, args, function(r) {
+            if (!r.ok) root.answerFailed(String(r.error || "request failed"));
+            // Cancelled before it started (another client cancelled): stop waiting, unless a newer ask is pending.
+            else if (r.data && r.data.cancelled && root.askSeq === seq && root.awaitingStart) { root.awaitingStart = false; root.answering = false; }
+        });
+    }
+    function retry() {
+        if (!root.lastAsk) return;
+        if (root.lastAsk.cmd) root.askCommand(root.lastAsk.cmd, root.lastAsk.args, root.lastAsk.text);
+        else root.ask(root.lastAsk.text, root.lastAsk.attachments, root.lastAsk.screenshot, root.lastAsk.noContext, root.lastAsk.line, root.lastAsk.app);
+    }
     // A failed answer stays in NOW, with Retry, instead of becoming a line in the transcript.
     function answerFailed(message) {
         root.awaitingStart = false;
@@ -409,6 +432,7 @@ Item {
             if (ev.final === true && ev.status === "ready") root.notesReady(ev.meeting, ev.local);
             break;
         case "notes.typed.changed": root.notesTyped(ev.meeting); break;
+        case "recipes.changed": root.recipesChanged(); break;
         case "notes.processing": root.notesProcessing(ev.meeting, ev.processing === true); break;
         case "export.folder_needed":
             if (!root.exportPromptAnswered && !root.isLocked("export_folder")) root.exportPromptMeeting = String(ev.meeting || "");

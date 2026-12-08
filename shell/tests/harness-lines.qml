@@ -35,6 +35,13 @@ ShellRoot {
         for (var i = 0; i < kids.length; i++) { var f = composer(kids[i], (depth || 0) + 1); if (f) return f; }
         return null;
     }
+    function keyed(it, depth) {   // the Composer itself: the item whose field keys tests drive (#129)
+        if (!it || (depth || 0) > 60) return null;
+        if (typeof it.fieldKey === "function") return it;
+        var kids = it.children || [];
+        for (var i = 0; i < kids.length; i++) { var f = keyed(kids[i], (depth || 0) + 1); if (f) return f; }
+        return null;
+    }
     function visibleText(it, needle, depth) {
         if (!it || !it.visible || (depth || 0) > 60) return "";
         if (typeof it.text === "string" && it.text.indexOf(needle) >= 0) return String(it.text);
@@ -313,6 +320,126 @@ ShellRoot {
                 root.press(root.find(card, "typedDelete0"));
             } else if (root.phase === 31) {
                 root.out.typedDeleted = root.visibleText(card, "edited later") === "";
+                overlay.library = false;
+            } else if (root.phase === 32) {   // the "/" picker (#129), driven through the field's key handler
+                var pi = root.find(card, "composerInput");
+                pi.text = "/";
+                var e0 = root.find(card, "pickEntry0"), e1 = root.find(card, "pickEntry1");
+                root.out.pickerListsRecipes = !!e0 && e0.text === "Follow-up email" && !!e1 && e1.text === "Status update" && !root.find(card, "pickEntry2");
+                pi.text = "";
+                if (c) c.send("test.recipes_recording", { on: true });
+            } else if (root.phase === 33) {
+                var pk = root.find(card, "composerInput");
+                pk.text = "/";
+                var first = root.find(card, "pickEntry0");
+                root.out.catchUpWhileRecording = !!first && first.text === "Catch me up";
+                pk.text = "/stat";
+                var only = root.find(card, "pickEntry0");
+                root.out.pickerFilters = !!only && only.text === "Status update" && !root.find(card, "pickEntry1");
+                var enter = { key: Qt.Key_Return, modifiers: 0, accepted: false };
+                root.keyed(card).fieldKey(enter);
+                root.out.enterRunsRecipe = enter.accepted && pk.text === "";
+                pk.text = "/";
+                var down = { key: Qt.Key_Down, modifiers: 0, accepted: false };
+                root.keyed(card).fieldKey(down);
+                var enter2 = { key: Qt.Key_Return, modifiers: 0, accepted: false };
+                root.keyed(card).fieldKey(enter2);   // Catch me up, then Down: Follow-up email
+                root.out.arrowsMove = down.accepted && enter2.accepted;
+                pk.text = "/catch";
+                root.keyed(card).fieldKey({ key: Qt.Key_Enter, modifiers: 0, accepted: false });
+            } else if (root.phase === 34) {
+                var pe = root.find(card, "composerInput");
+                pe.text = "/stat";
+                var esc = { key: Qt.Key_Escape, modifiers: 0, accepted: false };
+                root.keyed(card).fieldKey(esc);
+                root.out.escapeKeepsText = esc.accepted && pe.text === "/stat" && !root.find(card, "pickEntry0") && overlay.opened;
+                pe.text = ""; pe.text = "/stat";
+                var shift = { key: Qt.Key_Return, modifiers: Qt.ShiftModifier, accepted: false };
+                root.keyed(card).fieldKey(shift);
+                root.out.shiftEnterUnchanged = !shift.accepted && pe.text === "/stat";
+                pe.text = "/foll";
+                var click = root.find(card, "pickEntry0");
+                if (click) root.press(click);
+                root.out.clickRuns = !!click && pe.text === "";
+                pe.text = "/zzz not a recipe";
+                root.out.unmatchedHidesList = !root.find(card, "pickEntry0");
+                root.keyed(card).fieldKey({ key: Qt.Key_Return, modifiers: 0, accepted: false });
+                root.keyed(card).addChip({ kind: "text", label: "Pasted", text: "chip body" });
+                pe.text = "/";
+                root.out.attachmentHidesList = !root.find(card, "pickEntry0");
+                root.keyed(card).chips = [];
+                pe.text = "";
+                var one = { key: Qt.Key_1, modifiers: 0, accepted: false };
+                root.keyed(card).fieldKey(one);
+                root.out.digitStillPicks = one.accepted;
+                pe.text = "- noted by key";
+                root.keyed(card).fieldKey({ key: Qt.Key_Return, modifiers: 0, accepted: false });
+                if (c) c.send("test.recipes_reconnect", {});
+            } else if (root.phase === 37) {   // reconnected: the list was loaded again
+                var pr = root.find(card, "composerInput");
+                pr.text = "/added";
+                var added = root.find(card, "pickEntry0");
+                root.out.reconnectRefreshed = !!added && added.text === "Added elsewhere";
+                pr.text = "";
+                overlay.showMeeting("3");   // another meeting, while recording
+            } else if (root.phase === 38) {
+                var other = root.find(card, "meetingRecipes");
+                root.out.recipesDisabledForOther = !!other && other.visible && !other.enabled;
+                overlay.showMeeting("1");   // the meeting being recorded
+            } else if (root.phase === 39) {
+                var cur = root.find(card, "meetingRecipes");
+                root.out.recipesEnabledForCurrent = !!cur && cur.enabled;
+                if (cur) root.press(cur);
+                var su = root.find(card, "meetingRecipe1");
+                if (su) root.press(su);
+                root.out.currentRunsAndCloses = !!su && !overlay.library;
+                if (c) c.send("test.recipes_recording", { on: false });
+            } else if (root.phase === 40) {
+                // The answer arrives like an ask's: NOW shows the recipe's prompt as the question (#129).
+                root.out.currentAnswerShown = !!c && String(c.now.question) === "Write a status update." && root.visibleText(card, "Write a status update.") !== "";
+                overlay.showMeeting("3");
+            } else if (root.phase === 41) {
+                var rb3 = root.find(card, "meetingRecipes");
+                if (rb3) root.press(rb3);
+                var fe = root.find(card, "meetingRecipe0");
+                root.out.otherMeetingMenu = !!fe && fe.text === "Follow-up email";
+                if (fe) root.press(fe);
+            } else if (root.phase === 42) {
+                root.out.otherRunsAndCloses = !overlay.library;
+                root.out.otherAnswerShown = !!c && String(c.now.question) === "Draft a follow-up email.";
+                overlay.showLibrary("restore");
+                var libRoot = root.find(card, "meetingRecipes");
+                // A refused restore runs nothing: call the page's own path with a meeting the fake refuses.
+                var lib = libRoot ? libRoot : null;
+                while (lib && typeof lib.runRecipeOn !== "function") lib = lib.parent;
+                if (lib) lib.runRecipeOn("refused", { id: 2, name: "Status update" });
+            } else if (root.phase === 43) {   // after the refusal's reply: still in the Library, with the error
+                root.out.refusedStaysOpen = overlay.library && root.visibleText(card, "Stop recording first.") !== "";
+                overlay.showLibrary("prompts");
+            } else if (root.phase === 44) {
+                var sec = root.find(card, "recipesSection");
+                if (sec) root.press(sec);
+                var i0 = root.find(card, "recipeItem0");
+                root.out.recipesListed = !!i0 && i0.text === "Follow-up email";
+                root.press(root.find(card, "recipeNew"));
+                root.find(card, "recipeName").text = "Risks";
+                root.find(card, "recipePrompt").text = "List the risks.";
+                root.press(root.find(card, "recipeSave"));
+            } else if (root.phase === 45) {
+                root.out.recipeSaved = root.visibleText(card, "Risks") !== "";
+                root.press(root.find(card, "recipeItem0"));
+                root.out.recipeEditorFills = root.find(card, "recipeName").text === "Follow-up email";
+                root.press(root.find(card, "recipeDelete"));
+            } else if (root.phase === 46) {
+                var d0 = root.find(card, "recipeItem0");
+                root.out.recipeDeleted = !!d0 && d0.text === "Status update";
+                root.press(root.find(card, "recipesReset"));
+            } else if (root.phase === 47) {
+                var names = [0, 1, 2, 3].map(function(i) { var it = root.find(card, "recipeItem" + i); return it ? String(it.text) : ""; });
+                root.out.recipesRestored = names.join("|") === "Follow-up email|Status update|Added elsewhere|Risks";
+                if (c) c.askCommand("recipes.run", { id: 1, meeting: "cancel" }, "Follow-up email");   // cancelled before it starts
+            } else if (root.phase === 48) {
+                root.out.cancelStopsWaiting = !!c && !c.answering && !c.awaitingStart;
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }

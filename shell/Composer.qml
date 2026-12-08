@@ -39,6 +39,58 @@ Item {
     signal seriesPicked(string id)         // "" = no series
     signal seriesCreated(string name)
     signal pick(int n)   // 1..3 typed into an empty composer: choose that suggestion
+    // The "/" picker (#129): recipes, and Catch me up while recording.
+    property var recipes: []         // recipes.list rows
+    property bool recording: false
+    signal runRecipe(int id, string name)
+    signal catchUp()
+    property bool pickerDismissed: false   // Escape closes the list and keeps the text
+    property int picked: 0                 // the highlighted entry
+    readonly property bool slashing: input.text.charAt(0) === "/" && root.chips.length === 0 && !root.captured && !root.quote
+    readonly property var matches: {
+        if (!root.slashing) return [];
+        var words = input.text.slice(1).toLowerCase().split(/\s+/).filter(function(w) { return w !== ""; });
+        var all = (root.recording ? [{ kind: "catchup", id: -1, name: "Catch me up" }] : [])
+            .concat(root.recipes.map(function(r) { return { kind: "recipe", id: r.id, name: String(r.name) }; }));
+        // At most 8 rows, so the list never outgrows the overlay; typing narrows it.
+        return all.filter(function(e) { var n = e.name.toLowerCase(); return words.every(function(w) { return n.indexOf(w) >= 0; }); }).slice(0, 8);
+    }
+    readonly property bool pickerOpen: root.matches.length > 0 && !root.pickerDismissed
+    // The field's keys; tests call it with a synthetic event to drive the same code.
+    function fieldKey(e) {
+        if (root.pickerOpen) {
+            if (e.key === Qt.Key_Down || e.key === Qt.Key_Up) {
+                const n = root.matches.length;
+                root.picked = (root.picked + (e.key === Qt.Key_Down ? 1 : n - 1)) % n;
+                e.accepted = true;
+                return;
+            }
+            if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && !(e.modifiers & Qt.ShiftModifier)) {
+                root.runEntry(root.matches[Math.min(root.picked, root.matches.length - 1)]);
+                e.accepted = true;
+                return;
+            }
+            if (e.key === Qt.Key_Escape) {
+                root.pickerDismissed = true;
+                e.accepted = true;
+                return;
+            }
+        }
+        if (root.empty && e.key >= Qt.Key_1 && e.key <= Qt.Key_3 && !(e.modifiers & ~Qt.KeypadModifier)) {
+            root.pick(e.key - Qt.Key_0);
+            e.accepted = true;
+            return;
+        }
+        if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && !(e.modifiers & Qt.ShiftModifier)) {
+            root.send();
+            e.accepted = true;
+        }
+    }
+
+    function runEntry(e) {
+        if (e.kind === "catchup") root.catchUp(); else root.runRecipe(e.id, e.name);
+        input.text = "";
+    }
     readonly property bool empty: input.text.trim() === "" && root.chips.length === 0 && !root.captured && !root.quote
 
     implicitHeight: col.implicitHeight
@@ -141,6 +193,25 @@ Item {
 
         UiText { visible: root.team && root.seriesError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + root.seriesError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
 
+        Column {   // the "/" picker, above the field
+            objectName: "recipePicker"
+            visible: root.pickerOpen
+            width: parent.width
+            Repeater {
+                model: root.pickerOpen ? root.matches : []
+                IconButton {
+                    required property var modelData
+                    required property int index
+                    objectName: "pickEntry" + index
+                    ts: root.theme.ts
+                    text: modelData.name
+                    active: index === root.picked
+                    tooltipText: modelData.kind === "catchup" ? "Catch me up on the last minutes" : "Run this recipe on the meeting"
+                    onClicked: root.runEntry(modelData)
+                }
+            }
+        }
+
         IconButton {   // quick action, above the field
             ts: root.theme.ts
             iconText: root.iBulb
@@ -179,18 +250,10 @@ Item {
                     placeholderTextColor: Qt.alpha(Commons.Color.popups.text, 0.5)
                     font.pixelSize: root.theme.body
                     background: null
-                    Keys.onPressed: function(e) {
-                        if (root.empty && e.key >= Qt.Key_1 && e.key <= Qt.Key_3 && !(e.modifiers & ~Qt.KeypadModifier)) {
-                            root.pick(e.key - Qt.Key_0);
-                            e.accepted = true;
-                            return;
-                        }
-                        if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter) && !(e.modifiers & Qt.ShiftModifier)) {
-                            root.send();
-                            e.accepted = true;
-                        }
-                    }
+                    Keys.onPressed: function(e) { root.fieldKey(e); }
                     onTextChanged: {
+                        root.picked = 0;
+                        if (text.charAt(0) !== "/") root.pickerDismissed = false;
                         if (text.length > root.bigPaste || text.indexOf("```") >= 0) {
                             root.addChip({ kind: "text", label: text.indexOf("```") >= 0 ? "Code" : "Pasted " + text.length + " chars", text: text });
                             text = "";

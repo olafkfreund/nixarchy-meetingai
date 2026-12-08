@@ -115,6 +115,7 @@ These are the module's default keys; the overlay controls work too.
 | Ask about what was just said | `SUPER + ALT + SHIFT + Q` | — |
 | Ask about one line | — | The line's **⋯**, then **Ask**; type a question or just press `Enter` |
 | Write a typed note | — | A line starting with `-` in the question box |
+| Run a recipe | — | `/` in the question box, or **Recipes** on a meeting's page |
 | Region screenshot | `SUPER + ALT + SHIFT + S` | The camera button |
 | Bookmark this moment | `SUPER + ALT + SHIFT + K` | The line's **⋯**, then **Bookmark** |
 | Catch me up | `SUPER + ALT + SHIFT + U` | — |
@@ -150,6 +151,17 @@ line is asked as usual.
   you can add, edit or delete them. After a change, press **Regenerate**.
 - The export adds a `## My notes` section to `notes.md`.
 - The compact view has no question box: open the full view to type a note.
+
+**Recipes.** Type `/` in the question box to run a saved prompt on the
+meeting. **Follow-up email** and **Status update** come built in, and while
+recording **Catch me up** comes first. Typing after `/` filters the list;
+the arrow keys and `Enter` run one, and `Escape` closes it and keeps your
+text. A meeting's page in the Library has **Recipes** too: it opens that
+meeting and runs one on it. A recipe sends the meeting's notes, open action
+items and typed notes with its prompt, to the provider an ask would use.
+Add, edit or delete recipes in the Library's **Prompts** tab under
+**Recipes**; **Restore defaults** brings the built-in ones back and keeps
+yours.
 
 To change a key, see [Keybindings](#keybindings). To pick how the copilot behaves, see [Modes](#modes).
 

@@ -98,6 +98,23 @@ const OLD_DIGESTS: &[&[&str]] = &[
     ],
 ];
 
+/// Shipped recipes (#129): builtin key, name, prompt. Seeded once; Restore defaults resets them.
+pub const DEFAULT_RECIPES: &[(&str, &str, &str)] = &[
+    (
+        "follow_up_email",
+        "Follow-up email",
+        "Draft a short follow-up email to the people in this meeting: thank them, sum up what was \
+         decided, list the action items with owners and dates, and say what happens next. Plain \
+         text, starting with a subject line.",
+    ),
+    (
+        "status_update",
+        "Status update",
+        "Write a short status update from this meeting for people who were not there: progress, \
+         decisions, risks or blockers, and next steps. Short bullet points.",
+    ),
+];
+
 pub fn seed_listen_modes(connection: &rusqlite::Connection) -> Result<()> {
     use sha2::{Digest, Sha256};
     for seed in DEFAULT_LISTEN_MODES {

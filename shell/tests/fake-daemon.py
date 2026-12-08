@@ -148,6 +148,10 @@ RENAMED = [False]
 TYPED = []            # typed notes (#128): {"id", "meeting", "t", "text"}
 TYPED_STALE = set()   # meetings whose typed notes changed: notes.get says stale
 TYPED_IDS = [0]       # monotonic, like the AUTOINCREMENT table
+SHIPPED_RECIPES = [{"id": 1, "name": "Follow-up email", "prompt": "Draft a follow-up email.", "builtin": "follow_up_email"},
+                   {"id": 2, "name": "Status update", "prompt": "Write a status update.", "builtin": "status_update"}]
+RECIPES = [dict(r) for r in SHIPPED_RECIPES]   # recipes (#129), in list order
+RECIPE_IDS = [2]
 GROUND_NOW = {"status": "idle", "question": "", "answer": "", "turn": 0, "cite_max": 0, "cite_notes": 0, "sources": [], "suggestions": []}
 LINE_ROWS = [
     {"line": 1, "id": "line-1", "meeting": "m1", "who": "system", "speaker": "Sam", "speaker_key": "0", "text": "Misheard Kafka lag", "t0": 65.0, "t1": 69.0, "edited": False, "bookmarked": False},
@@ -929,6 +933,60 @@ class Handler(socketserver.StreamRequestHandler):
                     threading.Timer(0.6, self.send, args=(reply,)).start()
                 else:
                     self.send(reply)
+                continue
+            if cmd == "session.restore":   # which meeting, so a recipe run's order can be checked (#129)
+                log("restore id=" + str(req.get("args", {}).get("id")))
+                if str(req.get("args", {}).get("id")) == "refused":
+                    self.send({"id": req["id"], "ok": False, "error": "Stop recording first."})
+                    continue
+            if cmd == "test.recipes_recording":   # the "/" picker lists Catch me up only while recording
+                state["recording"] = bool(req.get("args", {}).get("on"))
+                self.send({"id": req["id"], "ok": True, "data": {}})
+                cast({"event": "state", **state})
+                continue
+            if cmd.startswith("recipes.") or cmd == "test.recipes_reconnect":
+                a = req.get("args", {})
+                log(f"recipe {cmd[8:]} " + json.dumps(a, sort_keys=True))
+                found = next((r for r in RECIPES if r["id"] == a.get("id")), None)
+                changed = cmd in ("recipes.save", "recipes.delete", "recipes.reset")
+                data = {}
+                if cmd == "recipes.list":
+                    data = RECIPES
+                elif cmd == "test.recipes_reconnect":   # a recipe added while this client was away: it must load on reconnect
+                    RECIPE_IDS[0] += 1
+                    RECIPES.append({"id": RECIPE_IDS[0], "name": "Added elsewhere", "prompt": "p", "builtin": None})
+                    self.send({"id": req["id"], "ok": True, "data": {}})
+                    self.request.shutdown(socket.SHUT_RDWR)
+                    continue
+                elif cmd == "recipes.save" and a.get("id") is None:
+                    RECIPE_IDS[0] += 1
+                    RECIPES.append({"id": RECIPE_IDS[0], "name": str(a.get("name", "")).strip(), "prompt": str(a.get("prompt", "")).strip(), "builtin": None})
+                    data = {"id": RECIPE_IDS[0]}
+                elif cmd == "recipes.reset":
+                    for i, shipped in enumerate(SHIPPED_RECIPES):
+                        RECIPES[:] = [r for r in RECIPES if r.get("builtin") != shipped["builtin"]]
+                        RECIPES.insert(i, dict(shipped))
+                elif found is None:
+                    self.send({"id": req["id"], "ok": False, "error": "That recipe no longer exists."})
+                    continue
+                elif cmd == "recipes.save":
+                    found.update(name=str(a.get("name", "")).strip(), prompt=str(a.get("prompt", "")).strip())
+                    data = {"id": found["id"]}
+                elif cmd == "recipes.delete":
+                    RECIPES.remove(found)
+                else:   # recipes.run: the meeting the Library restored must still be the session's
+                    if a.get("meeting") == "cancel":   # cancelled before it started: ok, no turn, no answer
+                        self.send({"id": req["id"], "ok": True, "data": {"turn": None, "cancelled": True}})
+                        continue
+                    if a.get("meeting") is not None and str(a.get("meeting")) != str(state.get("meeting") or "1"):
+                        self.send({"id": req["id"], "ok": False, "error": "The meeting changed; ask again."})
+                        continue
+                    data = {"turn": 1}
+                self.send({"id": req["id"], "ok": True, "data": data})
+                if cmd == "recipes.run":   # answered like an ask; the question is the recipe's prompt, as the daemon's
+                    threading.Thread(target=self.typed, args=(found["prompt"],), daemon=True).start()
+                if changed:
+                    cast({"event": "recipes.changed"})
                 continue
             if cmd.startswith("notes.typed."):
                 a = req.get("args", {})

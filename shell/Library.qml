@@ -328,6 +328,23 @@ Item {
             else root.error = String(r.error || "request failed");
         });
     }
+    // Run a recipe on a meeting from its page: restore it as Open transcript does, then run it
+    // with that meeting's id, so the daemon refuses if another client switched the session (#129).
+    function runRecipeOn(meeting, recipe) {
+        var go = function() { root.client.askCommand("recipes.run", { id: recipe.id, meeting: String(meeting) }, String(recipe.name)); root.recipesOpen = false; root.closeRequested(); };
+        if (String(meeting) === root.client.currentMeeting) { go(); return; }
+        if (root.client.recording) return;
+        root.client.send("session.restore", { id: meeting }, function(r) {
+            if (r.ok) go();
+            else root.error = String(r.error || "request failed");
+        });
+    }
+    function editRecipe(r) { root.recipeSel = r ? r.id : -1; recipeName.text = r ? String(r.name) : ""; recipePrompt.text = r ? String(r.prompt) : ""; root.recipeError = ""; }
+    function recipeSend(cmd, args, done) {
+        root.client.send(cmd, args, function(r) { if (!r.ok) { root.recipeError = String(r.error || "request failed"); return; } root.recipeError = ""; if (done) done(r.data); });
+    }
+    onRecipesChanged: if (root.recipeSel >= 0 && !root.recipes.some(function(r) { return r.id === root.recipeSel; })) root.editRecipe(null)
+    onSelectedIdChanged: root.recipesOpen = false
     function capHeadings(md) {
         var lines = String(md).split("\n"), out = [], fence = "";   // the open fence's marker: only the same marker closes it
         for (var i = 0; i < lines.length; i++) {
@@ -464,6 +481,11 @@ Item {
     }
 
     property string error: ""   // the last failed request made from here, shown under the search field
+    property var recipes: []        // recipes.list (#129), loaded by the overlay
+    property bool recipesOpen: false   // the meeting page's Recipes row
+    property bool recipesView: false   // the Prompts tab shows Recipes instead of a mode's prompt
+    property int recipeSel: -1         // the recipe in the editor; -1 = a new one
+    property string recipeError: ""
     onProvModeChanged: { root.formEpoch++; if (root.provMode !== "form") { provKey.text = ""; root.testMessage = ""; root.testingProvider = false; } }
     onTabChanged: { root.error = ""; root.provMode = ""; root.narrowNotes = false; root.load(); }
     onVisibleChanged: { if (!visible) { root.provMode = ""; root.narrowNotes = false; } }   // closing drops a typed key
@@ -1163,6 +1185,34 @@ Item {
                             tooltipText: "Restore this meeting and show its transcript"
                             onClicked: root.openMeeting(root.selectedId)
                         }
+                        IconButton {
+                            objectName: "meetingRecipes"
+                            visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.recipes.length > 0
+                            enabled: !root.client.recording || root.selectedId === root.client.currentMeeting
+                            ts: root.theme.ts
+                            text: "Recipes"
+                            bordered: true
+                            active: root.recipesOpen
+                            tooltipText: enabled ? "Run a saved prompt on this meeting" : "Stop recording to run a recipe on another meeting"
+                            onClicked: root.recipesOpen = !root.recipesOpen
+                        }
+                        Flow {
+                            visible: root.recipesOpen
+                            width: parent.width
+                            spacing: Style.spacing.xs
+                            Repeater {
+                                model: root.recipesOpen ? root.recipes : []
+                                IconButton {
+                                    required property var modelData
+                                    required property int index
+                                    objectName: "meetingRecipe" + index
+                                    ts: root.theme.ts
+                                    text: String(modelData.name)
+                                    tooltipText: "Run on this meeting"
+                                    onClicked: root.runRecipeOn(root.selectedId, modelData)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1292,10 +1342,58 @@ Item {
                 spacing: Style.spacing.xs
                 Repeater {
                     model: root.promptModes
-                    IconButton { ts: root.theme.ts; required property var modelData; text: modelData.name; active: root.promptMode === modelData.value; onClicked: root.promptMode = modelData.value }
+                    IconButton { ts: root.theme.ts; required property var modelData; text: modelData.name; active: !root.recipesView && root.promptMode === modelData.value; onClicked: { root.recipesView = false; root.promptMode = modelData.value; } }
+                }
+                IconButton { objectName: "recipesSection"; ts: root.theme.ts; text: "Recipes"; active: root.recipesView; tooltipText: "Saved prompts you run on a meeting"; onClicked: root.recipesView = true }
+            }
+            ScrollView {   // Recipes (#129): list, editor, New recipe, Restore defaults; scrolls for a long prompt or list
+                id: recipesScroll
+                visible: root.recipesView
+                width: parent.width; height: parent.height - y
+                contentWidth: availableWidth
+                Column {
+                    width: recipesScroll.availableWidth
+                    spacing: Style.spacing.xs
+                    Hint { text: "Type / in the question box to run one, or use Recipes on a meeting's page." }
+                    Flow {
+                        width: parent.width
+                        spacing: Style.spacing.xs
+                        Repeater {
+                            model: root.recipes
+                            IconButton { required property var modelData; required property int index; objectName: "recipeItem" + index; ts: root.theme.ts; text: String(modelData.name); active: root.recipeSel === modelData.id; onClicked: root.editRecipe(modelData) }
+                        }
+                        IconButton { objectName: "recipeNew"; ts: root.theme.ts; text: "New recipe"; active: root.recipeSel === -1; onClicked: root.editRecipe(null) }
+                    }
+                    Input { id: recipeName; objectName: "recipeName"; ts: root.theme.ts; width: parent.width; placeholderText: "Name" }
+                    TextArea {
+                        id: recipePrompt
+                        objectName: "recipePrompt"
+                        width: parent.width
+                        height: Math.max(implicitHeight, root.theme.ctl * 4)
+                        Accessible.name: "Recipe prompt"
+                        placeholderText: "What to ask about the meeting"
+                        wrapMode: TextEdit.Wrap
+                        color: Commons.Color.popups.text
+                        font.family: Style.font.family
+                        font.pixelSize: root.theme.body
+                        background: BorderSurface {
+                            color: Style.controlFill(recipePrompt.activeFocus, recipePrompt.hovered, Commons.Color.foreground, Commons.Color.accent)
+                            borderSpec: Border.controlSpec(recipePrompt.activeFocus ? "focus" : (recipePrompt.hovered ? "hover-cursor" : "normal"), Commons.Color.foreground, Commons.Color.accent)
+                            radius: Style.cornerRadius
+                        }
+                    }
+                    Flow {
+                        width: parent.width
+                        spacing: Style.spacing.xs
+                        IconButton { objectName: "recipeSave"; ts: root.theme.ts; text: "Save"; onClicked: root.recipeSend("recipes.save", root.recipeSel >= 0 ? { id: root.recipeSel, name: recipeName.text, prompt: recipePrompt.text } : { name: recipeName.text, prompt: recipePrompt.text }, function(d) { if (d && d.id !== undefined) root.recipeSel = d.id; }) }
+                        IconButton { objectName: "recipeDelete"; ts: root.theme.ts; text: "Delete"; visible: root.recipeSel >= 0; onClicked: root.recipeSend("recipes.delete", { id: root.recipeSel }, function() { root.editRecipe(null); }) }
+                        IconButton { objectName: "recipesReset"; ts: root.theme.ts; text: "Restore defaults"; tooltipText: "Put back the shipped recipes; your own stay"; onClicked: root.recipeSend("recipes.reset", {}, function() { root.editRecipe(null); }) }   // the editor may hold text the reset replaced
+                    }
+                    UiText { objectName: "recipeError"; visible: root.recipeError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + root.recipeError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
                 }
             }
             Flow {   // which prompt; a second row, so each row has one active button
+                visible: !root.recipesView
                 width: parent.width
                 spacing: Style.spacing.xs
                 Repeater {
@@ -1303,8 +1401,9 @@ Item {
                     IconButton { ts: root.theme.ts; required property var modelData; text: modelData.name; active: root.promptKind === modelData.value; onClicked: root.promptKind = modelData.value }
                 }
             }
-            Hint { text: root.kindHelp[root.promptKind] || "" }
+            Hint { visible: !root.recipesView; text: root.kindHelp[root.promptKind] || "" }
             ScrollView {
+                visible: !root.recipesView
                 width: parent.width; height: parent.height - y - promptBtns.height - parent.spacing
                 TextArea {
                     id: promptText
@@ -1322,6 +1421,7 @@ Item {
             }
             Flow {
                 id: promptBtns
+                visible: !root.recipesView
                 width: parent.width
                 spacing: Style.spacing.xs
                 IconButton { ts: root.theme.ts; text: "Save"; onClicked: root.client.send("prompts.set", { mode: root.promptMode, kind: root.promptKind, text: promptText.text }) }

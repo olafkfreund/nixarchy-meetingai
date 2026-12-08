@@ -9,6 +9,7 @@ pub use repos::items;
 pub use repos::library;
 pub use repos::meetings;
 pub use repos::profiles;
+pub use repos::recipes;
 pub use repos::screenshots;
 pub use repos::sessions;
 pub use repos::settings;
@@ -205,6 +206,7 @@ impl Database {
             }
         }
         seed::seed_listen_modes(&connection)?;
+        recipes::seed_once(&connection)?;
         profiles::migrate_legacy(&connection)?;
         Ok(Self { connection })
     }
