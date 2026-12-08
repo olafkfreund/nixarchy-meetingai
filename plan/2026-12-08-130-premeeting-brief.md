@@ -257,6 +257,12 @@ settings table unused.
   are unchanged and pass.
 - Step 2: `src/db/repos/items.rs` is unchanged: `latest_meeting` and
   `open_for_series` already take an optional cutoff.
+- Step 3: the fake reuses `test.cast` for `brief.ready` (as planned) and
+  adds `test.brief_kind` and `test.series`; its `last_time.get` replies
+  0.6 s late with a distinctive recap, for the late-reply case. The
+  harness gets a visible-only text helper (`shownTexts`): `texts()`
+  also collects hidden items. With a brief open, the drawer shows only
+  when there is an earlier meeting (the team rule showed an empty one).
 
 ## Evidence
 
@@ -272,6 +278,12 @@ settings table unused.
 - 2 red: `cargo test --lib brief_get_returns` with the local-only recap rule disabled → FAILED
 - 2 red: `cargo test --lib a_brief_is_offered_once` with the briefed check disabled in `set_brief` and `fire_brief` → FAILED
 - 2 red: `cargo test --lib an_armed_brief_yields` with the recording check in `fire_brief` disabled → FAILED
+
+- 3: e1f954c
+- 3: `nix develop .#shell -c bash shell/tests/smoke.sh` → rc 0 (desktop: briefSeries, briefInterviewer, briefTeam, briefClosed, lateReplyIgnored, briefOneOff, briefNoHistory, briefStale, recordingClosesBrief, noBriefWhileRecording all true; two brief notifications with only "A meeting starts at HH:MM" and Open brief; brief.get asked for k1, k1, k2, k3, k4)
+- 3: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0
+- 3: `nix develop .#shell -c bash shell/tests/keys.sh` → rc 0
+- 3 red: the desktop run with the Last time reply's sequence check removed → FAIL (desktop): lateReplyIgnored: want True, got False
 
 ## Review triage
 
