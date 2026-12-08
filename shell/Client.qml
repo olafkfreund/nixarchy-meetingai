@@ -54,6 +54,7 @@ Item {
     signal notesUpdated(var meeting)
     signal notesTyped(var meeting)   // notes.typed.changed (#128)
     signal recipesChanged()          // recipes.changed (#129)
+    signal briefReady(var start, string key)   // brief.ready (#130): a calendar meeting is about to start
     signal notesReady(var meeting, var local)   // a meeting's end-of-meeting notes saved; local may be undefined
     // Copy buttons and the notes-ready notification write the clipboard only here.
     function copy(text) { Quickshell.clipboardText = String(text); }
@@ -314,6 +315,7 @@ Item {
 
     function backToLatest() { root.viewingPast = false; root.pastNew = 0; root.rebuild(); }
 
+    function fmtClock(ms) { const d = new Date(Number(ms)); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); }   // a wall-clock time, HH:MM
     function fmtTime(t) {
         var s = Math.max(0, Math.floor(Number(t) || 0)), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
         return (h > 0 ? h + ":" + (m < 10 ? "0" : "") : "") + m + ":" + (sec < 10 ? "0" : "") + sec;
@@ -433,6 +435,7 @@ Item {
             break;
         case "notes.typed.changed": root.notesTyped(ev.meeting); break;
         case "recipes.changed": root.recipesChanged(); break;
+        case "brief.ready": root.briefReady(ev.start, String(ev.key || "")); break;
         case "notes.processing": root.notesProcessing(ev.meeting, ev.processing === true); break;
         case "export.folder_needed":
             if (!root.exportPromptAnswered && !root.isLocked("export_folder")) root.exportPromptMeeting = String(ev.meeting || "");

@@ -71,7 +71,7 @@ discard = "--discard" in sys.argv   # meeting.discardable events (ids 10, 99, 98
 library = "--library" in sys.argv or series_suggest or discard     # a second meeting, per-meeting notes answered after 0.8 s, and notes.bump
 compact_arg = "--compact" in sys.argv   # #138: start in the compact view, with the live fixture
 desktop = "--desktop" in sys.argv   # copy buttons, notes-ready casts and recording toggles driven by the harness's test.* commands
-DESK = {"refuse_summary": False}
+DESK = {"refuse_summary": False, "brief": "series"}   # brief: which brief.get reply (#130)
 LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": "# Quick recap\nfake" if discard else ""}
 stopping_arg = next((a.split("=", 1)[1] if "=" in a else "call_end:7:30" for a in sys.argv if a == "--stopping" or a.startswith("--stopping=")), None)
 inactivity_arg = next((int(a.split("=", 1)[1]) if "=" in a else 10 for a in sys.argv if a == "--inactivity" or a.startswith("--inactivity=")), None)
@@ -763,7 +763,32 @@ class Handler(socketserver.StreamRequestHandler):
                 elif cmd == "test.recording":
                     state["recording"] = bool(a.get("on"))
                     cast({"event": "state", **state})
+                elif cmd == "test.brief_kind":   # series | oneoff | nohistory | stale
+                    DESK["brief"] = str(a.get("kind"))
+                elif cmd == "test.series":   # the session's series, so a team overlay asks last_time.get
+                    state["series"] = a.get("id")
+                    cast({"event": "state", **state})
                 self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
+            if desktop and cmd == "brief.get":   # #130: the pending brief, by kind
+                a = req.get("args", {})
+                log("payload brief.get " + json.dumps(a, sort_keys=True))
+                ev = {"key": a.get("key"), "title": "Weekly sync", "start": int(time.time() * 1000) + 300000, "attendees": ["Dev One", "Dev Two"]}
+                series = {"id": "s1", "name": "Weekly sync"}
+                kind = DESK["brief"]
+                if kind == "stale":
+                    data = {"event": None, "series": None, "last": None}
+                elif kind == "oneoff":
+                    data = {"event": {**ev, "title": "Intro call", "attendees": []}, "series": None, "last": None}
+                elif kind == "nohistory":
+                    data = {"event": ev, "series": series, "last": {"meeting": None, "title": None, "started_at": None, "recap": "", "items": []}}
+                else:
+                    data = {"event": ev, "series": series, "last": {"meeting": "m1", "title": "Weekly sync", "started_at": "2026-12-01 10:00:00", "recap": "Brief recap text", "items": [{"id": "e1", "kind": "action", "text": "Send the deck", "status": "open"}]}}
+                self.send({"id": req["id"], "ok": True, "data": data})
+                continue
+            if desktop and cmd == "last_time.get":   # late, and with a recap the brief must never show
+                reply = {"id": req["id"], "ok": True, "data": {"meeting": "m9", "title": "Late", "started_at": "2026-11-01 10:00:00", "recap": "LATE RECAP", "items": []}}
+                threading.Timer(0.6, self.send, args=(reply,)).start()
                 continue
             if desktop and cmd == "notes.summary":
                 log("payload notes.summary " + json.dumps(req.get("args", {}), sort_keys=True))

@@ -57,15 +57,35 @@ Item {
     Theme { id: metrics; ts: root.ts }   // the one metric: control height, padding, radius, font sizes
     readonly property bool team: backend.settings.meeting_mode === "team_meeting"
     readonly property bool iv: backend.settings.meeting_mode === "interviewer"
-    readonly property bool panel: root.team || root.iv   // the card above NOW: Items (team) or Question bank (interviewer)
+    readonly property bool panel: root.team || root.iv || root.briefOpen   // the card above NOW: Items (team), Question bank (interviewer) or the brief (#130)
     readonly property string seriesId: String(backend.state.series || "")
     readonly property string meetingId: String(backend.state.meeting || "")
     property bool lastOpen: false
     property var lastTime: null   // last_time.get reply for the current series
     function loadLastTime() {
+        if (root.briefOpen) return;   // the brief's own, privacy-filtered last time stays
+        const seq = ++root.lastSeq;
         root.lastTime = null;
-        if (root.team && root.seriesId !== "") backend.send("last_time.get", { series: root.seriesId }, function(r) { if (r.ok) root.lastTime = r.data; });
+        if (root.team && root.seriesId !== "") backend.send("last_time.get", { series: root.seriesId }, function(r) { if (r.ok && seq === root.lastSeq && !root.briefOpen) root.lastTime = r.data; });
     }
+    // The pre-meeting brief (#130): opened from its notification with the event's key.
+    property bool briefOpen: false
+    property var brief: null      // brief.get's reply; {} while it loads
+    property int lastSeq: 0       // a reply only lands if no newer request (or the brief) came since
+    function openBrief(key) {
+        root.library = false;
+        root.briefOpen = true;
+        root.lastOpen = true;
+        root.brief = {};
+        root.lastTime = null;
+        const seq = ++root.lastSeq;
+        backend.send("brief.get", { key: key }, function(r) {
+            if (seq !== root.lastSeq || !root.briefOpen) return;
+            root.brief = r.ok && r.data ? r.data : { event: null, series: null, last: null };
+            root.lastTime = root.brief.last || null;
+        });
+    }
+    function closeBrief() { root.briefOpen = false; root.brief = null; root.loadLastTime(); }
     onTeamChanged: loadLastTime()
     onSeriesIdChanged: loadLastTime()
     onMeetingIdChanged: loadLastTime()
@@ -141,10 +161,12 @@ Item {
         try { p = JSON.parse(payloadJson || "{}") || {}; } catch (e) { p = {}; }
         // The compact key toggles an open overlay and opens a closed one in compact; asking for a surface means full.
         var meeting = p.meeting !== undefined && p.meeting !== null && p.meeting !== "";
-        if (typeof p.library === "string" || meeting) root.setCompact(false);
+        const brief = p.view === "brief" && !backend.recording;   // never over a recording
+        if (typeof p.library === "string" || meeting || brief) root.setCompact(false);
         else if (p.compact === true) root.setCompact(wasOpen ? !root.compact : true);
         if (typeof p.library === "string") root.showLibrary(p.library);
         else if (p.view === "answer") { root.library = false; root.nowOpen = true; }
+        else if (brief) root.openBrief(String(p.key || ""));
         root.loadModels();
         if (meeting) root.showMeeting(String(p.meeting));
         else if (!root.compact) Qt.callLater(function() { composer.focusInput(); });
@@ -322,6 +344,7 @@ Item {
         function onConnectedChanged() { if (backend.connected) { root.loadModels(); root.loadRecipes(); } }
         function onRecipesChanged() { root.loadRecipes(); }
         function onProvidersChanged() { root.loadModels(); }
+        function onRecordingChanged() { if (backend.recording && root.briefOpen) root.closeBrief(); }
     }
 
     PanelWindow { // qmllint disable uncreatable-type
@@ -721,11 +744,14 @@ Item {
                     // Team meeting: replaces NOW. Last time drawer, "Earlier task?" callout, items by kind.
                     ItemsPanel {
                         id: itemsPanel
+                        objectName: "itemsPanel"
                         daemon: backend
                         theme: metrics
                         iv: root.iv
                         lastOpen: root.lastOpen
                         lastTime: root.lastTime
+                        brief: root.briefOpen ? root.brief : null
+                        onBriefClosed: root.closeBrief()
                         onLastOpenToggled: root.lastOpen = !root.lastOpen
                         onItemsChanged: root.loadLastTime()
                         onPrepareRequested: root.showLibrary("candidate")

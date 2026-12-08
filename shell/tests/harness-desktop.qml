@@ -45,6 +45,24 @@ ShellRoot {
     function click(it) { if (it) it.clicked(); return !!it; }
     function clip() { return String(Quickshell.clipboardText); }
     function lineButton(card, lineId, name) { var r = root.rowItem(card, lineId); return r ? root.find(r, name) : null; }
+    function overlayClient(it, depth) {   // the overlay's own Client (setSetting reaches its settings)
+        if (!it || (depth || 0) > 60) return null;
+        if (typeof it.openLine === "function" && it.transcript !== undefined) return it;
+        var kids = it.children || [];
+        for (var i = 0; i < kids.length; i++) { var f = overlayClient(kids[i], (depth || 0) + 1); if (f) return f; }
+        return null;
+    }
+    function briefShown(card) {   // the brief header, the drawer and the panel are visible with a usable height
+        var h = root.find(card, "briefHeader"), d = root.find(card, "lastDrawer"), p = root.find(card, "itemsPanel");
+        return !!h && h.height > 0 && !!d && d.height > 0 && !!p && p.height > 40;
+    }
+    function shownTexts(it, depth) {   // like texts(), visible items only
+        if (!it || !it.visible || (depth || 0) > 60) return "";
+        var s = typeof it.text === "string" ? it.text : "", kids = it.children || [];
+        for (var i = 0; i < kids.length; i++) s += " " + shownTexts(kids[i], (depth || 0) + 1);
+        return s;
+    }
+    function textOf(card, name) { var t = root.find(card, name); return t ? String(t.text) : null; }
     function openNotes(card, title) {
         var all = root.findAll(card, "openNotes", []);
         for (var i = 0; i < all.length; i++) if (String(all[i].accName).indexOf(title) >= 0) { all[i].clicked(); return true; }
@@ -52,6 +70,8 @@ ShellRoot {
     }
 
     property var summoned: []
+    property int briefFrom: 0
+    property int briefCount: 0
     QtObject {   // stand-in for the shell: summon hands the payload to the overlay's open(), as Omarchy's shell does
         id: shellStub
         function summon(id, payload) { root.summoned.push(payload); overlay.open(payload); return true; }
@@ -187,7 +207,46 @@ ShellRoot {
             } else if (root.phase === 68) {
                 var z = overlay.compactDump();
                 root.out.geomReset = { compact: z.compactKeys, overlay: z.overlayKeys };
-                root.out.summonedAll = root.summoned;
+                root.out.summonedAll = root.summoned.slice();
+                root.briefFrom = root.summoned.length;
+                // #130: the brief's notification, then Open brief (default mode, a series with history).
+                root.scenario("brief", { event: "brief.ready", start: Date.now() + 300000, key: "k1" });
+            } else if (root.phase === 71) {
+                root.out.briefSeries = root.briefShown(card) && root.textOf(card, "briefTitle").indexOf("Weekly sync \u00b7 ") === 0
+                    && root.textOf(card, "briefWith") === "With: Dev One, Dev Two" && !root.find(card, "briefNoEarlier")
+                    && root.texts(root.find(card, "lastDrawer")).indexOf("Brief recap text") >= 0 && root.texts(root.find(card, "lastDrawer")).indexOf("Send the deck") >= 0
+                    && !overlay.compactDump().compact;
+                root.overlayClient(overlay).setSetting("meeting_mode", "interviewer");
+            } else if (root.phase === 72) {
+                root.out.briefInterviewer = root.briefShown(card);
+                root.overlayClient(overlay).setSetting("meeting_mode", "team_meeting");
+            } else if (root.phase === 73) {
+                root.out.briefTeam = root.briefShown(card) && root.shownTexts(card).indexOf("Nothing captured yet") < 0;
+                root.click(root.find(card, "briefClose"));
+            } else if (root.phase === 74) {   // closed: the team items come back
+                root.out.briefClosed = !root.find(card, "briefHeader") && root.shownTexts(root.find(card, "itemsPanel")).indexOf("Nothing captured yet") >= 0;
+                // A Last time request in flight (team + series), then the brief opens: its late reply must not land.
+                tc.send("test.series", { id: "s1" }, function() { overlay.open('{"view":"brief","key":"k1"}'); });
+            } else if (root.phase === 76) {
+                root.out.lateReplyIgnored = !!overlay.lastTime && overlay.lastTime.recap === "Brief recap text" && root.shownTexts(card).indexOf("LATE RECAP") < 0;
+                tc.send("test.brief_kind", { kind: "oneoff" }, function() { overlay.open('{"view":"brief","key":"k2"}'); });
+            } else if (root.phase === 77) {
+                root.out.briefOneOff = root.textOf(card, "briefTitle").indexOf("Intro call") === 0 && root.textOf(card, "briefWith") === "No attendees listed" && !!root.find(card, "briefNoEarlier");
+                tc.send("test.brief_kind", { kind: "nohistory" }, function() { overlay.open('{"view":"brief","key":"k3"}'); });
+            } else if (root.phase === 78) {
+                root.out.briefNoHistory = !!root.find(card, "briefNoEarlier") && !root.find(card, "lastDrawer") && !!root.find(card, "briefWith");
+                tc.send("test.brief_kind", { kind: "stale" }, function() { overlay.open('{"view":"brief","key":"k4"}'); });
+            } else if (root.phase === 79) {
+                root.out.briefStale = root.textOf(card, "briefTitle") === "This meeting has changed" && !root.find(card, "briefWith");
+                tc.send("test.recording", { on: true });
+            } else if (root.phase === 80) {   // recording started: the brief closes; its notification now opens nothing
+                root.out.recordingClosesBrief = !root.find(card, "briefHeader");
+                root.briefCount = root.summoned.length;
+                root.scenario("brief", { event: "brief.ready", start: Date.now() + 300000, key: "k5" });
+            } else if (root.phase === 82) {
+                root.out.noBriefWhileRecording = root.summoned.length === root.briefCount && !root.find(card, "briefHeader");
+                root.out.summonedBrief = root.summoned.slice(root.briefFrom);
+                tc.send("test.recording", { on: false });
                 console.log("DESKTOP " + JSON.stringify(root.out));
                 Qt.quit();
             }
