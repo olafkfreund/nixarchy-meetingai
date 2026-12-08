@@ -83,7 +83,11 @@ mod tests {
         set(c, "ui_scale", "small").unwrap();
         set(c, "ui_scale", "large").unwrap();
         assert_eq!(get(c, "ui_scale").unwrap().as_deref(), Some("large"));
-        assert_eq!(all(c).unwrap().len(), 1);
+        // Besides the one-time seed flag (recipes_seeded), only ui_scale is set.
+        assert_eq!(
+            all(c).unwrap().keys().collect::<Vec<_>>(),
+            ["recipes_seeded", "ui_scale"]
+        );
         remove(c, "ui_scale").unwrap();
         assert_eq!(get(c, "ui_scale").unwrap(), None);
         let modes = listen_modes(c).unwrap();

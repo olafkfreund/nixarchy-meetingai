@@ -7,6 +7,7 @@ pub mod items;
 pub mod library;
 pub mod meetings;
 pub mod profiles;
+pub mod recipes;
 pub mod screenshots;
 pub mod sessions;
 pub mod settings;

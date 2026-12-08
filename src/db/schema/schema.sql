@@ -181,6 +181,16 @@ CREATE TABLE IF NOT EXISTS meeting_typed_notes (
 );
 CREATE INDEX IF NOT EXISTS idx_typed_notes_meeting ON meeting_typed_notes (meeting_id);
 
+-- Saved prompts run against a meeting (#129); `builtin` names a shipped recipe.
+CREATE TABLE IF NOT EXISTS recipes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT
+, name TEXT NOT NULL
+, prompt TEXT NOT NULL
+, builtin TEXT UNIQUE
+, position INTEGER NOT NULL DEFAULT 0
+, updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS meeting_speakers (
   meeting_id TEXT NOT NULL
 , speaker_key TEXT NOT NULL
