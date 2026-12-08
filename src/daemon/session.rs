@@ -4,7 +4,7 @@
 //! One mutex guards [`Inner`]; it is never held across an `.await`.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -576,6 +576,11 @@ struct Inner {
     shown_earlier: HashSet<String>,
     /// The calendar event on now (a conference link), when `calendar_enabled`.
     calendar: Option<super::calendar::Event>,
+    /// The pre-meeting brief's event (#130): the next linked meeting, picked apart from `calendar`.
+    brief: Option<super::calendar::Event>,
+    brief_timer: Option<tokio::task::JoinHandle<()>>,
+    /// Briefs already shown: key → start, kept until the start passes.
+    briefed: HashMap<String, i64>,
     series_starts: Option<Arc<Vec<(i64, String)>>>,
     /// A meeting with an explicit or calendar title that the notes preserve.
     named_meeting: Option<String>,
@@ -1707,6 +1712,9 @@ impl Daemon {
                 last_earlier: None,
                 shown_earlier: HashSet::new(),
                 calendar: None,
+                brief: None,
+                brief_timer: None,
+                briefed: HashMap::new(),
                 series_starts: None,
                 named_meeting: None,
             }),
@@ -1824,9 +1832,12 @@ impl Daemon {
         let dir = crate::cli::socket_path()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             .filter(|_| !cfg!(test));
+        // `Some(_)` only after a successful fetch: a failed one leaves the pending brief alone.
+        let mut candidate: Option<Option<super::calendar::Event>> = None;
         let mut event = if enabled {
             let out = super::calendar::fetch(&self.gog_program, now).await;
             let spans = out.as_deref().map(super::calendar::spans);
+            candidate = out.as_deref().map(|o| super::calendar::next_linked(o, now));
             let mut g = self.inner.lock();
             if let Some(spans) = &spans {
                 g.calendar_spans.clone_from(spans);
@@ -1863,6 +1874,40 @@ impl Daemon {
             {
                 next.attendees = super::calendar::attendees(&raw);
             }
+        }
+        if !enabled {
+            self.set_brief(None);
+        } else if let Some(mut next) = candidate {
+            if let Some(n) = next.as_mut() {
+                let same = |e: &super::calendar::Event| {
+                    e.calendar_id == n.calendar_id && e.event_id == n.event_id
+                };
+                // Attendees are read once per (calendar, event); reuse the held or pending copy.
+                let known = {
+                    let g = self.inner.lock();
+                    event
+                        .as_ref()
+                        .filter(|e| same(e) && !e.attendees.is_empty())
+                        .or(g.brief.as_ref().filter(|e| same(e)))
+                        .map(|e| e.attendees.clone())
+                };
+                match known {
+                    Some(names) => n.attendees = names,
+                    None if !n.calendar_id.is_empty() && !n.event_id.is_empty() => {
+                        if let Some(raw) = super::calendar::fetch_raw(
+                            &self.gog_program,
+                            &n.calendar_id,
+                            &n.event_id,
+                        )
+                        .await
+                        {
+                            n.attendees = super::calendar::attendees(&raw);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            self.set_brief(next);
         }
         if let Some(dir) = &dir {
             if enabled {
@@ -6322,11 +6367,107 @@ impl Daemon {
     }
 
     /// The series' previous meeting (recap capped at 3k characters) and its open items.
+    /// Make `next` the pending brief and (re)arm its timer. A successful calendar poll calls it; so
+    /// does turning the calendar off, with None.
+    fn set_brief(self: &Arc<Self>, next: Option<super::calendar::Event>) {
+        let mut g = self.inner.lock();
+        let now = now_ms();
+        g.briefed.retain(|_, start| *start > now);
+        if let Some(timer) = g.brief_timer.take() {
+            timer.abort();
+        }
+        g.brief = next;
+        let Some(e) = g.brief.as_ref() else { return };
+        let key = brief_key(e);
+        let Some(delay) = brief_delay(
+            e.start,
+            now,
+            g.settings.brief_minutes,
+            g.briefed.contains_key(&key),
+        ) else {
+            return;
+        };
+        let me = self.clone();
+        g.brief_timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay.unsigned_abs())).await;
+            me.fire_brief(&key);
+        }));
+    }
+
+    /// The timer woke: offer the brief only if everything still holds, under the lock, so a newer
+    /// poll, the calendar turned off or a recording started meanwhile wins.
+    fn fire_brief(&self, key: &str) {
+        let mut g = self.inner.lock();
+        let now = now_ms();
+        let Some(start) = g
+            .brief
+            .as_ref()
+            .filter(|e| brief_key(e) == key)
+            .map(|e| e.start)
+        else {
+            return;
+        };
+        if !g.settings.calendar_enabled
+            || g.settings.brief_minutes == 0
+            || g.recording.is_some()
+            || now >= start
+            || g.briefed.contains_key(key)
+        {
+            return;
+        }
+        g.briefed.insert(key.to_owned(), start);
+        tracing::info!(event = "brief_ready", "pre-meeting brief offered");
+        // The start time and an opaque key only: a notification can show on a shared screen.
+        self.emit("brief.ready", json!({"start": start, "key": key}));
+    }
+
+    /// The pending brief for `key`: the event, its series and the series' last meeting. Read only;
+    /// owner-only (in neither allowlist). Nothing here goes to a provider.
+    fn brief_get(&self, key: &str) -> Result<Value, String> {
+        let g = self.inner.lock();
+        let none = json!({"event": null, "series": null, "last": null});
+        let Some(e) = g
+            .brief
+            .as_ref()
+            .filter(|e| g.settings.calendar_enabled && brief_key(e) == key && now_ms() < e.start)
+        else {
+            return Ok(none);
+        };
+        let c = g.db.connection();
+        let series = if e.ambiguous || e.recurring_id.is_empty() {
+            None
+        } else {
+            items::series_by_recurrence(c, &e.recurring_id).map_err(|e| e.to_string())?
+        };
+        // No session cutoff: the meeting that just ended is the brief's "last time".
+        let last = match &series {
+            Some(s) => Some(self.last_time_in(&g, &s.id, None, true)?),
+            None => None,
+        };
+        Ok(json!({
+            "event": {"key": key, "title": e.title, "start": e.start, "attendees": e.attendees},
+            "series": series.map(|s| json!({"id": s.id, "name": s.name})),
+            "last": last,
+        }))
+    }
+
     fn last_time(&self, series: &str) -> Result<Value, String> {
         let g = self.inner.lock();
         Self::known_series(&g, series)?;
-        let c = g.db.connection();
         let current = g.meeting_id.as_deref().or(g.resume_meeting.as_deref());
+        self.last_time_in(&g, series, current, false)
+    }
+
+    /// The series' last meeting before `current` (all of them when None) and its open items.
+    /// `gate`: a recap whose meeting is local-only, or whose privacy is undecided, is left out.
+    fn last_time_in(
+        &self,
+        g: &Inner,
+        series: &str,
+        current: Option<&str>,
+        gate: bool,
+    ) -> Result<Value, String> {
+        let c = g.db.connection();
         let open = items::open_for_series(c, series, current).map_err(|e| e.to_string())?;
         let Some((id, title, started_at)) =
             items::latest_meeting(c, series, current).map_err(|e| e.to_string())?
@@ -6335,10 +6476,14 @@ impl Daemon {
                 json!({"meeting": null, "title": null, "started_at": null, "recap": "", "items": open}),
             );
         };
-        let recap = meetings::recap(c, &id)
-            .map_err(|e| e.to_string())?
-            .filter(meetings::Recap::has_content)
-            .map_or_else(String::new, |r| r.content.chars().take(3000).collect());
+        let recap = if gate && self.meeting_privacy(g, &id) != Some(false) {
+            String::new()
+        } else {
+            meetings::recap(c, &id)
+                .map_err(|e| e.to_string())?
+                .filter(meetings::Recap::has_content)
+                .map_or_else(String::new, |r| r.content.chars().take(3000).collect())
+        };
         Ok(
             json!({"meeting": id, "title": title, "started_at": started_at, "recap": recap, "items": open}),
         )
@@ -8592,6 +8737,7 @@ impl Daemon {
                 Ok(json!({}))
             }
             "last_time.get" => self.last_time(&parse::<protocol::SeriesArg>(args)?.series),
+            "brief.get" => self.brief_get(&parse::<protocol::BriefGet>(args)?.key),
             "session.restore" => {
                 let r = self.session_restore(&parse::<protocol::IdArg>(args)?.id, agent);
                 if agent {
@@ -9020,6 +9166,27 @@ fn recipe_context(
             parts.join("\n")
         )
     })
+}
+
+/// An opaque name for one occurrence of a calendar event: it ties a notification to its brief
+/// without carrying the title.
+fn brief_key(e: &super::calendar::Event) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!(
+        "{}\u{1f}{}\u{1f}{}",
+        e.calendar_id, e.event_id, e.start
+    ))
+    .iter()
+    .take(16)
+    .map(|b| format!("{b:02x}"))
+    .collect()
+}
+
+/// Milliseconds until a brief is due (`start - minutes`, at once when already past), or None: off,
+/// already shown, or the meeting has started.
+fn brief_delay(start: i64, now: i64, minutes: u32, briefed: bool) -> Option<i64> {
+    (minutes > 0 && !briefed && now < start)
+        .then(|| (start - i64::from(minutes) * 60_000 - now).max(0))
 }
 
 #[cfg(test)]
@@ -17426,6 +17593,207 @@ cat "$0.json"
         assert_eq!(d.inner.lock().settings.catch_up_minutes, 60);
         let settings = d.handle("settings.get", json!({}), None).await.unwrap();
         assert!(settings["catch_up_minutes"].is_number(), "{settings}");
+    }
+
+    fn brief_event(id: &str, start: i64) -> super::super::calendar::Event {
+        super::super::calendar::Event {
+            title: format!("Event {id}"),
+            start,
+            end: start + 30 * 60_000,
+            calendar_id: "cal".into(),
+            event_id: id.into(),
+            attendees: vec!["Dev One".into(), "Dev Two".into()],
+            ..Default::default()
+        }
+    }
+
+    fn briefs(events: &mut tokio::sync::broadcast::Receiver<Value>) -> Vec<Value> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|e| e["event"] == "brief.ready")
+            .collect()
+    }
+
+    #[test]
+    fn brief_delay_and_key_rules() {
+        let (start, now) = (10 * 60_000, 0);
+        assert_eq!(brief_delay(start, now, 5, false), Some(5 * 60_000));
+        assert_eq!(
+            brief_delay(start, 6 * 60_000, 5, false),
+            Some(0),
+            "past the point: now"
+        );
+        assert_eq!(brief_delay(start, start, 5, false), None, "started");
+        assert_eq!(brief_delay(start, now, 0, false), None, "off");
+        assert_eq!(brief_delay(start, now, 5, true), None, "already shown");
+        let (a, b) = (brief_event("a", start), brief_event("b", start));
+        assert_ne!(brief_key(&a), brief_key(&b));
+        assert_ne!(brief_key(&a), brief_key(&brief_event("a", start + 1)));
+        assert!(!brief_key(&a).contains("Event"));
+    }
+
+    #[tokio::test]
+    async fn a_brief_is_offered_once_with_only_its_start_and_key() {
+        let d = daemon();
+        d.inner.lock().settings.calendar_enabled = true;
+        let mut events = d.subscribe();
+        let a = brief_event("a", now_ms() + 60_000);
+        let b = brief_event("b", now_ms() + 90_000);
+        d.set_brief(Some(a.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let got = briefs(&mut events);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let mut keys: Vec<&str> = got[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["event", "key", "start"]);
+        assert_eq!(got[0]["key"], brief_key(&a));
+        // A newer poll with the same event, then B, then A again: A is never offered twice.
+        d.set_brief(Some(a.clone()));
+        d.set_brief(Some(b));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        d.set_brief(Some(a));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let got = briefs(&mut events);
+        assert_eq!(got.len(), 1, "only B: {got:?}");
+    }
+
+    #[tokio::test]
+    async fn an_armed_brief_yields_to_a_newer_poll_calendar_off_and_recording() {
+        // brief_minutes 1 and a start 60.3 s away: due in 0.3 s.
+        let armed = |d: &Arc<Daemon>| {
+            {
+                // Stored, not only in memory: record.start reloads the settings.
+                let mut g = d.inner.lock();
+                store::set(g.db.connection(), "calendar_enabled", "true").unwrap();
+                store::set(g.db.connection(), "brief_minutes", "1").unwrap();
+                g.settings = Settings::load(&g.db).unwrap();
+            }
+            d.set_brief(Some(brief_event("a", now_ms() + 60_300)));
+        };
+        let wait = || tokio::time::sleep(Duration::from_millis(500));
+        let d = daemon();
+        let mut events = d.subscribe();
+        armed(&d);
+        d.set_brief(Some(brief_event("b", now_ms() + 9 * 60_000)));
+        wait().await;
+        assert!(briefs(&mut events).is_empty(), "a newer poll replaced A");
+        let d = daemon();
+        let mut events = d.subscribe();
+        armed(&d);
+        d.inner.lock().settings.calendar_enabled = false; // as settings.set leaves it
+        wait().await;
+        assert!(briefs(&mut events).is_empty(), "calendar turned off");
+        let d = daemon();
+        let mut events = d.subscribe();
+        armed(&d);
+        d.handle("record.start", json!({}), None).await.unwrap();
+        wait().await;
+        assert!(briefs(&mut events).is_empty(), "recording started");
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        // A timer that wakes after the start shows nothing.
+        let d = daemon();
+        let mut events = d.subscribe();
+        d.inner.lock().settings.calendar_enabled = true;
+        let started = brief_event("s", now_ms() - 1);
+        d.inner.lock().brief = Some(started.clone());
+        d.fire_brief(&brief_key(&started));
+        assert!(briefs(&mut events).is_empty(), "already started");
+    }
+
+    #[tokio::test]
+    async fn brief_get_returns_the_pending_event_its_series_and_last_time() {
+        let d = daemon();
+        d.inner.lock().settings.calendar_enabled = true;
+        d.inner.lock().settings.brief_minutes = 0; // no timer: only brief.get
+        let get = |key: &str| {
+            let (d, key) = (d.clone(), key.to_owned());
+            async move {
+                d.handle("brief.get", json!({"key": key}), None)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(get("nothing").await["event"], Value::Null);
+        // A one-off: attendees, no series, no last time.
+        let one = brief_event("one", now_ms() + 5 * 60_000);
+        d.set_brief(Some(one.clone()));
+        let r = get(&brief_key(&one)).await;
+        assert_eq!(
+            r,
+            json!({"event": {"key": brief_key(&one), "title": "Event one", "start": one.start,
+                             "attendees": ["Dev One", "Dev Two"]},
+                   "series": null, "last": null})
+        );
+        assert_eq!(get("stale").await["event"], Value::Null);
+        // A recurring event matched to a series, whose last meeting has just ended.
+        let (series, m) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let s = items::series_create_for(c, "Standup", Some("rec-1")).unwrap();
+            let m = meetings::start(c, "Standup", "", "en", None, Default::default()).unwrap();
+            let tx = c.unchecked_transaction().unwrap();
+            items::assign_series(&tx, &m, Some(&s)).unwrap();
+            tx.commit().unwrap();
+            items::insert(
+                c,
+                &items::NewItem {
+                    meeting_id: &m,
+                    series_id: Some(&s),
+                    kind: "action",
+                    text: "Send the deck",
+                    owner: None,
+                    due: None,
+                    source_line: None,
+                    origin_item: None,
+                },
+            )
+            .unwrap();
+            items::finalize(c, &m).unwrap();
+            let cutoff = meetings::begin_recap(c, &m).unwrap();
+            meetings::finish_recap(c, &m, Ok(("Shipped on Friday", &cutoff))).unwrap();
+            (s, m)
+        };
+        d.inner.lock().resume_meeting = Some(m.clone());
+        let mut rec = brief_event("rec", now_ms() + 5 * 60_000);
+        rec.recurring_id = "rec-1".into();
+        d.set_brief(Some(rec.clone()));
+        let r = get(&brief_key(&rec)).await;
+        assert_eq!(r["series"], json!({"id": series, "name": "Standup"}));
+        assert_eq!(
+            r["last"]["meeting"],
+            json!(m),
+            "the meeting that just ended"
+        );
+        assert_eq!(r["last"]["recap"], "Shipped on Friday");
+        assert_eq!(r["last"]["items"][0]["text"], "Send the deck");
+        // A local-only last meeting keeps its items but not its recap.
+        {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let cand = candidates::create(c, "Candidate").unwrap();
+            candidates::link_meeting(c, &cand.id, &m).unwrap();
+            candidates::set_local_only(c, &cand.id, true).unwrap();
+        }
+        let r = get(&brief_key(&rec)).await;
+        assert_eq!(r["last"]["recap"], "");
+        assert_eq!(r["last"]["items"][0]["text"], "Send the deck");
+        // An ambiguous event has no series; the calendar turned off has no brief.
+        rec.ambiguous = true;
+        d.set_brief(Some(rec.clone()));
+        assert_eq!(get(&brief_key(&rec)).await["series"], Value::Null);
+        d.inner.lock().settings.calendar_enabled = false;
+        assert_eq!(get(&brief_key(&rec)).await["event"], Value::Null);
+        for origin in ["agent", "mcp"] {
+            let err = d
+                .handle("brief.get", json!({"key": brief_key(&rec)}), Some(origin))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "not allowed for agents", "{origin}");
+        }
     }
 
     #[tokio::test]

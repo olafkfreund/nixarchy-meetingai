@@ -209,6 +209,11 @@ pub struct ScreenshotDelete {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct BriefGet {
+    pub key: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct RecipeSave {
     pub id: Option<i64>,
     pub name: String,

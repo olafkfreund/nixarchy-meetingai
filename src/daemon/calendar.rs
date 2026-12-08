@@ -164,6 +164,50 @@ pub fn spans(json: &str) -> Vec<(i64, i64)> {
         .collect()
 }
 
+/// One event of the list, when it has times and a title (not checked for a call link).
+fn event_of(e: &Value) -> Option<Event> {
+    let (start, end) = (moment(&e["start"])?, moment(&e["end"])?);
+    let title = e["summary"].as_str()?.trim();
+    (!title.is_empty()).then(|| Event {
+        title: title.chars().take(120).collect(),
+        start,
+        end,
+        calendar_id: ["calendarId", "CalendarID"]
+            .iter()
+            .find_map(|k| e[*k].as_str())
+            .unwrap_or_default()
+            .to_string(),
+        event_id: e["id"].as_str().unwrap_or_default().to_string(),
+        recurring_id: e["recurringEventId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        ..Default::default()
+    })
+}
+
+/// The brief candidate (#130): the earliest linked, titled event within the window that has not
+/// started. Separate from `pick`, which can still hold a meeting that is ending.
+pub fn next_linked(json: &str, now: i64) -> Option<Event> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let linked_all: Vec<&Value> = events(&root).iter().filter(|e| linked(e)).collect();
+    let mut next = linked_all
+        .iter()
+        .filter_map(|e| event_of(e))
+        .filter(|e| e.start > now && e.current(now))
+        .min_by_key(|e| e.start)?;
+    // Another linked event overlapping it: its recurrence is not trusted (as in `pick`).
+    next.ambiguous = linked_all.iter().any(|e| {
+        let (Some(start), Some(end)) = (moment(&e["start"]), moment(&e["end"])) else {
+            return false;
+        };
+        start < next.end
+            && next.start < end
+            && (e["id"].as_str().unwrap_or_default() != next.event_id || start != next.start)
+    });
+    Some(next)
+}
+
 pub fn pick(json: &str, now: i64) -> Option<Event> {
     let root: Value = serde_json::from_str(json).ok()?;
     // Every linked event on now, titled or not: any of them overlapping the pick makes it ambiguous.
@@ -178,28 +222,9 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
         .collect();
     let all: Vec<Event> = events(&root)
         .iter()
-        .filter_map(|e| {
-            let (start, end) = (moment(&e["start"])?, moment(&e["end"])?);
-            let is_linked = linked(e);
-            let title = e["summary"].as_str()?.trim();
-            let e = Event {
-                title: title.chars().take(120).collect(),
-                start,
-                end,
-                calendar_id: ["calendarId", "CalendarID"]
-                    .iter()
-                    .find_map(|k| e[*k].as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                event_id: e["id"].as_str().unwrap_or_default().to_string(),
-                recurring_id: e["recurringEventId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-                ..Default::default()
-            };
-            (is_linked && !title.is_empty() && e.current(now)).then_some(e)
-        })
+        .filter(|e| linked(e))
+        .filter_map(event_of)
+        .filter(|e| e.current(now))
         .collect();
     let next = all.iter().filter(|e| e.start > now).min_by_key(|e| e.start);
     let cur = all
@@ -489,6 +514,37 @@ mod tests {
         let e = pick(FIXTURE, now).unwrap();
         assert_eq!(e.title, "Sprint planning");
         assert_eq!(e.calendar_id, "");
+    }
+
+    #[test]
+    fn the_brief_candidate_is_the_next_meeting_even_while_one_is_ending() {
+        let at = |h: u32, m: u32| format!("2026-12-08T{h:02}:{m:02}:00Z");
+        let ev = |id: &str, from: String, to: String| {
+            json!({"id": id, "summary": format!("Event {id}"), "hangoutLink": "https://meet.google.com/x",
+                   "start": {"dateTime": from}, "end": {"dateTime": to}, "calendarId": "c"})
+        };
+        let list = json!([
+            ev("a", at(9, 30), at(10, 0)),
+            ev("b", at(10, 0), at(10, 30))
+        ])
+        .to_string();
+        let now = parse_time(&at(9, 56)).unwrap();
+        assert_eq!(
+            pick(&list, now).unwrap().event_id,
+            "a",
+            "the held event is still A"
+        );
+        let next = next_linked(&list, now).unwrap();
+        assert_eq!((next.event_id.as_str(), next.ambiguous), ("b", false));
+        // Once every linked event has started, there is no candidate.
+        assert!(next_linked(&list, parse_time(&at(10, 1)).unwrap()).is_none());
+        // An overlapping linked event makes the candidate's recurrence untrusted.
+        let overlap = json!([
+            ev("b", at(10, 0), at(10, 30)),
+            ev("c", at(10, 5), at(10, 20))
+        ])
+        .to_string();
+        assert!(next_linked(&overlap, now).unwrap().ambiguous);
     }
 
     #[test]
