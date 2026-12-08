@@ -11395,6 +11395,97 @@ mod command_tests {
         assert!(stale(d.handle("notes.get", args, None).await.unwrap()));
     }
 
+    /// A finished meeting with two lines and three typed notes; `chunked` covers its lines with a
+    /// saved chunk, so the final pass takes the chunked path.
+    fn noted_meeting(d: &Arc<Daemon>, chunked: bool) -> String {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let m = meetings::start(c, "Review", "", "en", None, Default::default()).unwrap();
+        meetings::add_line(c, &m, "them", None, "we ship on friday", 10.0, 12.0).unwrap();
+        meetings::add_line(
+            c,
+            &m,
+            "you",
+            None,
+            "dev two takes the migration",
+            70.0,
+            72.0,
+        )
+        .unwrap();
+        typed_notes::add(c, &m, Some(10.0), "Ship on Friday").unwrap();
+        typed_notes::add(c, &m, Some(65.0), "Dev 2 owns <b>migration</b>").unwrap();
+        typed_notes::add(c, &m, None, "Book the retro").unwrap();
+        if chunked {
+            let last: i64 = c
+                .query_row(
+                    "SELECT MAX(rowid) FROM meeting_lines WHERE meeting_id=?1",
+                    [&m],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            meetings::add_chunk(
+                c,
+                &m,
+                &meetings::NoteChunk {
+                    id: 0,
+                    t0: 0.0,
+                    t1: 75.0,
+                    last_line: last,
+                    body: "They agreed to ship.".into(),
+                    created_at: String::new(),
+                    read_at: None,
+                },
+            )
+            .unwrap();
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn typed_notes_reach_the_short_notes_prompt_in_place() {
+        let d = daemon();
+        let m = noted_meeting(&d, false);
+        let request = image_test_provider(&d, "[Your note]").await;
+        d.handle("notes.regenerate", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        let sent = sent_request(request).await;
+        let (a, b, c) = (
+            sent.find("[Your note] Ship on Friday").unwrap(),
+            sent.find("we ship on friday").unwrap(),
+            sent.find("[Your note] Dev 2 owns bmigration/b").unwrap(),
+        );
+        let (d2, e) = (
+            sent.find("dev two takes the migration").unwrap(),
+            sent.find("[Your note] Book the retro").unwrap(),
+        );
+        assert!(a < b && b < c && c < d2 && d2 < e, "{sent}");
+        assert!(sent.contains("are anchors"), "{sent}");
+        assert!(!sent.contains("<user_notes>"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn typed_notes_reach_the_chunked_notes_prompt_as_a_block() {
+        let d = daemon();
+        let m = noted_meeting(&d, true);
+        let request = image_test_provider(&d, "<user_notes>").await;
+        d.handle("notes.regenerate", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        let sent = sent_request(request).await;
+        for want in [
+            "[00:00–01:15] They agreed to ship.",
+            "<user_notes>",
+            "[00:10] Ship on Friday",
+            "[01:05] Dev 2 owns bmigration/b",
+            "[after] Book the retro",
+            "</user_notes>",
+            "are anchors",
+        ] {
+            assert!(sent.contains(want), "{want}: {sent}");
+        }
+    }
+
     #[tokio::test]
     async fn typed_note_writes_refuse_agents_and_reads_keep_privacy() {
         let d = daemon();
