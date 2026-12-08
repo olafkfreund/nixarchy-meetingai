@@ -153,12 +153,12 @@ fn glossed((system, user): (String, String), glossary: &Glossary) -> (String, St
 }
 
 /// Text placed inside a tagged prompt block cannot close the block.
-fn untag(text: &str) -> String {
+pub(crate) fn untag(text: &str) -> String {
     text.replace(['<', '>'], "")
 }
 
 /// Item text goes into a prompt block: no tags, one line.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     text.replace(['<', '>'], "").replace(['\n', '\r'], " ")
 }
 
@@ -687,12 +687,12 @@ fn consolidate_prompts(
     )
 }
 
-fn mmss(t: f64) -> String {
+pub(crate) fn mmss(t: f64) -> String {
     meetings::format_duration(t as i64)
 }
 
 /// The typed notes that fit `TYPED_NOTES_CHARS`, in list order (by time); the rest are dropped.
-fn fitting(typed: &[TypedNote]) -> &[TypedNote] {
+pub(crate) fn fitting(typed: &[TypedNote]) -> &[TypedNote] {
     let mut used = 0;
     let n = typed
         .iter()

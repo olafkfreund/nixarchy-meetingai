@@ -66,6 +66,12 @@ pub struct ChatSend {
     /// came from. Never read from a request.
     #[serde(skip)]
     pub bound: Option<(String, u64)>,
+    /// With `bound`: a restored (not recording) meeting also counts as the bound meeting. Recipes only.
+    #[serde(skip)]
+    pub bound_resumed: bool,
+    /// Daemon-built only (recipes): untrusted meeting data added to this turn's system text.
+    #[serde(skip)]
+    pub context: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +206,25 @@ pub struct ScreenshotsList {
 #[derive(Debug, Deserialize)]
 pub struct ScreenshotDelete {
     pub id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecipeSave {
+    pub id: Option<i64>,
+    pub name: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecipeId {
+    pub id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecipeRun {
+    pub id: i64,
+    /// The meeting the Library restored; it must still be the session's meeting.
+    pub meeting: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
