@@ -19,7 +19,7 @@ Item {
     property var shell: null
     property var manifest: null
     property bool opened: false
-    onOpenedChanged: { BarState.overlayOpen = root.opened; if (root.opened) BarState.answerUnseen = false; }
+    onOpenedChanged: { BarState.overlayOpen = root.opened; if (root.opened) { BarState.answerUnseen = false; root.loadRecipes(); } }
     property bool library: false
     property bool setupDismissed: false
     property string seriesError: ""
@@ -255,6 +255,8 @@ Item {
     onChatProviderChanged: root.loadModelList(false, true)
     onLiveProviderChanged: root.loadModelList(true, true)
 
+    property var recipes: []   // recipes.list, for the composer's "/" picker (#129)
+    function loadRecipes() { backend.send("recipes.list", {}, function(r) { if (r.ok) root.recipes = r.data || []; }); }
     function loadModels() {
         backend.send("providers.list", {}, function(r) {
             if (!r.ok) return;
@@ -317,7 +319,8 @@ Item {
 
     Connections {
         target: backend
-        function onConnectedChanged() { if (backend.connected) root.loadModels(); }
+        function onConnectedChanged() { if (backend.connected) { root.loadModels(); root.loadRecipes(); } }
+        function onRecipesChanged() { root.loadRecipes(); }
         function onProvidersChanged() { root.loadModels(); }
     }
 
@@ -520,6 +523,7 @@ Item {
                     visible: root.library
                     client: backend
                     theme: metrics
+                    recipes: root.recipes
                     width: parent.width
                     height: parent.height - y
                 }
@@ -560,6 +564,10 @@ Item {
                         onScreenshot: backend.send("screenshot.capture", { region: true })
                         onQuick: root.quick()
                         onPick: function(n) { root.pickSuggestion(n); }
+                        recipes: root.recipes
+                        recording: backend.recording
+                        onRunRecipe: function(id, name) { backend.askCommand("recipes.run", { id: id }, name); }
+                        onCatchUp: backend.askCommand("chat.catch_up", {}, "Catch me up")
                     }
 
                     Column {   // meeting language: sets speech, answers and notes for this meeting

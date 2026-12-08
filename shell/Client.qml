@@ -52,6 +52,7 @@ Item {
     property bool exportPromptAnswered: false
     signal notesUpdated(var meeting)
     signal notesTyped(var meeting)   // notes.typed.changed (#128)
+    signal recipesChanged()          // recipes.changed (#129)
     signal notesReady(var meeting, var local)   // a meeting's end-of-meeting notes saved; local may be undefined
     // Copy buttons and the notes-ready notification write the clipboard only here.
     function copy(text) { Quickshell.clipboardText = String(text); }
@@ -220,7 +221,22 @@ Item {
         root.now = { turn: -1, question: text, automatic: false, asker: "You", provider: "", model: "", body: "", error: "" };
         root.send("chat.send", { text: text, attachments: root.lastAsk.attachments, screenshot: root.lastAsk.screenshot, no_context: root.lastAsk.noContext, line: root.lastAsk.line !== "" ? root.lastAsk.line : undefined, app_request: root.lastAsk.app ? true : undefined }, function(r) { if (!r.ok) root.answerFailed(String(r.error || "request failed")); });
     }
-    function retry() { if (root.lastAsk) root.ask(root.lastAsk.text, root.lastAsk.attachments, root.lastAsk.screenshot, root.lastAsk.noContext, root.lastAsk.line, root.lastAsk.app); }
+    // A question the daemon builds (a recipe, catch-up): NOW shows `label` until answer.started, and a failure stays in NOW with Retry.
+    function askCommand(cmd, args, label) {
+        root.lastAsk = { cmd: cmd, args: args, text: label };
+        root.archiveNow();
+        root.staleTurn = root.now.turn;
+        root.awaitingStart = true;
+        root.answering = true;
+        root.suggestions = [];
+        root.now = { turn: -1, question: label, automatic: false, asker: "You", provider: "", model: "", body: "", error: "" };
+        root.send(cmd, args, function(r) { if (!r.ok) root.answerFailed(String(r.error || "request failed")); });
+    }
+    function retry() {
+        if (!root.lastAsk) return;
+        if (root.lastAsk.cmd) root.askCommand(root.lastAsk.cmd, root.lastAsk.args, root.lastAsk.text);
+        else root.ask(root.lastAsk.text, root.lastAsk.attachments, root.lastAsk.screenshot, root.lastAsk.noContext, root.lastAsk.line, root.lastAsk.app);
+    }
     // A failed answer stays in NOW, with Retry, instead of becoming a line in the transcript.
     function answerFailed(message) {
         root.awaitingStart = false;
@@ -409,6 +425,7 @@ Item {
             if (ev.final === true && ev.status === "ready") root.notesReady(ev.meeting, ev.local);
             break;
         case "notes.typed.changed": root.notesTyped(ev.meeting); break;
+        case "recipes.changed": root.recipesChanged(); break;
         case "notes.processing": root.notesProcessing(ev.meeting, ev.processing === true); break;
         case "export.folder_needed":
             if (!root.exportPromptAnswered && !root.isLocked("export_folder")) root.exportPromptMeeting = String(ev.meeting || "");
