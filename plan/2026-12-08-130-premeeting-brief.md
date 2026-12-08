@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 130
 spec: spec/2026-12-08-130-premeeting-brief.md
 tiers:
