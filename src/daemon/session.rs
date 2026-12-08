@@ -144,9 +144,10 @@ const MANAGED_SETTINGS: [&str; 13] = [
     "meeting_context",
 ];
 /// Settings the shell shows as numbers rather than strings.
-const NUMERIC_SETTINGS: [&str; 12] = [
+const NUMERIC_SETTINGS: [&str; 13] = [
     "inactivity_stop_minutes",
     "catch_up_minutes",
+    "brief_minutes",
     "capture_delay_seconds",
     "text_scale",
     "overlay_x",
@@ -17425,6 +17426,32 @@ cat "$0.json"
         assert_eq!(d.inner.lock().settings.catch_up_minutes, 60);
         let settings = d.handle("settings.get", json!({}), None).await.unwrap();
         assert!(settings["catch_up_minutes"].is_number(), "{settings}");
+    }
+
+    #[tokio::test]
+    async fn brief_minutes_is_a_numeric_setting_from_0_to_10() {
+        let d = daemon();
+        assert_eq!(d.inner.lock().settings.brief_minutes, 5);
+        let set = |value: Value| {
+            let d = d.clone();
+            async move {
+                d.handle(
+                    "settings.set",
+                    json!({"key": "brief_minutes", "value": value}),
+                    None,
+                )
+                .await
+                .unwrap();
+                d.inner.lock().settings.brief_minutes
+            }
+        };
+        assert_eq!(set(json!(30)).await, 10);
+        assert_eq!(set(json!(0)).await, 0);
+        // Not a count of minutes: the default.
+        assert_eq!(set(json!(-1)).await, 5);
+        assert_eq!(set(json!("soon")).await, 5);
+        let settings = d.handle("settings.get", json!({}), None).await.unwrap();
+        assert!(settings["brief_minutes"].is_number(), "{settings}");
     }
 
     fn audio_with(events: &[SessionEvent], value: f32) -> bool {

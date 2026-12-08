@@ -1097,6 +1097,27 @@ null
 
 
 
+## programs\.nixarchy-meetingai\.settings\.briefMinutes
+
+
+
+Minutes before a calendar meeting with a call link that a brief is offered (default 5; 0 turns it off)\.
+
+
+
+*Type:*
+null or integer between 0 and 10 (both inclusive)
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
 ## programs\.nixarchy-meetingai\.settings\.calendarEnabled
 
 

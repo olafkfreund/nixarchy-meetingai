@@ -65,6 +65,7 @@ fn valid(key: &str, value: &str) -> bool {
             "speech_provider" => SttProvider::by_id(value).is_some(),
             "inactivity_stop_minutes" => value.parse::<u32>().is_ok_and(|n| n <= 240),
             "catch_up_minutes" => value.parse::<u32>().is_ok_and(|n| (1..=60).contains(&n)),
+            "brief_minutes" => value.parse::<u32>().is_ok_and(|n| n <= 10),
             "text_scale" => value.parse::<u32>().is_ok_and(|n| (80..=160).contains(&n)),
             _ => true,
         }
@@ -175,6 +176,14 @@ mod tests {
         store::set(db.connection(), "text_scale", "90").unwrap();
         apply(&db, &n).unwrap();
         assert_eq!(get(&db, "text_scale").as_deref(), Some("120"));
+    }
+
+    #[test]
+    fn brief_minutes_must_be_0_to_10() {
+        assert!(valid("brief_minutes", "0"));
+        assert!(valid("brief_minutes", "10"));
+        assert!(!valid("brief_minutes", "11"));
+        assert!(!valid("brief_minutes", "-1"));
     }
 
     #[test]
