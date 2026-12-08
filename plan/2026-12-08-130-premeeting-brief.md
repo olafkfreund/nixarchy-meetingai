@@ -263,6 +263,11 @@ settings table unused.
   harness gets a visible-only text helper (`shownTexts`): `texts()`
   also collects hidden items. With a brief open, the drawer shows only
   when there is an earlier meeting (the team rule showed an empty one).
+- Diff review: `calendar::carry` (shared with the naming lookup) now
+  copies attendees only when the calendar id also matches; `settings.set`
+  of `calendar_enabled` or `brief_minutes` re-arms or drops the pending
+  brief; `next_linked` returns `Option<Option<Event>>` so an unreadable
+  answer is told apart from an empty list.
 - Step 4: the paragraph is its own `## Before a meeting` section, just
   before "During a meeting".
 
@@ -290,6 +295,15 @@ settings table unused.
 - 4: 38b86ac
 - 4: `timeout 900 nix build .#checks.x86_64-linux.docs-match` → exit 0
 - 4: the README checker against `origin/main:README.md` → no paragraph missing, anchors ok, keys ok (11)
+- 2: 4b28d9a (review fixes)
+- 2: `nix develop -c cargo test --lib -- brief calendar` after the review fixes → 27 passed
+- 2: `nix develop -c cargo test --lib` → 719 passed, 1 failed (`cli::tests::database_daemon_lock_is_exclusive_until_released`, known flaky, unrelated); alone 3/3 passed
+- 2: `nix develop -c cargo clippy --all-targets -- -D warnings` → finished
+- 2 red: `cargo test --lib a_replaced_brief` with `fire_brief`'s pending-key check removed → FAILED
+- 2 red: `cargo test --lib brief_get_returns` with the recap hidden only for `Some(true)` → FAILED (undecided privacy)
+- 2 red: `cargo test --lib the_lead_time` with the settings.set re-arm disabled → FAILED
+- 3: `smoke.sh`, `lint.sh`, `keys.sh` each on its own after the review fixes → rc 0, rc 0, rc 0
+- 3 red: the desktop run with `openBrief` setting `lastOpen` again → FAIL (desktop): briefClosed: want True, got False
 
 ## Review triage
 
@@ -303,3 +317,13 @@ settings table unused.
 - codex r1 F7 the drawer can be hidden or mis-sized outside team mode => fixed (spec and plan revised: the brief takes the panel in every mode; visible-height checks in three modes)
 - codex r1 F8 Nix validation and the fixture check were missing or conditional; negative input undefined => fixed (plan revised: nix_settings::valid, the flake example and fixture required, -1 and text give the default)
 - codex r1 F9 the reply shape differed between spec and plan => fixed (spec and plan revised: {event:{key,title,start,attendees}|null, series, last}; full-shape test)
+- codex-diff r1: 9 findings
+- codex-diff r1 F1 [blocker] a replaced brief stayed pending while the attendee lookup waited, so its timer could still fire => fixed (4b28d9a; dropped under the lock before the lookup)
+- codex-diff r1 F2 [blocker] attendees were carried over on the event id alone, across calendars => fixed (4b28d9a; carry checks the calendar id too; test)
+- codex-diff r1 F3 turning the calendar off did not drop the pending brief until the next poll => fixed (4b28d9a; settings.set drops it; set_brief ignores candidates while off; test, red run)
+- codex-diff r1 F4 a new brief_minutes did not re-arm the pending timer => fixed (4b28d9a; settings.set re-arms; test, red run)
+- codex-diff r1 F5 an unreadable event list cancelled a valid pending brief => fixed (4b28d9a; next_linked tells no list from an empty one; test)
+- codex-diff r1 F6 closing the brief left the user's Last time drawer forced open => fixed (4b28d9a; openBrief leaves lastOpen alone; harness check, red run)
+- codex-diff r1 F7 no test reached the wake-up check for a replaced brief => fixed (4b28d9a; a_replaced_brief_never_fires_even_when_its_timer_wakes; red run)
+- codex-diff r1 F8 undecided privacy was not tested => fixed (4b28d9a; active-meeting candidate mismatch hides the recap; red run)
+- codex-diff r1 F9 an empty attendee result was fetched again => fixed (4b28d9a; reuse by event identity)
