@@ -108,16 +108,17 @@ These are the module's default keys; the overlay controls work too.
 | Pause or resume | `SUPER + ALT + SHIFT + H` | — (**Pause/Resume** on the bar's dot) |
 | Microphone on or off | `SUPER + ALT + SHIFT + M` | The microphone button in the header |
 | System audio on or off | `SUPER + ALT + S` | The speaker button in the header |
-| Compact or full view | `SUPER + ALT + SHIFT + W` | The compact button, or `Ctrl+.` |
+| Compact or full view | `SUPER + ALT + SHIFT + W` | The compact button or `Ctrl+.`; **Full view** goes back |
 | Ask a question | — | Type in the question box and press `Enter` |
-| Get a suggested reply | — | `1`, `2`, `3`, or **What should I say?** |
+| Get a suggested reply | — | **What should I say?** |
+| Send a suggested follow-up | — | `1`, `2` or `3` with the question box empty (the **Ask next** list) |
 | Ask about what was just said | `SUPER + ALT + SHIFT + Q` | — |
-| Ask about one line | — | The line's **⋯**, then **Ask** |
+| Ask about one line | — | The line's **⋯**, then **Ask**; type a question or just press `Enter` |
 | Write a typed note | — | A line starting with `-` in the question box |
 | Region screenshot | `SUPER + ALT + SHIFT + S` | The camera button |
 | Bookmark this moment | `SUPER + ALT + SHIFT + K` | The line's **⋯**, then **Bookmark** |
 | Catch me up | `SUPER + ALT + SHIFT + U` | — |
-| Copy | — | **Copy** under an answer or on a line |
+| Copy | — | **Copy** under an answer, or a line's **⋯**, then **Copy** |
 
 Click the bar's dot for **Start/Stop recording**, **Pause/Resume**, **Open
 Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
