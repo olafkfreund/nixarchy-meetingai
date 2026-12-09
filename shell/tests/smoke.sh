@@ -317,7 +317,7 @@ python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon
 fake=$!
 sleep 0.5
 : > "$work/notify.args"
-timeout 60 quickshell -p "$work/cfg" > "$work/desktop.out" 2> "$work/desktop.err" || true
+timeout 70 quickshell -p "$work/cfg" > "$work/desktop.out" 2> "$work/desktop.err" || true
 kill "$fake" 2>/dev/null || true
 rm -f "$work/notify.action"; unset NOTIFY_ACTION_FILE   # later scenarios: every notification is dismissed again
 if grep -aE "$qml_bad" "$work/desktop.err" "$work/desktop.out"; then echo "FAIL (desktop): QML errors above" >&2; exit 1; fi
@@ -356,7 +356,13 @@ want.update({
     "pickLowered": True, "pickStillLow": True, "pickRestored": True, "pickCompactRecording": True, "compactFocusBack": True,
     "summonKeeps": True, "reopenClears": True, "lateCloseKeepsOther": True, "libraryShown": True,
 })
+# Draft in Gmail (#154): only for a finished follow-up email with gog ready.
+want.update({k: True for k in ("draftHiddenWhileStreaming", "draftShown", "draftHiddenNotReady", "draftSaving",
+                               "draftResult", "draftReverted", "draftAfterRebuild", "draftHiddenForPlain")})
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
+drafts = [l.strip() for l in open(sys.argv[2]) if l.startswith("payload gmail.draft ")]
+if drafts != ['payload gmail.draft {"turn": 77}']:
+    bad.append("gmail.draft payloads (one draft, for turn 77): " + repr(drafts))
 if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:
     bad.append(f"the compact key must summon with compact:true each time: {d.get('summonedAll')}")
 gs, gc, gf, gr = d.get("geomStart", {}), d.get("geomCompact", {}), d.get("geomFull", {}), d.get("geomReset", {})

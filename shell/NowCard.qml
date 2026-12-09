@@ -23,7 +23,7 @@ Rectangle {
     readonly property string iDown: String.fromCodePoint(0xf0140)
     readonly property string iRight: String.fromCodePoint(0xf0142)
 
-    readonly property real extras: (nowWait.visible ? nowWait.height + nowCol.spacing : 0) + (nowErr.visible ? nowErr.implicitHeight + nowCol.spacing : 0) + (nowSrc.visible ? nowSrc.height + nowCol.spacing : 0) + (nowRenamed.visible ? nowRenamed.implicitHeight + nowCol.spacing : 0) + (copyAnswer.visible ? copyAnswer.implicitHeight + nowCol.spacing : 0)
+    readonly property real extras: (nowWait.visible ? nowWait.height + nowCol.spacing : 0) + (nowErr.visible ? nowErr.implicitHeight + nowCol.spacing : 0) + (nowSrc.visible ? nowSrc.height + nowCol.spacing : 0) + (nowRenamed.visible ? nowRenamed.implicitHeight + nowCol.spacing : 0) + (copyAnswer.visible ? copyAnswer.implicitHeight + nowCol.spacing : 0) + (draftGmail.visible ? draftGmail.implicitHeight + nowCol.spacing : 0)
     readonly property real answerRoom: nowFlick.visible ? nowFlick.height : 0   // tests: how much of the answer is on screen (#138)
     readonly property real nowWant: !root.open ? nowHead.height + root.theme.padY * 2 : nowHead.height + (nowQ.visible ? nowQ.implicitHeight : 0) + answerText.height + nowCol.spacing * 2 + root.extras + root.theme.padY * 2
 
@@ -121,6 +121,23 @@ Rectangle {
             tooltipText: "Copy the answer"
             onClicked: { root.daemon.copy(root.daemon.stripCites(root.daemon.now.body, root.daemon.now.citeMax || 0, root.daemon.now.citeNotes || 0)); copied = true; copiedAnswer.restart(); }
             Timer { id: copiedAnswer; interval: 1500; onTriggered: copyAnswer.copied = false }
+        }
+        IconButton {   // a finished follow-up email as a Gmail draft, never sent (#154)
+            id: draftGmail
+            objectName: "draftGmail"
+            property string result: ""
+            property bool saving: false
+            visible: root.open && root.daemon.state.gmail_drafts_ready === true && root.daemon.now.draftable === true && !root.daemon.answering && root.daemon.now.body !== ""
+            ts: root.theme.ts
+            text: saving ? "Saving…" : (result !== "" ? result : "Draft in Gmail")
+            enabled: !saving
+            tooltipText: "Save this email as a draft in Gmail, to the invitees; you send it from Gmail"
+            onClicked: {
+                saving = true;
+                result = "";
+                root.daemon.gmailDraft(root.daemon.now.turn, function(ok, text) { draftGmail.saving = false; draftGmail.result = text; draftShown.restart(); });
+            }
+            Timer { id: draftShown; interval: 3000; onTriggered: draftGmail.result = "" }
         }
         Sources {
             id: nowSrc

@@ -773,10 +773,22 @@ class Handler(socketserver.StreamRequestHandler):
                     cast({"event": "state", **state})
                 elif cmd == "test.brief_kind":   # series | oneoff | nohistory | stale
                     DESK["brief"] = str(a.get("kind"))
+                elif cmd == "test.gmail_ready":   # #154: gog signed in with Gmail
+                    state["gmail_drafts_ready"] = bool(a.get("on"))
+                    cast({"event": "state", **state})
+                elif cmd == "test.now":   # #154: what now.get answers to a fresh client
+                    DESK["now"] = a
                 elif cmd == "test.series":   # the session's series, so a team overlay asks last_time.get
                     state["series"] = a.get("id")
                     cast({"event": "state", **state})
                 self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
+            if desktop and cmd == "gmail.draft":   # #154: logged, never sent anywhere
+                log("payload gmail.draft " + json.dumps(req.get("args", {}), sort_keys=True))
+                self.send({"id": req["id"], "ok": True, "data": {"to": 2}})
+                continue
+            if desktop and cmd == "now.get" and DESK.get("now"):
+                self.send({"id": req["id"], "ok": True, "data": DESK["now"]})
                 continue
             if desktop and cmd == "brief.get":   # #130: the pending brief, by kind
                 a = req.get("args", {})

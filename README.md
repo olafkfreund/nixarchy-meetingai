@@ -178,6 +178,13 @@ Add, edit or delete recipes in the Library's **Prompts** tab under
 **Recipes**; **Restore defaults** brings the built-in ones back and keeps
 yours.
 
+**Draft in Gmail.** With "Offer to save follow-up emails as Gmail drafts" on
+(off by default; `settings.gmailDrafts`) and `gog` signed in, a finished
+**Follow-up email** answer gets **Draft in Gmail**. It creates a draft in
+your Gmail, addressed to the calendar invite's attendees (you left out),
+titled "Follow-up: ‹meeting›". It is never sent: open Gmail, check it and send
+it yourself. Agents cannot use it, and interviews are never drafted.
+
 To change a key, see [Keybindings](#keybindings). To pick how the copilot behaves, see [Modes](#modes).
 
 ## After the meeting

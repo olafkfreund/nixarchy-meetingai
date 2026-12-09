@@ -415,6 +415,42 @@ ShellRoot {
                 root.libObj.pickerShown("exportFolder", false);   // late: must not raise it over attach
                 root.out.lateCloseKeepsOther = root.lowered(overlay.compactDump());
                 root.comp.pickerShown("attach", false);
+                // #154: Draft in Gmail on a finished follow-up email, on the Now card (the Library closed).
+                overlay.library = false;
+                tc.send("test.gmail_ready", { on: true });
+                tc.send("test.cast", { event: { event: "answer.started", turn: 77, question: "Draft a follow-up email.", automatic: false, provider: "fake", model: "m" } });
+                tc.send("test.cast", { event: { event: "answer.delta", turn: 77, text: "Hi all, thanks for today." } });
+            } else if (root.phase === 109) {
+                root.out.draftHiddenWhileStreaming = !root.find(card, "draftGmail");
+                tc.send("test.cast", { event: { event: "answer.done", turn: 77, provider: "fake", model: "m", recipe: "follow_up_email", draftable: true } });
+            } else if (root.phase === 110) {
+                root.out.draftShown = !!root.find(card, "draftGmail");
+                tc.send("test.gmail_ready", { on: false });
+            } else if (root.phase === 111) {
+                root.out.draftHiddenNotReady = !root.find(card, "draftGmail");
+                tc.send("test.gmail_ready", { on: true });
+            } else if (root.phase === 112) {
+                b = root.find(card, "draftGmail");
+                root.click(b);
+                root.out.draftSaving = !!b && b.text === "Saving…";
+            } else if (root.phase === 113) {
+                b = root.find(card, "draftGmail");
+                root.out.draftResult = !!b && b.text === "Saved as a Gmail draft to 2 people";
+            } else if (root.phase === 122) {   // 3 s later: back to the action
+                b = root.find(card, "draftGmail");
+                root.out.draftReverted = !!b && b.text === "Draft in Gmail";
+                // A fresh client's now.get carries the marker too.
+                tc.send("test.now", { status: "ready", question: "Draft a follow-up email.", answer: "Hi all.", turn: 77, provider: "fake", model: "m", cite_max: 0, cite_notes: 0, sources: [], suggestions: [], recipe: "follow_up_email", draftable: true });
+            } else if (root.phase === 123) {
+                root.libObj.client.now = { turn: -1, question: "", body: "" };
+                root.libObj.client.rebuild();
+            } else if (root.phase === 125) {
+                root.out.draftAfterRebuild = !!root.find(card, "draftGmail");
+                tc.send("test.cast", { event: { event: "answer.started", turn: 78, question: "Plain question", automatic: false, provider: "fake", model: "m" } });
+                tc.send("test.cast", { event: { event: "answer.delta", turn: 78, text: "Plain answer." } });
+                tc.send("test.cast", { event: { event: "answer.done", turn: 78, provider: "fake", model: "m", draftable: false } });
+            } else if (root.phase === 126) {
+                root.out.draftHiddenForPlain = !root.find(card, "draftGmail");
                 console.log("DESKTOP " + JSON.stringify(root.out));
                 Qt.quit();
             }
