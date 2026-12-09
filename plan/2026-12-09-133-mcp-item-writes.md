@@ -399,6 +399,9 @@ database, ignored.
 - 2 red: `cargo test --lib -- agent_writes_refuse_private` without the privacy check → FAILED
 - 2 red: `cargo test --lib -- agent_writes_refuse_private` without the key check → FAILED
 - 2 red: `cargo test --lib -- reconcile_keeps_filed` without the merge rule → FAILED, the extracted item's id survived instead of the filed one
+- 3: `timeout 900 nix develop -c cargo test --test mcp_flow` → 1 passed (19 tools, the three annotations, each write refused with the switch off and working with it on, the id and filed link in the text, an unknown field rejected)
+- 3: `timeout 900 nix develop -c cargo test --lib -- mcp cli` → 41 passed (item_text and given unit test)
+- 3: skills/meetingai/SKILL.md and src/cli.rs read after the edit
 
 ## Review triage
 

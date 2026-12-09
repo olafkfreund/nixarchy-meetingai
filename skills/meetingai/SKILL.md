@@ -35,11 +35,33 @@ cannot break the shell quoting. Replace `<words>` and `<id>` with the value.
   `nixarchy-meetingai ctl --agent now.get | jq 'if .ok then .data else error(.error) end'`, and
   `nixarchy-meetingai ctl --agent transcript.get | jq 'if .ok then .data else error(.error) end'`
 
+## Filing items
+
+Only when the user asks you to file their action items (for example as GitHub
+issues or Obsidian tasks), and only when the switch is on:
+
+1. Check the switch: `nixarchy-meetingai ctl --agent state.get | jq 'if .ok then .data.agent_writes else error(.error) end'`.
+   If it is `false`, tell the user that changes by agents are off (Settings,
+   "Let AI agents change items and speaker names") and stop.
+2. List the open items of the meeting with **Action items** above, adding `status:"open"`.
+3. Skip every item whose `filed` is set: it is already filed. Never file an item twice.
+4. File each remaining item with your own tools, in the place the user named.
+5. Record the link on the item (an `https://` or `obsidian://` link):
+   `nixarchy-meetingai ctl --agent items.update "$(jq -nc --arg i '<id>' --arg f '<link>' '{id:$i,filed:$f}')" | jq 'if .ok then .data else error(.error) end'`.
+   Add `status:"done"` only when the user says the item is done.
+
+With the switch on, you may also fix an item (`items.update` with `text`,
+`owner` or `due`), add one (`items.create` with `meeting`, `kind` and `text`),
+or name a speaker (`speakers.rename` with `meeting`, `key` and `name`), when
+the user asks.
+
 ## Rules
 
-- Read only, and the app enforces it: `--agent` accepts only these read
-  commands and hides local-only interviews. Never run `record.*`, `session.delete`, `settings.set`,
-  `items.update` or `items.delete`, and do not change anything for the user.
+- Read only, except the three changes above when `state.get` shows
+  `agent_writes: true`; the app enforces it. `--agent` hides local-only
+  interviews and refuses everything else. Never run `record.*`,
+  `session.delete`, `settings.set` or `items.delete`, and change nothing the
+  user did not ask for.
 - Quote notes and transcript as written; do not paraphrase decisions or names.
 - If `ctl` cannot connect, say the daemon is not running and suggest
   `systemctl --user start nixarchy-meetingai`.

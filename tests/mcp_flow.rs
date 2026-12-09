@@ -103,6 +103,13 @@ impl Mcp {
     }
 
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let value = self.raw(method, params).await;
+        assert!(value.get("error").is_none(), "{value}");
+        value["result"].clone()
+    }
+
+    /// The whole JSON-RPC reply, error included.
+    async fn raw(&mut self, method: &str, params: Value) -> Value {
         self.next += 1;
         let id = self.next;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -119,8 +126,7 @@ impl Mcp {
             assert!(n > 0, "the MCP server exited");
             let value: Value = serde_json::from_str(&text).unwrap();
             if value["id"] == id {
-                assert!(value.get("error").is_none(), "{value}");
-                return value["result"].clone();
+                return value;
             }
         }
     }
@@ -224,7 +230,17 @@ async fn mcp_flow() {
 
     let mut mcp = Mcp::start(&root.join("run")).await;
     let tools = mcp.rpc("tools/list", json!({})).await;
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 19);
+    for name in ["items_update", "items_create", "speakers_rename"] {
+        let tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], false, "{name}");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
+    }
 
     let (is_error, _, data) = mcp.tool("meeting_status", json!({})).await;
     assert!(!is_error);
@@ -318,6 +334,70 @@ async fn mcp_flow() {
     let (is_error, text, data) = mcp.tool("meeting_items", json!({"series": "none"})).await;
     assert!(!is_error, "{text}");
     assert_eq!(data["items"].as_array().unwrap().len(), 0);
+
+    // Item and speaker writes need the owner's switch (#133).
+    let meeting = socket_call(&socket, "state.get", json!({})).await["data"]["meeting"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let create = json!({"meeting": meeting, "kind": "action", "text": "File the report"});
+    let rename = json!({"meeting": meeting, "key": "0", "name": "Ada"});
+    for (tool, args) in [
+        ("items_create", create.clone()),
+        ("items_update", json!({"id": "nope", "status": "done"})),
+        ("speakers_rename", rename.clone()),
+    ] {
+        let (is_error, text, _) = mcp.tool(tool, args).await;
+        assert!(
+            is_error && text.contains("mcp_allow_write"),
+            "{tool}: {text}"
+        );
+    }
+    let allow = socket_call(
+        &socket,
+        "settings.set",
+        json!({"key": "mcp_allow_write", "value": true}),
+    )
+    .await;
+    assert_eq!(allow["ok"], true, "{allow}");
+    let (is_error, text, created) = mcp.tool("items_create", create).await;
+    assert!(!is_error, "{text}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (is_error, text, updated) = mcp
+        .tool(
+            "items_update",
+            json!({"id": id, "status": "done", "filed": "https://example.test/issues/1"}),
+        )
+        .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(updated["status"], "done");
+    assert!(
+        text.contains(&format!("(id {id})"))
+            && text.contains("filed: https://example.test/issues/1"),
+        "{text}"
+    );
+    let (is_error, text, _) = mcp.tool("meeting_items", json!({"meeting": meeting})).await;
+    assert!(
+        !is_error && text.contains("filed: https://example.test/issues/1"),
+        "{text}"
+    );
+    let (is_error, text, _) = mcp.tool("speakers_rename", rename).await;
+    assert!(!is_error, "{text}");
+    // An unknown field fails at the MCP boundary instead of being dropped.
+    let reply = mcp
+        .raw(
+            "tools/call",
+            json!({"name": "items_update", "arguments": {"id": id, "origin_item": "x"}}),
+        )
+        .await;
+    assert!(
+        reply.get("error").is_some() || reply["result"]["isError"] == true,
+        "{reply}"
+    );
+    assert_eq!(
+        socket_call(&socket, "items.list", json!({"meeting": meeting})).await["data"][0]["origin_item"],
+        Value::Null
+    );
 
     let (is_error, text, _) = mcp.tool("record_stop", json!({})).await;
     assert!(!is_error, "{text}");
