@@ -58,6 +58,8 @@ pub struct SessionConfig {
     pub system_audio: bool,
     /// Monitor source identifier for system audio, or `None` for the default output.
     pub output_device: Option<String>,
+    /// Lower-cased application names left out of system audio (#141); empty records the sink.
+    pub capture_exclude: Vec<String>,
     /// Speech provider settings carried for the daemon's live stream.
     pub speech: Option<ProviderConfig>,
     /// Suppress system audio leaking into an un-cancelled microphone.
@@ -232,6 +234,9 @@ pub struct ListenSession {
     mic: Option<Microphone>,
     sys: Option<SystemAudio>,
     output_device: Option<String>,
+    capture_exclude: Vec<String>,
+    /// The fallback notice of per-stream capture is shown once per recording (#141).
+    exclude_notice_sent: bool,
     assembler: StereoAssembler,
     echo_gate: Option<EchoGate>,
     pending_audio: Option<(Vec<f32>, Vec<f32>)>,
@@ -272,7 +277,7 @@ impl ListenSession {
         let sys = if let Some(ref mic_handle) = mic
             && config.system_audio
         {
-            match SystemAudio::start(config.output_device.as_deref()) {
+            match SystemAudio::start(config.output_device.as_deref(), &config.capture_exclude) {
                 Ok(sys_handle) => {
                     events.push(SessionEvent::Started {
                         device: format_combined_device(
@@ -312,6 +317,8 @@ impl ListenSession {
             mic,
             sys,
             output_device: config.output_device.clone(),
+            capture_exclude: config.capture_exclude.clone(),
+            exclude_notice_sent: false,
             echo_gate,
             pending_audio: None,
             started_at: now,
@@ -376,7 +383,7 @@ impl ListenSession {
         &mut self,
         lock: Option<(&mut crate::audio::microphone::Transition, &Arc<PauseGate>)>,
     ) -> Vec<SessionEvent> {
-        match SystemAudio::start(self.output_device.as_deref()) {
+        match SystemAudio::start(self.output_device.as_deref(), &self.capture_exclude) {
             Ok(sys_handle) => {
                 if let Some((t, gate)) = lock {
                     let (queue, hook) = sys_handle.pause_link(gate);
@@ -467,6 +474,11 @@ impl ListenSession {
         let mut events = Vec::new();
         if self.sys.as_ref().is_some_and(SystemAudio::take_swapped) {
             self.assembler.align_system();
+        }
+        if let Some(notice) = self.sys.as_ref().and_then(SystemAudio::take_notice)
+            && !std::mem::replace(&mut self.exclude_notice_sent, true)
+        {
+            events.push(SessionEvent::Notice(notice));
         }
         if let Some(name) = self.sys.as_ref().and_then(SystemAudio::take_moved) {
             events.push(SessionEvent::Notice(format!(
@@ -674,6 +686,8 @@ impl ListenSession {
             mic: None,
             sys: None,
             output_device: None,
+            capture_exclude: Vec::new(),
+            exclude_notice_sent: false,
             assembler: StereoAssembler::new(false),
             echo_gate: echo_gate.then(EchoGate::default),
             pending_audio: None,
@@ -826,6 +840,24 @@ mod tests {
             .count();
         assert_eq!(frames, 2, "{events:?}");
         assert!(!events.iter().any(|e| matches!(e, SessionEvent::Failed(_))));
+    }
+
+    #[test]
+    fn the_capture_fallback_notice_shows_once_per_recording() {
+        let mut session = idle_session(true);
+        session.mic = Some(Microphone::running_for_test());
+        session.assembler.configure_system(true);
+        let notices = |events: Vec<SessionEvent>| {
+            events
+                .into_iter()
+                .filter(|event| matches!(event, SessionEvent::Notice(_)))
+                .count()
+        };
+        session.sys = Some(SystemAudio::fell_back_for_test());
+        assert_eq!(notices(session.pump()), 1);
+        // System capture turned off and on: a new recorder falls back again, but stays quiet.
+        session.sys = Some(SystemAudio::fell_back_for_test());
+        assert_eq!(notices(session.pump()), 0);
     }
 
     #[test]
