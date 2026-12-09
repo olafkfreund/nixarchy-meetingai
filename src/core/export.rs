@@ -213,7 +213,12 @@ fn item_line(i: &Item) -> String {
         o += " (done)";
     }
     if let Some(link) = &i.filed {
-        // Angle brackets keep `)`, `]` or `_` in the URL inside one link.
+        // Angle brackets keep `)`, `]` or `_` in the URL inside one link; the characters that
+        // would end or escape the destination are percent-encoded.
+        let link = link
+            .replace('\\', "%5C")
+            .replace('<', "%3C")
+            .replace('>', "%3E");
         o += &format!(" ([filed](<{link}>))");
     }
     o + "\n"
@@ -2416,11 +2421,11 @@ mod tests {
             due: None,
             status: "open".into(),
             minor: false,
-            filed: Some("https://example.test/a_(b)]".into()),
+            filed: Some("https://example.test/a_(b)]<c>\\d".into()),
         });
         let s = render(&e);
         assert!(
-            s.contains("- File it ([filed](<https://example.test/a_(b)]>))"),
+            s.contains("- File it ([filed](<https://example.test/a_(b)]%3Cc%3E%5Cd>))"),
             "{s}"
         );
     }

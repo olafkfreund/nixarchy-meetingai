@@ -389,6 +389,10 @@ database, ignored.
 - Step 2: an agent's write to a meeting that does not exist gets "No such meeting." before the privacy check.
 - Step 4: the items panel's Filed check runs in the library harness: after the Library closes, the harness switches the client to team mode and gives it the filed item, so no desktop-harness change was needed. The Library also refetches its notes on a rename, since speaker names show there.
 - Step 4: `Client.qml`'s existing `speakerRenamed(ev)` function is kept; the new signal sits beside it.
+- Diff review: `reconcile` runs as one immediate write transaction, so an agent's filing on the daemon's connection cannot land between its read and its delete.
+- Diff review: two filed items are never merged, even with the same link, so every id an agent filed stays updatable (the plan said "different links").
+- Diff review: an agent's gates (switch, meeting, privacy, keys, guard) read the raw request before any parsing or value check, so a value error never hides a refusal.
+- Diff review: the export percent-encodes `<`, `>` and `\` in a filed link; the skill files only `kind: action` rows unless the user asks for more.
 
 ## Evidence
 
@@ -409,6 +413,9 @@ database, ignored.
 - 4: `nix develop .#shell -c bash shell/tests/keys.sh` → keys ok, 150 stops
 - 4 red: `nix develop .#shell -c bash shell/tests/smoke.sh` without Library's onItemsChangedFor → FAIL (library): selectedRefreshed: want True, got False
 - 5: README.md read after the edit; `nix build .#checks.x86_64-linux.docs-match` → rc 0
+- 2: `timeout 900 nix develop -c cargo test --lib -- agent_write agents_update filed reconcile rename a_filing` → 19 passed after the diff-review fixes
+- 2: `timeout 1800 nix develop -c cargo test` → lib 747 passed, all integration suites ok; clippy clean
+- 2 red: `cargo test --lib -- a_filing` with reconcile outside a transaction → FAILED, the filed item was merged away
 
 ## Review triage
 
@@ -423,3 +430,10 @@ database, ignored.
 - codex r1 F8 mcp_flow asserts 16 tools; the old speaker refusal test; unknown fields dropped by serde => fixed (plan: 19 tools, deny_unknown_fields, tests updated)
 - codex r1 F9 the harness did not prove the Settings row or both buttons, and lastOpened was not a stub => fixed (plan: settings.search row, an injectable opener, both buttons on their own line)
 - codex r1 F10 missing checks (create reply, unknown ids, nulls, migration data, clearing a link, a Markdown-safe link, the post-deploy target) => fixed (plan)
+- codex-diff r1: 6 findings
+- codex-diff r1 F1 [blocker] reconcile reads and deletes outside a transaction on its own connection, so a concurrent filing can be merged away => fixed (reconcile is one immediate transaction; a two-connection test with a red run)
+- codex-diff r1 F2 two items filed to the same link were merged, deleting a filed id => fixed (two filed items are never merged; test)
+- codex-diff r1 F3 speakers.rename validated the key before the switch and privacy checks => fixed (agent gates first; tests)
+- codex-diff r1 F4 items.update and items.create parsed and validated values before the privacy and key checks => fixed (gates read the raw request first; tests)
+- codex-diff r1 F5 a filed link with <, > or \ breaks the Markdown export's destination => fixed (percent-encoded at export; test)
+- codex-diff r1 F6 the skill would file open decisions and questions as tasks => fixed (skill keeps kind action unless asked)

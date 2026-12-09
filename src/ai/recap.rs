@@ -218,9 +218,18 @@ fn continuation<'a>(open: &'a [ItemRecord], id: Option<&str>) -> Option<&'a Item
 /// Merge same-kind near-duplicates into one item, then finalize the meeting's items. The merge
 /// is a union: done beats open beats dropped, and a blank owner, due date or link is filled from
 /// the other. The earlier item survives, unless only the later one continues an earlier task:
-/// the "Earlier task?" callout names that one. A filed item always survives, and two items filed
-/// to different links are never merged (#133).
+/// the "Earlier task?" callout names that one. A filed item always survives, and two filed items
+/// are never merged (#133). It runs as one write transaction, so an agent's filing on another
+/// connection lands before the read or after the merge, never in between.
 pub fn reconcile(connection: &Connection, meeting: &str) -> crate::db::Result<()> {
+    let tx =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+    reconcile_in(&tx, meeting)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn reconcile_in(connection: &Connection, meeting: &str) -> crate::db::Result<()> {
     let mut kept: Vec<(ItemRecord, Vec<String>)> = Vec::new();
     for item in items::list(connection, Scope::Meeting(meeting), None)? {
         let words = tokens(&item.text);
@@ -231,7 +240,8 @@ pub fn reconcile(connection: &Connection, meeting: &str) -> crate::db::Result<()
             kept.push((item, words));
             continue;
         };
-        if k.filed.is_some() && item.filed.is_some() && k.filed != item.filed {
+        if k.filed.is_some() && item.filed.is_some() {
+            // each id an agent filed stays updatable
             kept.push((item, words));
             continue;
         }
@@ -2090,6 +2100,66 @@ mod tests {
             .map(|i| i.filed)
             .collect();
         assert_eq!(links.len(), 2, "{links:?}");
+
+        // Two filed to the same link both stay too: an agent may still update either id.
+        let same = add("Send the budget to finance now", true);
+        file(&same, "https://example.test/issues/1");
+        reconcile(c, &m).unwrap();
+        let ids: Vec<_> = items::list(c, Scope::Meeting(&m), None)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert!(ids.contains(&same) && ids.contains(&filed), "{ids:?}");
+    }
+
+    #[test]
+    fn a_filing_on_another_connection_never_lands_inside_a_reconcile() {
+        let dir = std::env::temp_dir().join(format!("nm-rec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("h.db");
+        let db = Database::open(&path).unwrap();
+        let c = db.connection();
+        let m = meetings::start(c, "M", "", "en", None, Default::default()).unwrap();
+        let add = |text: &str| {
+            items::insert(
+                c,
+                &NewItem {
+                    meeting_id: &m,
+                    kind: "action",
+                    text,
+                    ..NewItem::default()
+                },
+            )
+            .unwrap()
+        };
+        add("Send the budget to finance team");
+        let later = add("Send the budget to finance");
+        // An agent's write is in progress on its own connection when the merge starts.
+        let agent = Database::open(&path).unwrap();
+        agent.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+        let filing = std::thread::spawn({
+            let later = later.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let patch = items::ItemPatch {
+                    filed: Some("https://example.test/issues/9".into()),
+                    ..items::ItemPatch::default()
+                };
+                items::update(agent.connection(), &later, &patch).unwrap();
+                agent.connection().execute_batch("COMMIT").unwrap();
+            }
+        });
+        reconcile(c, &m).unwrap();
+        filing.join().unwrap();
+        let left = items::list(c, Scope::Meeting(&m), None).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, later, "the filed item was merged away");
+        assert_eq!(
+            left[0].filed.as_deref(),
+            Some("https://example.test/issues/9")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

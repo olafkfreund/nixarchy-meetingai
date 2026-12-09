@@ -8425,26 +8425,26 @@ impl Daemon {
 
     fn speakers_rename(&self, raw: Value, origin: &str) -> Result<Value, String> {
         let agent = matches!(origin, "agent" | "mcp");
-        let args: protocol::SpeakersRename = parse(raw.clone())?;
-        let key = args.key.trim();
-        if key != "them" && key.parse::<u32>().map(|n| n.to_string()) != Ok(key.to_owned()) {
-            return Err("Invalid speaker key.".into());
-        }
-        let name: String = args.name.trim().chars().take(60).collect();
         let mut guard = self.inner.lock();
         let g = &mut *guard;
+        // An agent's gates come before any validation, so a refusal never hides behind it.
         if agent {
             if !g.settings.mcp_allow_write {
                 return Err(AGENT_WRITES_OFF.into());
             }
             // An agent names its meeting, never whatever happens to be open.
-            let meeting = args
-                .meeting
-                .as_deref()
+            let meeting = raw["meeting"]
+                .as_str()
                 .filter(|m| !m.is_empty())
                 .ok_or("Give the meeting.")?;
             self.agent_write_gate(g, meeting, &raw, &["meeting", "key", "name"], &[])?;
         }
+        let args: protocol::SpeakersRename = parse(raw)?;
+        let key = args.key.trim();
+        if key != "them" && key.parse::<u32>().map(|n| n.to_string()) != Ok(key.to_owned()) {
+            return Err("Invalid speaker key.".into());
+        }
+        let name: String = args.name.trim().chars().take(60).collect();
         let current = g
             .meeting_id
             .clone()
@@ -8549,24 +8549,33 @@ impl Daemon {
                 return Err(AGENT_WRITES_OFF.into());
             }
             let c = g.db.connection();
+            // An agent's gates read the raw request first, so a refusal never hides behind a
+            // value error.
+            let given = |k: &str| raw[k].as_str();
+            let gate = |meeting: &str, keys: &[&str]| {
+                self.agent_write_gate(
+                    &g,
+                    meeting,
+                    &raw,
+                    keys,
+                    &[given("text"), given("owner"), given("due")],
+                )
+            };
             if cmd == "items.update" {
+                if agent {
+                    let id = given("id").ok_or("No such item.")?;
+                    let meeting = items::get(c, id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("No such item.")?
+                        .meeting_id;
+                    gate(&meeting, &["id", "status", "owner", "due", "text", "filed"])?;
+                }
                 let a: protocol::ItemsUpdate = parse(raw.clone())?;
                 let p = &a.patch;
                 if !p.filed.as_deref().is_none_or(items::filed_link_ok) {
                     return Err(FILED_LINK.into());
                 }
                 if agent {
-                    let meeting = items::get(c, &a.id)
-                        .map_err(|e| e.to_string())?
-                        .ok_or("No such item.")?
-                        .meeting_id;
-                    self.agent_write_gate(
-                        &g,
-                        &meeting,
-                        &raw,
-                        &["id", "status", "owner", "due", "text", "filed"],
-                        &[p.text.as_deref(), p.owner.as_deref(), p.due.as_deref()],
-                    )?;
                     if p.status
                         .as_deref()
                         .is_some_and(|s| s != "open" && s != "done")
@@ -8582,18 +8591,15 @@ impl Daemon {
                     .map_err(|e| e.to_string())?
                     .ok_or("No such item.")?
             } else {
-                let a: protocol::ItemsCreate = parse(raw.clone())?;
                 if agent {
-                    self.agent_write_gate(
-                        &g,
-                        &a.meeting,
-                        &raw,
-                        &["meeting", "kind", "text", "owner", "due"],
-                        &[Some(&a.text), a.owner.as_deref(), a.due.as_deref()],
-                    )?;
-                } else if meetings::get(c, &a.meeting)
-                    .map_err(|e| e.to_string())?
-                    .is_none()
+                    let meeting = given("meeting").ok_or("Give the meeting.")?;
+                    gate(meeting, &["meeting", "kind", "text", "owner", "due"])?;
+                }
+                let a: protocol::ItemsCreate = parse(raw.clone())?;
+                if !agent
+                    && meetings::get(c, &a.meeting)
+                        .map_err(|e| e.to_string())?
+                        .is_none()
                 {
                     return Err("No such meeting.".into());
                 }
@@ -18013,6 +18019,12 @@ cat "$0.json"
             for (cmd, args) in [
                 ("items.update", json!({"id": "nope", "status": "done"})),
                 ("items.update", json!({"id": item, "status": "done"})),
+                ("items.update", json!({"id": item, "filed": "http://x"})),
+                ("items.create", json!({"meeting": 7})),
+                (
+                    "speakers.rename",
+                    json!({"meeting": meeting, "key": "bad", "name": "Ada"}),
+                ),
                 (
                     "items.create",
                     json!({"meeting": meeting, "kind": "action", "text": "x"}),
@@ -18197,6 +18209,27 @@ cat "$0.json"
                 json!({"meeting": local, "key": "0", "name": "Ada"}),
                 "speakers.rename",
                 local_only,
+            ),
+            // The gates come before value checks: privacy, then keys, beat a bad value.
+            (
+                json!({"id": local_item, "filed": "http://x"}),
+                "items.update",
+                local_only,
+            ),
+            (
+                json!({"meeting": local, "key": "bad", "name": "Ada"}),
+                "speakers.rename",
+                local_only,
+            ),
+            (
+                json!({"id": item, "filed": "http://x", "origin_item": "x"}),
+                "items.update",
+                "Agents cannot set origin_item.",
+            ),
+            (
+                json!({"meeting": meeting, "kind": 5, "text": "x", "series": "s"}),
+                "items.create",
+                "Agents cannot set series.",
             ),
             (
                 json!({"id": item, "origin_item": item}),

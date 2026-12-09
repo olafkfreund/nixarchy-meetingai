@@ -43,7 +43,9 @@ issues or Obsidian tasks), and only when the switch is on:
 1. Check the switch: `nixarchy-meetingai ctl --agent state.get | jq 'if .ok then .data.agent_writes else error(.error) end'`.
    If it is `false`, tell the user that changes by agents are off (Settings,
    "Let AI agents change items and speaker names") and stop.
-2. List the open items of the meeting with **Action items** above, adding `status:"open"`.
+2. List the meeting's open actions: **Action items** above, adding `status:"open"`, then keep
+   only rows whose `kind` is `action` (decisions and questions are open too; file them only
+   when the user asks for them).
 3. Skip every item whose `filed` is set: it is already filed. Never file an item twice.
 4. File each remaining item with your own tools, in the place the user named.
 5. Record the link on the item (an `https://` or `obsidian://` link):
