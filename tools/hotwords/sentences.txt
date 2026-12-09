@@ -1,0 +1,20 @@
+Can {a} send the draft to {b} before Friday?
+I spoke with {a} yesterday about the Quorvex rollout.
+{a} will own the Tallowmere migration this sprint.
+Let's ask {a} whether {b} has seen the numbers.
+The Brinesync dashboard is still red, according to {a}.
+{a} and {b} agreed to pair on the Velmorra outage.
+Please loop in {a}, she reviewed the Ostrakit contract.
+We need sign-off from {a} before we ship Quorvex.
+{a} mentioned that {b} is out next week.
+I think {a} has the latest Tallowmere estimate.
+Could {a} share the Brinesync logs with the team?
+{a} raised a concern about the Velmorra pricing.
+Thanks to {a} for fixing the Ostrakit build.
+{a} is presenting the roadmap on Thursday.
+Let's follow up with {a} and {b} tomorrow morning.
+The action item goes to {a}, with {b} as backup.
+{a} said the Quorvex demo went well.
+Who is talking to {a} about the budget?
+{a} needs access to the Tallowmere repository.
+I'll set up a call between {a} and {b}.
