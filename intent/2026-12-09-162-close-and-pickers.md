@@ -66,12 +66,9 @@ closing it then failed.
 
 ## Open questions
 
-1. **How the picker gets on top:**
-   - (a) *Recommended:* while a picker is open, move the overlay below
-     ordinary windows (the Bottom layer) or hide its surface, then restore
-     it when the picker closes. Small, and it keeps the system picker.
-   - (b) A file list drawn inside the overlay instead of the system picker.
-     More work, but nothing ever leaves the overlay.
-2. **While recording:** the overlay stays a click-through card during a
-   recording. Should a picker opened then also lower the overlay, the same
-   way? The recommendation is yes, for the same reason.
+Settled with the owner (2026-12-09):
+
+1. **How the picker gets on top:** (a). While a picker is open, the
+   overlay goes below ordinary windows (the Bottom layer) or hides its
+   surface. It is restored when the picker closes. The system picker stays.
+2. **While recording:** the same.
