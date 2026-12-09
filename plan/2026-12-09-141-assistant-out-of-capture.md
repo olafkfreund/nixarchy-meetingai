@@ -262,6 +262,14 @@ database, ignored.
 - Step 2: the mixer runs on the wall clock (every 20 ms it emits exactly the elapsed time's samples); a stream more than 100 ms behind drops its oldest excess. With no recorded streams it emits nothing.
 - Step 2: the fallback notice is a shared slot on `SystemAudio` (like the existing "now records" name), and `ListenSession` shows it once per recording; system capture toggled off and on does not repeat it.
 - Step 3: `echo_gate.rs` is unchanged. `queue_audio` gives the gate a copy of the frame with the reference in the system half and keeps only the gate's mic decision. `SystemAudio::start` takes an `echo_reference` flag, the gate's on or off.
+- Diff review: the mixer never holds its lock while `pactl` runs or a recorder starts. It reads state briefly, works unlocked, then applies the result under a generation counter, so work started before a pause is discarded rather than applied. `is_running` reads a `dead` flag without waiting.
+- Diff review: a dead fallback recorder is restarted on the current default output, and a failed restart reports system audio as stopped. A stream may restart once per 10 s window instead of once per recording.
+- Diff review: the captured sink's monitor is shared state, so resume, the fallback and the echo reference follow output changes. The reference moves with the sink.
+- Diff review: a lag drop keeps a 20 ms backlog (`MIX_KEEP`) instead of draining to the tick.
+- Diff review: if the captured sink cannot be resolved at start, capture falls back to today's whole-sink path with the notice. `start` is now `start_with` underneath, taking the program, the `pactl` runner and the event command, so tests reach the real path.
+- Diff review: the reference is used only while its recorder runs and has a full frame, its backlog is capped at two frames, and it is never zero-padded. The fallback sets `swapped`, so the session realigns.
+- Diff review: only `new` and `remove` sink-input events trigger a re-list.
+- Diff review: `spawn_recording` retries ETXTBSY briefly. Tests write fake scripts while other tests fork, and a stream recorder started by the mixer could otherwise see a busy file and fall back.
 
 ## Evidence
 
@@ -274,6 +282,9 @@ database, ignored.
 - 3: `timeout 1800 nix develop -c cargo test` → lib 766 passed, all integration suites ok; clippy clean
 - 4: README.md "Privacy and data" read after the edit; `nix build .#checks.x86_64-linux.docs-match` → rc 0
 - 1–4: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (including the Settings label); `lint.sh` → rc 0, 14 warnings (baseline 14); `keys.sh` → keys ok
+- 2: after the diff-review fixes, `timeout 900 nix develop -c cargo test --lib -- system_audio listen` → 55 passed, three runs in a row (new: a slow audio server never blocks the session, a named output in both spellings stays on its sink, an empty setting never lists streams, an unresolvable sink falls back with the notice, a dead fallback recorder restarts, the reference follows a sink change and a resume, change events do not re-list, a late burst never builds a backlog)
+- 2 red: `cargo test --lib -- a_slow_audio_server` with the lock held across the listing → FAILED, "the session waited 793.365016ms"
+- 2: `timeout 1800 nix develop -c cargo test` → lib 773 passed, the known flaky lock test failed under load 39 and passed alone; all integration suites ok; clippy clean
 
 - 1: `timeout 900 nix develop -c cargo test --lib -- settings capture_exclude mcp_may_send` → 34 passed (default Nixi, an empty value survives, mixed-case list split and lower-cased, Nix bounded text, settings.set from mcp refused)
 - 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0
@@ -289,3 +300,16 @@ database, ignored.
 - codex r2 F5 the text parser cannot tell empty from unreadable, ignores locale and omits media.name => fixed (plan: LC_ALL=C pactl -f json, Result; tests)
 - codex r2 F6 the named output in the .monitor spelling and the named path bypassing the watcher => fixed (plan: normalisation, watcher for named output; tests)
 - codex r2 F7 settings checks missing (empty value, mixed case, MCP refusal) and SessionConfig is in listen.rs => fixed (plan)
+- claude-diff r1: 12 findings (a fresh Claude reviewer in place of Codex, by the owner's choice while Codex cannot run)
+- claude-diff r1 F1 [blocker] the mixer held its lock across pactl calls and recorder starts, which could stall the session's pump and fail a recording => fixed (no lock across slow work; a slow-server test with a red run)
+- claude-diff r1 F2 [blocker] a dead fallback recorder went unnoticed => fixed (restart on the current default, or report stopped; test)
+- claude-diff r1 F3 the one restart per stream was never reset, so two output moves forced the fallback => fixed (one restart per 10 s window)
+- claude-diff r1 F4 resume, the fallback and the reference used the sink from start => fixed (shared monitor; test)
+- claude-diff r1 F5 the lag drop left no headroom and drift would under-run => fixed (keeps 20 ms; test)
+- claude-diff r1 F6 an unresolvable sink at start gave no system audio and no notice => fixed (whole-sink fallback with the notice; test)
+- claude-diff r1 F7 [blocker] plan step 2 tests were missing (named output both spellings, empty setting, staggered or late blocks, log event, assistant-only mic flow, reference realigned on a swap) => fixed (tests for all but the log event; the mic still flows with a quiet system channel per the existing quiet_system_channel_fills_right_with_zeros_until_active_again test); the log event => rejected: no log-capture helper in the test setup, and the event sits on the same fallback path the notice test proves
+- claude-diff r1 F8 a reference recorder that failed still fed zeros to the gate => fixed (take_reference is None unless its recorder runs)
+- claude-diff r1 F9 zero-padding made the reference late against the mic => fixed (a full frame or none; backlog capped at two frames)
+- claude-diff r1 F10 every change event re-listed => fixed (new and remove only; test)
+- claude-diff r1 F11 a subscriber child without stdout would not be reaped => fixed (the child is kept and reaped whatever happens to its stdout)
+- claude-diff r1 F12 the effect of moving a stream on --monitor-stream recorders is unverified on PipeWire => deferred: #172

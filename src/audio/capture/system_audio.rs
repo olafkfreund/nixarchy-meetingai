@@ -132,24 +132,37 @@ fn spawn_recording(
     queue: Arc<Mutex<SampleQueue>>,
     live: bool,
 ) -> Result<Recorder, SystemAudioError> {
-    let mut child = Command::new(program)
-        .args([
-            "--latency-msec=50",
-            "--format=float32le",
-            "--rate=16000",
-            "--channels=1",
-        ])
-        .args(target)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                SystemAudioError::NoServer
-            } else {
-                SystemAudioError::Spawn(format!("{program} could not start: {error}"))
+    let spawn = || {
+        Command::new(program)
+            .args([
+                "--latency-msec=50",
+                "--format=float32le",
+                "--rate=16000",
+                "--channels=1",
+            ])
+            .args(target)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    // ETXTBSY: another fork briefly held the program open for writing (a fresh script); retry.
+    let mut started = spawn();
+    for _ in 0..20 {
+        match &started {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                thread::sleep(Duration::from_millis(25));
+                started = spawn();
             }
-        })?;
+            _ => break,
+        }
+    }
+    let mut child = started.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SystemAudioError::NoServer
+        } else {
+            SystemAudioError::Spawn(format!("{program} could not start: {error}"))
+        }
+    })?;
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -239,33 +252,52 @@ impl SystemAudio {
         if !cfg!(target_os = "linux") {
             return Err(SystemAudioError::Unsupported);
         }
-        let named = source
-            .filter(|id| !id.trim().is_empty())
-            .map(|id| sink_name(id).to_owned());
+        Self::start_with(
+            "parec",
+            source,
+            exclude,
+            echo_reference,
+            Arc::new(|args: &[&str]| super::devices::pactl(args)),
+            Some(("pactl".to_owned(), vec!["subscribe".to_owned()])),
+        )
+    }
+
+    /// `start`, with the recorder program, the `pactl` runner and the event command given.
+    fn start_with(
+        program: &str,
+        source: Option<&str>,
+        exclude: &[String],
+        echo_reference: bool,
+        pactl: Pactl,
+        subscribe: Option<(String, Vec<String>)>,
+    ) -> Result<Self, SystemAudioError> {
+        let named = source.filter(|id| !id.trim().is_empty());
         if !exclude.is_empty() {
-            let ops = MixOps {
-                inputs: Box::new(|| {
-                    super::devices::pactl(&["--format=json", "list", "sink-inputs"])
-                }),
-                sink: Box::new(move || {
-                    let name = named.clone().or_else(|| {
-                        super::devices::pactl(&["get-default-sink"])
-                            .ok()
-                            .and_then(|t| t.lines().next().map(str::trim).map(str::to_owned))
-                            .filter(|s| !s.is_empty())
-                    })?;
-                    let sinks = super::devices::pactl(&["--format=json", "list", "sinks"]).ok()?;
-                    sink_index(&sinks, &name).map(|i| (i, name))
-                }),
-                subscribe: Some(("pactl".to_owned(), vec!["subscribe".to_owned()])),
-                poll: Duration::from_secs(2),
-            };
-            return Self::start_excluding("parec", exclude.to_vec(), ops, echo_reference);
+            let ops = excluding_ops(named.map(|id| sink_name(id).to_owned()), pactl, subscribe);
+            match Self::start_excluding(program, exclude.to_vec(), ops, echo_reference) {
+                Ok(audio) => return Ok(audio),
+                // The captured sink could not be found: record the whole output, and say so.
+                Err(error) => {
+                    tracing::warn!(event = "capture_exclude_failed", reason = %error);
+                    let audio = Self::start_whole(program, named)?;
+                    *audio
+                        .notice
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(FALLBACK_NOTICE.to_owned());
+                    return Ok(audio);
+                }
+            }
         }
-        if let Some(id) = source.filter(|id| !id.trim().is_empty()) {
-            return Self::launch("parec", &monitor_id(id), id);
+        Self::start_whole(program, named)
+    }
+
+    /// Today's capture: the named sink's monitor, or the default sink followed as it changes.
+    fn start_whole(program: &str, named: Option<&str>) -> Result<Self, SystemAudioError> {
+        if let Some(id) = named {
+            return Self::launch(program, &monitor_id(id), id);
         }
-        Self::start_following("parec", || {
+        Self::start_following(program, || {
             super::devices::pactl(&["get-default-sink"])
                 .ok()
                 .and_then(|text| text.lines().next().map(str::trim).map(str::to_owned))
@@ -425,6 +457,7 @@ impl SystemAudio {
         )));
         let moved = Arc::new(Mutex::new(None));
         let notice = Arc::new(Mutex::new(None));
+        let swapped = Arc::new(AtomicBool::new(false));
         let (mix, shown) = Mix::start(
             program,
             exclude,
@@ -432,9 +465,10 @@ impl SystemAudio {
             Arc::clone(&samples),
             Arc::clone(&moved),
             Arc::clone(&notice),
+            Arc::clone(&swapped),
             echo_reference,
         )?;
-        let monitor = mix.monitor.clone();
+        let monitor = mix.monitor();
         Ok(Self {
             source: shown,
             samples,
@@ -442,7 +476,7 @@ impl SystemAudio {
             exited: AtomicBool::new(false),
             follow: None,
             moved,
-            swapped: Arc::new(AtomicBool::new(false)),
+            swapped,
             program: program.to_owned(),
             device: Arc::new(Mutex::new(monitor)),
             gate: Arc::new(Mutex::new(None)),
@@ -454,7 +488,7 @@ impl SystemAudio {
     /// Whole-sink samples for the echo gate while per-stream capture leaves apps out (#141);
     /// None when there is no separate reference (the system channel is the whole sink).
     pub fn take_reference(&self, limit: usize) -> Option<Vec<f32>> {
-        let queue = self.mix.as_ref()?.reference.as_ref()?;
+        let queue = self.mix.as_ref()?.live_reference()?;
         Some(SampleQueue::take_from(queue, limit))
     }
 
@@ -756,10 +790,13 @@ pub(crate) fn sink_name(output: &str) -> &str {
 
 /// How far a stream may lag the clock before its oldest samples are dropped: 100 ms.
 const MIX_LAG: usize = crate::audio::SAMPLE_RATE as usize / 10;
+/// What a lag drop keeps beyond the tick, so the next ticks do not run dry: 20 ms.
+const MIX_KEEP: usize = crate::audio::SAMPLE_RATE as usize / 50;
 
 /// One clock tick of the mix: `due` samples, each stream adding what it has from its front and
-/// silence after. A stream more than `MIX_LAG` behind drops its oldest excess first, so a late
-/// block is never mixed into a later moment. The sum is clamped to [-1, 1].
+/// silence after. A stream more than `MIX_LAG` behind drops its oldest excess first, down to
+/// `due + MIX_KEEP`, so a late block is never mixed into a later moment and clock drift never
+/// builds up. The sum is clamped to [-1, 1].
 pub(crate) fn mix_step(
     pending: &mut [&mut std::collections::VecDeque<f32>],
     due: usize,
@@ -767,7 +804,7 @@ pub(crate) fn mix_step(
     let mut out = vec![0.0_f32; due];
     for stream in pending.iter_mut() {
         if stream.len() > due + MIX_LAG {
-            let excess = stream.len() - due;
+            let excess = stream.len() - (due + MIX_KEEP);
             stream.drain(..excess);
         }
         for (slot, sample) in out.iter_mut().zip(stream.drain(..due.min(stream.len()))) {
@@ -780,11 +817,39 @@ pub(crate) fn mix_step(
     out
 }
 
+/// Runs `pactl` with the given arguments and returns its output.
+type Pactl = Arc<dyn Fn(&[&str]) -> Result<String, String> + Send + Sync>;
+
+/// The audio-server questions for per-stream capture, through `pactl`: the stream list, and
+/// the captured sink (the named output, else the default) with its index.
+fn excluding_ops(
+    named: Option<String>,
+    pactl: Pactl,
+    subscribe: Option<(String, Vec<String>)>,
+) -> MixOps {
+    let list = Arc::clone(&pactl);
+    MixOps {
+        inputs: Box::new(move || list(&["--format=json", "list", "sink-inputs"])),
+        sink: Box::new(move || {
+            let name = named.clone().or_else(|| {
+                pactl(&["get-default-sink"])
+                    .ok()
+                    .and_then(|t| t.lines().next().map(str::trim).map(str::to_owned))
+                    .filter(|s| !s.is_empty())
+            })?;
+            let sinks = pactl(&["--format=json", "list", "sinks"]).ok()?;
+            sink_index(&sinks, &name).map(|i| (i, name))
+        }),
+        subscribe,
+        poll: Duration::from_secs(2),
+    }
+}
+
 /// What per-stream capture asks the audio server; tests replace it.
 pub(crate) struct MixOps {
     /// `pactl -f json list sink-inputs`.
     pub inputs: Box<dyn Fn() -> Result<String, String> + Send>,
-    /// The index of the captured sink: the named output's, else the default sink's.
+    /// The index and name of the captured sink: the named output's, else the default sink's.
     pub sink: Box<dyn Fn() -> Option<(u32, String)> + Send>,
     /// A command whose output lines name sink-input changes (`pactl subscribe`).
     pub subscribe: Option<(String, Vec<String>)>,
@@ -792,65 +857,212 @@ pub(crate) struct MixOps {
     pub poll: Duration,
 }
 
+/// A stream recorder may die and be restarted once in this window; a second death falls back.
+const RESTART_WINDOW: Duration = Duration::from_secs(10);
+
 struct Stream {
     recorder: Recorder,
     queue: Arc<Mutex<SampleQueue>>,
     pending: std::collections::VecDeque<f32>,
-    restarted: bool,
+    restarted_at: Option<Instant>,
 }
 
 #[derive(Default)]
 struct MixShared {
     held: bool,
+    /// Bumped by every pause and resume: work started before one is discarded, not applied.
+    generation: u64,
     streams: std::collections::BTreeMap<u32, Stream>,
     /// Whole-sink capture after per-stream capture failed; the assistant is recorded then.
     fallback: Option<Recorder>,
     fell_back: bool,
-    /// The fallback recorder could not start either: no system audio.
-    dead: bool,
     /// Re-list at the next tick (a subscribe event, a resume or a dead recorder).
     relist: bool,
     /// Records the whole sink into the echo gate's reference queue; never into the mix.
     reference: Option<Recorder>,
+    /// The whole-sink monitor of the captured sink now (the fallback and the reference record it).
+    monitor: String,
 }
 
 /// Per-stream capture: one recorder per non-excluded stream on the captured sink, mixed on the
-/// wall clock into the system queue.
+/// wall clock into the system queue. The lock on the shared state is never held while `pactl`
+/// runs or a recorder starts, so the session's pump never waits on the audio server.
 struct Mix {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     shared: Arc<Mutex<MixShared>>,
     subscriber: Option<Child>,
-    /// The whole-sink device the fallback records.
-    monitor: String,
-    /// The echo gate's whole-sink reference, when the gate is on.
+    /// The echo gate's whole-sink reference queue, when the gate is on.
     reference: Option<Arc<Mutex<SampleQueue>>>,
+    /// No system audio at all: the fallback recorder could not (re)start.
+    dead: Arc<AtomicBool>,
 }
 
 const FALLBACK_NOTICE: &str = "Could not leave out the assistant; recording all system audio";
 
-impl Mix {
-    fn fall_back(
-        shared: &mut MixShared,
-        program: &str,
-        monitor: &str,
-        out: &Arc<Mutex<SampleQueue>>,
-        notice: &Mutex<Option<String>>,
-        why: &str,
-    ) {
+fn lock(shared: &Mutex<MixShared>) -> std::sync::MutexGuard<'_, MixShared> {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the watcher needs besides the shared state.
+struct MixCtx {
+    program: String,
+    exclude: Vec<String>,
+    ops: MixOps,
+    out: Arc<Mutex<SampleQueue>>,
+    moved: Arc<Mutex<Option<String>>>,
+    notice: Arc<Mutex<Option<String>>>,
+    swapped: Arc<AtomicBool>,
+    reference: Option<Arc<Mutex<SampleQueue>>>,
+    dead: Arc<AtomicBool>,
+}
+
+impl MixCtx {
+    /// Switch to whole-sink capture: the notice first, then the recorder, started unlocked.
+    fn fall_back(&self, shared: &Mutex<MixShared>, why: &str) {
         tracing::warn!(event = "capture_exclude_failed", reason = why);
-        shared.streams.clear();
-        shared.fell_back = true;
-        // Before the recorder starts: the session hears why the assistant may now be recorded.
-        *notice
+        *self
+            .notice
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(FALLBACK_NOTICE.to_owned());
-        match spawn_recorder(program, monitor, Arc::clone(out), true) {
-            Ok(recorder) => shared.fallback = Some(recorder),
-            Err(_) => shared.dead = true,
+        let (monitor, generation) = {
+            let mut s = lock(shared);
+            s.streams.clear();
+            s.fell_back = true;
+            (s.monitor.clone(), s.generation)
+        };
+        self.swapped.store(true, Ordering::Release);
+        self.restart_fallback(shared, &monitor, generation);
+    }
+
+    fn restart_fallback(&self, shared: &Mutex<MixShared>, monitor: &str, generation: u64) {
+        let started = spawn_recorder(&self.program, monitor, Arc::clone(&self.out), true);
+        let mut s = lock(shared);
+        match started {
+            Ok(recorder) if !s.held && s.generation == generation => s.fallback = Some(recorder),
+            Ok(_) => {} // paused meanwhile: resume reopens it
+            Err(_) => self.dead.store(true, Ordering::Release),
         }
     }
 
+    /// One watcher tick. Returns how much time the mix should advance by.
+    fn tick(
+        &self,
+        shared: &Mutex<MixShared>,
+        sink: &mut (u32, String),
+        woke: bool,
+        due_list: bool,
+    ) {
+        let (generation, fell_back, fallback_alive, dead) = {
+            let mut s = lock(shared);
+            if s.held {
+                return;
+            }
+            let fallback_alive = s.fallback.as_mut().is_some_and(Recorder::running);
+            let dead: Vec<u32> = s
+                .streams
+                .iter_mut()
+                .filter_map(|(i, st)| (!st.recorder.running()).then_some(*i))
+                .collect();
+            (s.generation, s.fell_back, fallback_alive, dead)
+        };
+        if fell_back {
+            if !fallback_alive && !self.dead.load(Ordering::Acquire) {
+                // The whole-sink recorder died (its sink went away): follow the default output.
+                if let Some(next) = (self.ops.sink)() {
+                    *sink = next;
+                    lock(shared).monitor = monitor_id(&sink.1);
+                }
+                self.restart_fallback(shared, &monitor_id(&sink.1), generation);
+            }
+            return;
+        }
+        let relist =
+            woke || due_list || !dead.is_empty() || std::mem::take(&mut lock(shared).relist);
+        if !relist {
+            return;
+        }
+        let inputs = match (self.ops.inputs)().and_then(|text| sink_inputs(&text)) {
+            Ok(inputs) => inputs,
+            Err(why) => return self.fall_back(shared, &why),
+        };
+        if let Some(next) = (self.ops.sink)()
+            && next.0 != sink.0
+        {
+            *self
+                .moved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(describe(&next.1));
+            *sink = next;
+            let monitor = monitor_id(&sink.1);
+            lock(shared).monitor.clone_from(&monitor);
+            // The echo gate's reference follows the output too.
+            if let Some(queue) = &self.reference {
+                let fresh = spawn_recorder(&self.program, &monitor, Arc::clone(queue), true).ok();
+                let mut s = lock(shared);
+                if !s.held && s.generation == generation {
+                    s.reference = fresh;
+                }
+            }
+        }
+        let wanted: std::collections::BTreeSet<u32> = inputs
+            .iter()
+            .filter(|i| i.sink == sink.0 && !self.exclude.contains(&i.app.to_lowercase()))
+            .map(|i| i.index)
+            .collect();
+        // Decide under the lock, start unlocked, apply under the lock.
+        let now = Instant::now();
+        let mut to_start: Vec<(u32, Option<Instant>)> = Vec::new();
+        {
+            let mut s = lock(shared);
+            s.streams.retain(|i, _| wanted.contains(i));
+            for index in &wanted {
+                match s.streams.get(index) {
+                    None => to_start.push((*index, None)),
+                    Some(st) if dead.contains(index) => {
+                        if st
+                            .restarted_at
+                            .is_some_and(|at| now.duration_since(at) < RESTART_WINDOW)
+                        {
+                            drop(s);
+                            return self
+                                .fall_back(shared, &format!("stream {index} stopped twice"));
+                        }
+                        to_start.push((*index, Some(now)));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let mut started = Vec::new();
+        for (index, restarted_at) in to_start {
+            let queue = Arc::new(Mutex::new(SampleQueue::new(
+                crate::audio::SAMPLE_RATE as usize * 2,
+            )));
+            match spawn_stream_recorder(&self.program, index, Arc::clone(&queue)) {
+                Ok(recorder) => started.push((
+                    index,
+                    Stream {
+                        recorder,
+                        queue,
+                        pending: std::collections::VecDeque::new(),
+                        restarted_at,
+                    },
+                )),
+                Err(e) => return self.fall_back(shared, &format!("stream {index}: {e}")),
+            }
+        }
+        let mut s = lock(shared);
+        if !s.held && s.generation == generation {
+            s.streams.extend(started);
+        }
+    }
+}
+
+impl Mix {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         program: &str,
         exclude: Vec<String>,
@@ -858,166 +1070,106 @@ impl Mix {
         out: Arc<Mutex<SampleQueue>>,
         moved: Arc<Mutex<Option<String>>>,
         notice: Arc<Mutex<Option<String>>>,
+        swapped: Arc<AtomicBool>,
         echo_reference: bool,
     ) -> Result<(Self, String), SystemAudioError> {
-        let (first_sink, first_name) = (ops.sink)().ok_or(SystemAudioError::NoMonitor)?;
-        let monitor = monitor_id(&first_name);
+        let first = (ops.sink)().ok_or(SystemAudioError::NoMonitor)?;
+        let monitor = monitor_id(&first.1);
         let reference = echo_reference.then(|| {
             Arc::new(Mutex::new(SampleQueue::new(
                 crate::audio::SAMPLE_RATE as usize * 2,
             )))
         });
-        // Without a reference the gate still runs, on the mix: less able to spot the assistant.
         let reference_recorder = reference
             .as_ref()
             .and_then(|queue| spawn_recorder(program, &monitor, Arc::clone(queue), true).ok());
         let shared = Arc::new(Mutex::new(MixShared {
             relist: true,
             reference: reference_recorder,
+            monitor: monitor.clone(),
             ..MixShared::default()
         }));
         let woke = Arc::new(AtomicBool::new(false));
-        let subscriber = ops.subscribe.as_ref().and_then(|(cmd, args)| {
-            let mut child = Command::new(cmd)
+        let mut subscriber = None;
+        if let Some((cmd, args)) = ops.subscribe.as_ref()
+            && let Ok(mut child) = Command::new(cmd)
                 .args(args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
-                .ok()?;
-            let stdout = child.stdout.take()?;
-            let woke = Arc::clone(&woke);
-            thread::spawn(move || {
-                use std::io::BufRead;
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if line.contains("sink-input") {
-                        woke.store(true, Ordering::Release);
+        {
+            if let Some(stdout) = child.stdout.take() {
+                let woke = Arc::clone(&woke);
+                thread::spawn(move || {
+                    use std::io::BufRead;
+                    // New and removed streams only: `change` events (volume, corking) are many.
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        if line.contains("sink-input")
+                            && (line.contains("'new'") || line.contains("'remove'"))
+                        {
+                            woke.store(true, Ordering::Release);
+                        }
                     }
-                }
-            });
-            Some(child)
-        });
+                });
+            }
+            subscriber = Some(child);
+        }
         let stop = Arc::new(AtomicBool::new(false));
+        let dead = Arc::new(AtomicBool::new(false));
+        let ctx = MixCtx {
+            program: program.to_owned(),
+            exclude,
+            ops,
+            out,
+            moved,
+            notice,
+            swapped,
+            reference: reference.clone(),
+            dead: Arc::clone(&dead),
+        };
         let thread = {
-            let (stop, shared, program, monitor) = (
-                Arc::clone(&stop),
-                Arc::clone(&shared),
-                program.to_owned(),
-                monitor.clone(),
-            );
+            let (stop, shared) = (Arc::clone(&stop), Arc::clone(&shared));
             thread::spawn(move || {
-                let mut sink = (first_sink, first_name);
-                let mut monitor = monitor;
-                let mut next_list = Instant::now();
+                let mut sink = first;
+                let mut next_list = Instant::now() + ctx.ops.poll;
                 let mut last_tick = Instant::now();
                 let mut carry = 0.0_f64;
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(20));
                     let now = Instant::now();
-                    let mut s = shared
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if s.held || s.fallback.is_some() || s.dead {
-                        last_tick = now;
-                        carry = 0.0;
-                        continue;
+                    let due_list = now >= next_list;
+                    if due_list {
+                        next_list = now + ctx.ops.poll;
                     }
-                    let dead: Vec<u32> = s
-                        .streams
-                        .iter_mut()
-                        .filter_map(|(i, st)| (!st.recorder.running()).then_some(*i))
-                        .collect();
-                    if woke.swap(false, Ordering::AcqRel)
-                        || s.relist
-                        || !dead.is_empty()
-                        || now >= next_list
-                    {
-                        s.relist = false;
-                        next_list = now + ops.poll;
-                        let listed = (ops.inputs)().and_then(|text| sink_inputs(&text));
-                        let inputs = match listed {
-                            Ok(inputs) => inputs,
-                            Err(why) => {
-                                Self::fall_back(&mut s, &program, &monitor, &out, &notice, &why);
-                                continue;
-                            }
-                        };
-                        if let Some(next) = (ops.sink)()
-                            && next.0 != sink.0
-                        {
-                            monitor = monitor_id(&next.1);
-                            *moved
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(describe(&next.1));
-                            sink = next;
-                        }
-                        let wanted: std::collections::BTreeSet<u32> = inputs
-                            .iter()
-                            .filter(|i| {
-                                i.sink == sink.0 && !exclude.contains(&i.app.to_lowercase())
-                            })
-                            .map(|i| i.index)
-                            .collect();
-                        s.streams.retain(|i, _| wanted.contains(i));
-                        let mut failed = None;
-                        for index in &wanted {
-                            let restart = match s.streams.get(index) {
-                                None => false,
-                                Some(st) if dead.contains(index) => {
-                                    if st.restarted {
-                                        failed = Some(format!("stream {index} stopped twice"));
-                                        break;
-                                    }
-                                    true
-                                }
-                                Some(_) => continue,
-                            };
-                            let queue = Arc::new(Mutex::new(SampleQueue::new(
-                                crate::audio::SAMPLE_RATE as usize * 2,
-                            )));
-                            match spawn_stream_recorder(&program, *index, Arc::clone(&queue)) {
-                                Ok(recorder) => {
-                                    s.streams.insert(
-                                        *index,
-                                        Stream {
-                                            recorder,
-                                            queue,
-                                            pending: std::collections::VecDeque::new(),
-                                            restarted: restart,
-                                        },
-                                    );
-                                }
-                                Err(e) => {
-                                    failed = Some(format!("stream {index}: {e}"));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(why) = failed {
-                            Self::fall_back(&mut s, &program, &monitor, &out, &notice, &why);
-                            continue;
-                        }
-                    }
+                    ctx.tick(
+                        &shared,
+                        &mut sink,
+                        woke.swap(false, Ordering::AcqRel),
+                        due_list,
+                    );
                     // The clock decides how much to emit; an empty set (only excluded apps
-                    // playing) emits nothing, and the session's quiet path keeps the mic going.
+                    // playing), a pause or the fallback emits nothing from the mix.
+                    let now = Instant::now();
                     let elapsed = now.duration_since(last_tick).as_secs_f64();
                     last_tick = now;
-                    if s.streams.is_empty() {
-                        carry = 0.0;
-                        continue;
-                    }
-                    let exact = elapsed * f64::from(crate::audio::SAMPLE_RATE) + carry;
-                    let due = exact.floor() as usize;
-                    carry = exact - due as f64;
-                    for st in s.streams.values_mut() {
-                        let fresh = SampleQueue::take_from(&st.queue, usize::MAX);
-                        st.pending.extend(fresh);
-                    }
-                    let mut pending: Vec<_> =
-                        s.streams.values_mut().map(|st| &mut st.pending).collect();
-                    let mixed = mix_step(&mut pending, due);
-                    drop(s);
-                    if let Ok(mut queue) = out.lock() {
+                    let mixed = {
+                        let mut s = lock(&shared);
+                        if s.held || s.fell_back || s.streams.is_empty() {
+                            carry = 0.0;
+                            continue;
+                        }
+                        let exact = elapsed * f64::from(crate::audio::SAMPLE_RATE) + carry;
+                        let due = exact.floor() as usize;
+                        carry = exact - due as f64;
+                        for st in s.streams.values_mut() {
+                            let fresh = SampleQueue::take_from(&st.queue, usize::MAX);
+                            st.pending.extend(fresh);
+                        }
+                        let mut pending: Vec<_> =
+                            s.streams.values_mut().map(|st| &mut st.pending).collect();
+                        mix_step(&mut pending, due)
+                    };
+                    if let Ok(mut queue) = ctx.out.lock() {
                         queue.push_live(&mixed);
                     }
                 }
@@ -1030,65 +1182,81 @@ impl Mix {
                 thread: Some(thread),
                 shared,
                 subscriber,
-                monitor,
                 reference,
+                dead,
             },
             shown,
         ))
     }
 
-    fn running(&self) -> bool {
-        let s = self
-            .shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if s.held {
-            return true;
-        }
-        if s.dead {
-            return false;
-        }
-        drop(s);
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    fn monitor(&self) -> String {
+        lock(&self.shared).monitor.clone()
     }
 
-    /// Pause stops every recorder; resume re-lists (or reopens the fallback) at once.
+    fn running(&self) -> bool {
+        if self.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        lock(&self.shared).held || self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// The reference queue, only while its recorder runs: otherwise the gate judges the mix.
+    fn live_reference(&self) -> Option<&Arc<Mutex<SampleQueue>>> {
+        let queue = self.reference.as_ref()?;
+        lock(&self.shared).reference.is_some().then_some(queue)
+    }
+
+    /// Pause stops every recorder; resume re-lists (or reopens the fallback) at once, on the
+    /// sink captured now. Recorders start with the lock released.
     fn pause_hook(
         &self,
         program: String,
         out: Arc<Mutex<SampleQueue>>,
     ) -> super::microphone::PauseHook {
         let shared = std::sync::Arc::downgrade(&self.shared);
-        let monitor = self.monitor.clone();
         let reference = self.reference.clone();
         Box::new(move |on| {
             let Some(shared) = shared.upgrade() else {
                 return Ok(());
             };
-            let mut s = shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if on {
-                s.held = true;
-                s.streams.clear();
-                s.fallback = None;
-                s.reference = None;
+                let stopped = {
+                    let mut s = lock(&shared);
+                    s.held = true;
+                    s.generation += 1;
+                    (
+                        std::mem::take(&mut s.streams),
+                        s.fallback.take(),
+                        s.reference.take(),
+                    )
+                };
+                drop(stopped); // the processes end here, outside the lock
                 return Ok(());
             }
-            if !s.held {
-                return Ok(());
-            }
-            s.held = false;
-            if let Some(queue) = &reference {
-                s.reference = spawn_recorder(&program, &monitor, Arc::clone(queue), true).ok();
-            }
-            if s.fell_back {
-                let recorder = spawn_recorder(&program, &monitor, Arc::clone(&out), true)
-                    .map_err(|e| format!("Could not reopen the speaker recording: {e}"))?;
-                s.fallback = Some(recorder);
+            let (monitor, fell_back) = {
+                let s = lock(&shared);
+                if !s.held {
+                    return Ok(());
+                }
+                (s.monitor.clone(), s.fell_back)
+            };
+            let fresh_reference = reference
+                .as_ref()
+                .and_then(|queue| spawn_recorder(&program, &monitor, Arc::clone(queue), true).ok());
+            let fallback = if fell_back {
+                Some(
+                    spawn_recorder(&program, &monitor, Arc::clone(&out), true)
+                        .map_err(|e| format!("Could not reopen the speaker recording: {e}"))?,
+                )
             } else {
-                s.relist = true;
-            }
+                None
+            };
+            let mut s = lock(&shared);
+            s.held = false;
+            s.generation += 1;
+            s.reference = fresh_reference;
+            s.fallback = fallback;
+            s.relist = !fell_back;
             Ok(())
         })
     }
@@ -1104,13 +1272,15 @@ impl Drop for Mix {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let mut s = self
-            .shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.streams.clear();
-        s.fallback = None;
-        s.reference = None;
+        let stopped = {
+            let mut s = lock(&self.shared);
+            (
+                std::mem::take(&mut s.streams),
+                s.fallback.take(),
+                s.reference.take(),
+            )
+        };
+        drop(stopped);
     }
 }
 
@@ -1645,8 +1815,10 @@ while :; do printf "$p" || exit; sleep 0.004; done"#,
         let mut late: VecDeque<f32> = (0..(320 + MIX_LAG + 50)).map(|i| i as f32 / 1e6).collect();
         let newest = *late.back().unwrap();
         let out = mix_step(&mut [&mut late], 320);
-        assert_eq!(out.last().copied(), Some(newest));
-        assert!(late.is_empty());
+        assert_eq!(out.len(), 320);
+        // It keeps a small backlog, the newest samples, so the next ticks do not run dry.
+        assert_eq!(late.len(), MIX_KEEP);
+        assert_eq!(late.back().copied(), Some(newest));
         // Nothing to mix, nothing due: nothing out.
         assert!(mix_step(&mut [], 0).is_empty());
     }
@@ -1811,6 +1983,10 @@ done
             wait_until(|| runs_of(&dir, "device") == 1);
             assert_eq!(audio.take_notice().as_deref(), Some(FALLBACK_NOTICE));
             assert_eq!(audio.take_notice(), None);
+            assert!(
+                audio.take_swapped(),
+                "the fallback realigns the system channel"
+            );
             let samples = drain_for(&audio, Duration::from_millis(400));
             assert!(samples.iter().any(|s| (s - 0.125).abs() < 1e-6));
             assert!(audio.is_running());
@@ -1929,5 +2105,261 @@ done
         hook(false).unwrap();
         wait_until(|| runs_of(&dir, "1") == 2);
         assert_eq!(runs_of(&dir, "device"), 0);
+    }
+
+    /// A `pactl` stand-in: answers from fixed text and logs every call.
+    fn fake_pactl(default: &str, sinks: &str, inputs: &str) -> (Pactl, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&calls);
+        let (default, sinks, inputs) = (default.to_owned(), sinks.to_owned(), inputs.to_owned());
+        let pactl: Pactl = Arc::new(move |args: &[&str]| {
+            log.lock().unwrap().push(args.join(" "));
+            match args {
+                ["get-default-sink"] => Ok(default.clone()),
+                ["--format=json", "list", "sinks"] => Ok(sinks.clone()),
+                ["--format=json", "list", "sink-inputs"] => Ok(inputs.clone()),
+                _ => Err("not faked".to_owned()),
+            }
+        });
+        (pactl, calls)
+    }
+
+    #[test]
+    fn a_named_output_in_either_spelling_stays_on_its_sink() {
+        let sinks = r#"[{"index":7,"name":"cedar"},{"index":9,"name":"oak"}]"#;
+        let inputs = format!("[{},{}]", input(1, 7, "Firefox"), input(2, 9, "Zoom"));
+        for named in ["cedar", "cedar.monitor"] {
+            let (script, dir) = fake_streams("named", "", "");
+            // The default output is oak; the named one is cedar.
+            let (pactl, _) = fake_pactl("oak", sinks, &inputs);
+            let audio = retry_busy(|| {
+                SystemAudio::start_with(
+                    script.to_str().unwrap(),
+                    Some(named),
+                    &["nixi".to_owned()],
+                    false,
+                    Arc::clone(&pactl),
+                    None,
+                )
+            });
+            wait_until(|| runs_of(&dir, "1") == 1);
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                runs_of(&dir, "2"),
+                0,
+                "{named}: a stream on the default sink"
+            );
+            drop(audio);
+        }
+    }
+
+    #[test]
+    fn an_empty_setting_never_lists_the_streams() {
+        let (script, args) = fake_parec("empty-setting");
+        let (pactl, calls) = fake_pactl("oak", "[]", "[]");
+        let audio = retry_busy(|| {
+            SystemAudio::start_with(
+                script.to_str().unwrap(),
+                Some("cedar"),
+                &[],
+                false,
+                Arc::clone(&pactl),
+                None,
+            )
+        });
+        wait_until(|| recorded_device(&args).is_some());
+        assert_eq!(recorded_device(&args).as_deref(), Some("cedar.monitor"));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+        assert!(audio.take_notice().is_none());
+    }
+
+    #[test]
+    fn a_sink_that_cannot_be_found_falls_back_to_the_whole_output_with_the_notice() {
+        let (script, args) = fake_parec("nosink");
+        // The sink list is empty: the captured sink has no index.
+        let (pactl, _) = fake_pactl("oak", "[]", "[]");
+        let audio = retry_busy(|| {
+            SystemAudio::start_with(
+                script.to_str().unwrap(),
+                Some("cedar"),
+                &["nixi".to_owned()],
+                false,
+                Arc::clone(&pactl),
+                None,
+            )
+        });
+        wait_until(|| recorded_device(&args).is_some());
+        assert_eq!(recorded_device(&args).as_deref(), Some("cedar.monitor"));
+        assert_eq!(audio.take_notice().as_deref(), Some(FALLBACK_NOTICE));
+    }
+
+    #[test]
+    fn a_dead_fallback_recorder_is_restarted() {
+        let (script, dir) = fake_streams("fallback-dies", "", "device");
+        let list = Arc::new(Mutex::new(Err("pactl failed".to_owned())));
+        let audio = excluding(&script, &list, None, Duration::from_millis(200));
+        wait_until(|| runs_of(&dir, "device") >= 2);
+        assert!(audio.is_running());
+        assert!(
+            audio.take_swapped(),
+            "the fallback realigns the system channel"
+        );
+    }
+
+    #[test]
+    fn the_reference_follows_a_sink_change_and_a_resume() {
+        let (script, dir) = fake_streams("follow", "", "");
+        let list = listing(&[input(1, 7, "Firefox"), input(2, 8, "Zoom")]);
+        let listed = Arc::clone(&list);
+        let second = Arc::new(AtomicBool::new(false));
+        let switched = Arc::clone(&second);
+        let mut ops = Some(MixOps {
+            inputs: Box::new(move || listed.lock().unwrap().clone()),
+            sink: Box::new(move || {
+                Some(if switched.load(Ordering::Acquire) {
+                    (8, "spk2".to_owned())
+                } else {
+                    (7, "spk".to_owned())
+                })
+            }),
+            subscribe: None,
+            poll: Duration::from_millis(100),
+        });
+        let audio = retry_busy(|| {
+            SystemAudio::start_excluding(
+                script.to_str().unwrap(),
+                vec!["nixi".into()],
+                ops.take().unwrap(),
+                true,
+            )
+        });
+        wait_until(|| runs_of(&dir, "1") == 1 && runs_of(&dir, "device") == 1);
+        let device = || {
+            let text = std::fs::read_to_string(dir.join("args-device")).unwrap_or_default();
+            let mut lines = text.lines();
+            lines.find(|l| *l == "--device");
+            lines.next().map(str::to_owned)
+        };
+        assert_eq!(device().as_deref(), Some("spk.monitor"));
+        second.store(true, Ordering::Release);
+        wait_until(|| runs_of(&dir, "2") == 1 && runs_of(&dir, "device") == 2);
+        assert_eq!(device().as_deref(), Some("spk2.monitor"));
+        assert!(audio.take_moved().is_some());
+        // Pause and resume reopen the reference on the sink captured now.
+        let gate = super::super::microphone::PauseGate::new();
+        let (_queue, hook) = audio.pause_link(&gate);
+        hook(true).unwrap();
+        hook(false).unwrap();
+        wait_until(|| runs_of(&dir, "device") == 3);
+        assert_eq!(device().as_deref(), Some("spk2.monitor"));
+    }
+
+    #[test]
+    fn change_events_do_not_relist_but_new_ones_do() {
+        let (script, dir) = fake_streams("events", "", "");
+        let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&lists);
+        let event =
+            std::env::temp_dir().join(format!("fake-subscribe-change-{}", std::process::id()));
+        let trigger =
+            std::env::temp_dir().join(format!("fake-subscribe-trigger-{}", std::process::id()));
+        let _ = std::fs::remove_file(&trigger); // the new event waits for this file
+        std::fs::write(
+            &event,
+            format!("#!/bin/sh\nfor i in 1 2 3 4 5; do echo \"Event 'change' on sink-input #1\"; sleep 0.05; done\nwhile [ ! -f '{}' ]; do sleep 0.05; done\necho \"Event 'new' on sink-input #2\"\nexec sleep 30\n", trigger.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&event, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let mut ops = Some(MixOps {
+            inputs: Box::new(move || {
+                counted.fetch_add(1, Ordering::AcqRel);
+                Ok(format!("[{}]", input(1, 7, "Firefox")))
+            }),
+            sink: Box::new(|| Some((7, "spk".to_owned()))),
+            subscribe: Some((event.to_str().unwrap().to_owned(), Vec::new())),
+            poll: Duration::from_secs(60),
+        });
+        let audio = retry_busy(|| {
+            SystemAudio::start_excluding(
+                script.to_str().unwrap(),
+                vec!["nixi".into()],
+                ops.take().unwrap(),
+                false,
+            )
+        });
+        wait_until(|| runs_of(&dir, "1") == 1);
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(lists.load(Ordering::Acquire), 1, "change events re-listed");
+        std::fs::write(&trigger, "").unwrap();
+        wait_until(|| lists.load(Ordering::Acquire) == 2);
+        let _ = std::fs::remove_file(&trigger);
+        drop(audio);
+    }
+
+    #[test]
+    fn a_slow_audio_server_never_blocks_the_session() {
+        let (script, dir) = fake_streams("slow", "", "");
+        let mut ops = Some(MixOps {
+            inputs: Box::new(|| {
+                thread::sleep(Duration::from_millis(800)); // a busy audio server
+                Ok(format!("[{}]", input(1, 7, "Firefox")))
+            }),
+            sink: Box::new(|| Some((7, "spk".to_owned()))),
+            subscribe: None,
+            poll: Duration::from_millis(100),
+        });
+        let audio = retry_busy(|| {
+            SystemAudio::start_excluding(
+                script.to_str().unwrap(),
+                vec!["nixi".into()],
+                ops.take().unwrap(),
+                false,
+            )
+        });
+        wait_until(|| runs_of(&dir, "1") == 1);
+        // The watcher keeps re-listing slowly; the session's checks must not wait for it.
+        let end = Instant::now() + Duration::from_millis(1_500);
+        let mut slowest = Duration::ZERO;
+        while Instant::now() < end {
+            let at = Instant::now();
+            assert!(audio.is_running());
+            let _ = audio.take(usize::MAX);
+            slowest = slowest.max(at.elapsed());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            slowest < Duration::from_millis(100),
+            "the session waited {slowest:?}"
+        );
+    }
+
+    #[test]
+    fn a_late_burst_never_builds_up_a_backlog() {
+        use std::collections::VecDeque;
+        let (mut call, mut late): (VecDeque<f32>, VecDeque<f32>) =
+            (VecDeque::new(), VecDeque::new());
+        for tick in 0..40 {
+            call.extend(std::iter::repeat_n(0.25, 320));
+            if tick == 10 {
+                late.extend(std::iter::repeat_n(0.5, 4_000)); // 250 ms arriving at once
+            }
+            let out = mix_step(&mut [&mut call, &mut late], 320);
+            assert_eq!(
+                out.len(),
+                320,
+                "the clock, not the streams, sets the length"
+            );
+            assert!(
+                late.len() <= 320 + MIX_KEEP,
+                "tick {tick}: backlog {}",
+                late.len()
+            );
+            assert!(call.is_empty());
+        }
     }
 }

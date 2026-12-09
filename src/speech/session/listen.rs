@@ -681,15 +681,16 @@ impl ListenSession {
         self.assembler.configure_system(false);
     }
 
-    /// One frame of the echo gate's reference, padded with silence; None without a reference.
+    /// One frame of the echo gate's reference; None without a reference or a full frame of it,
+    /// so the gate then judges the mix rather than padding that would make the reference late.
+    /// A backlog beyond two frames is dropped from its oldest end, so it never lags the mic.
     fn reference_frame(&mut self) -> Option<Vec<f32>> {
-        if !self.use_reference || self.echo_gate.is_none() {
+        if !self.use_reference || self.echo_gate.is_none() || self.reference.len() < FRAME {
             return None;
         }
-        let take = FRAME.min(self.reference.len());
-        let mut frame: Vec<f32> = self.reference.drain(..take).collect();
-        frame.resize(FRAME, 0.0);
-        Some(frame)
+        let excess = self.reference.len().saturating_sub(2 * FRAME);
+        self.reference.drain(..excess);
+        Some(self.reference.drain(..FRAME).collect())
     }
 
     /// With `reference` (#141), the gate judges the mic against that whole-sink signal and only
