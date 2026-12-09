@@ -72,6 +72,15 @@ pub struct ChatSend {
     /// Daemon-built only (recipes): untrusted meeting data added to this turn's system text.
     #[serde(skip)]
     pub context: Option<String>,
+    /// Daemon-built only (recipes): the builtin recipe this turn runs, e.g. `follow_up_email`.
+    #[serde(skip)]
+    pub recipe: Option<String>,
+}
+
+/// `gmail.draft` (#154): the finished follow-up email turn to save as a Gmail draft.
+#[derive(Debug, Deserialize)]
+pub struct GmailDraft {
+    pub turn: u64,
 }
 
 #[derive(Debug, Deserialize)]

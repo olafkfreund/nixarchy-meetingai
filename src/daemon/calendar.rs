@@ -413,6 +413,112 @@ pub fn attendee_emails(raw_json: &str) -> Vec<String> {
     emails
 }
 
+/// `gog auth list --check` (#154): whether an account with Gmail access is signed in, and every
+/// stored account's address (the owner's own, left out of draft recipients). None when `gog`
+/// cannot be run or answers nonsense.
+pub async fn gmail_accounts(program: &str) -> Option<(bool, Vec<String>)> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(program)
+            .args([
+                "--no-input",
+                "auth",
+                "list",
+                "--json",
+                "--check",
+                "--timeout",
+                "10s",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return Some((false, Vec::new()));
+    }
+    let root: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let accounts = root["accounts"].as_array()?;
+    let ready = accounts.iter().any(|a| {
+        a["valid"].as_bool() == Some(true)
+            && a["services"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|v| v.as_str() == Some("gmail")))
+    });
+    let emails = accounts
+        .iter()
+        .filter_map(|a| a["email"].as_str().map(|e| e.trim().to_lowercase()))
+        .filter(|e| !e.is_empty())
+        .collect();
+    Some((ready, emails))
+}
+
+/// Create a Gmail draft through `gog` (#154). Sending is blocked twice: `--gmail-no-send`, and
+/// only `gmail.drafts.create` is enabled. The body goes on stdin.
+pub async fn create_draft(
+    program: &str,
+    subject: &str,
+    to: &[String],
+    body: &str,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut args: Vec<String> = [
+        "--no-input",
+        "--gmail-no-send",
+        "--enable-commands-exact",
+        "gmail.drafts.create",
+        "gmail",
+        "drafts",
+        "create",
+        "--json",
+        "--subject",
+        subject,
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    if !to.is_empty() {
+        args.push("--to".into());
+        args.push(to.join(","));
+    }
+    args.extend(["--body-file".into(), "-".into()]);
+    let mut child = tokio::process::Command::new(program)
+        .args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "gog is not installed".to_owned())?;
+    let mut stdin = child.stdin.take().ok_or("gog is not installed")?;
+    let body = body.to_owned();
+    let write = async move {
+        let _ = stdin.write_all(body.as_bytes()).await;
+    };
+    let run = async {
+        write.await;
+        child.wait_with_output().await
+    };
+    let output = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .map_err(|_| "Gmail draft not saved: gog did not answer in time".to_owned())?
+        .map_err(|_| "gog is not installed".to_owned())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let first = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("gog failed")
+        .chars()
+        .take(200)
+        .collect::<String>();
+    Err(format!("Gmail draft not saved: {first}"))
+}
+
 /// `calendar.json` (0600) in the daemon's runtime directory, for meeting-mode to use as a confirmer.
 pub fn write(dir: &Path, event: Option<&Event>, now: i64) {
     use std::io::Write;
