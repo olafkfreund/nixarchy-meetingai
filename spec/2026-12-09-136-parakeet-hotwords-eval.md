@@ -14,8 +14,8 @@ A measurement only. The daemon does not change.
 
 - `tools/hotwords/make_audio.sh` builds a test set with `piper-tts`
   (nixpkgs 1.8.0, run through `nix shell`, never added to the package):
-  - about 15 invented names that are easy to mishear (for example "Kiran
-    Rao", "Siobhan Okafor", "Teodor Wnuk"), plus 5 invented product terms;
+  - about 15 invented names that are easy to mishear (for example
+    "Siobhan Okafor", "Teodor Wnuk"), plus 5 invented product terms;
   - 40 meeting-style sentences, each naming one or two of them, in two
     piper voices;
   - written as 16 kHz mono WAV with a reference transcript per file.

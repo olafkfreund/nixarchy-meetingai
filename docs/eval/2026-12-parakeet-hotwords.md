@@ -38,7 +38,9 @@ Measurement for #136: can sherpa-onnx hotwords make the default local engine
 - **Measures:**
   - **name recall:** every mention counts, and a mention is a hit only when
     all its words come out exactly, in order;
-  - **false names:** listed names heard beyond the mentions said;
+  - **false names:** per clip, mentions of a listed name heard beyond the
+    number said. This is clip-level: a name heard in the wrong place
+    within its own sentence is not caught.
   - **other-word errors:** word errors on the non-name words after
     aligning the whole sentence. Substitutions, deletions and insertions
     are counted, except insertions next to a name, because a misheard name
@@ -48,7 +50,7 @@ Measurement for #136: can sherpa-onnx hotwords make the default local engine
   - **real-time factor (RTF):** decode time over audio length, on the clips
     and on 12 pieces of up to 30 s made by joining clips (the daemon's piece
     length).
-- **The command,** in the reported run (load average about 19, from other
+- **The command,** in the reported run (load average about 14, from other
   work):
 
   ```bash
@@ -59,12 +61,12 @@ Measurement for #136: can sherpa-onnx hotwords make the default local engine
 
 ## Result
 
-| Configuration | Name recall | False names | Other-word errors | Transcripts unlike beam 4 | RTF p95 (clips) | RTF p95 (30 s pieces) |
-|---|---|---|---|---|---|---|
-| greedy (today) | 2/156 (1%) | 0 | 4.4% | – | 0.089 | 0.086 |
-| beam 4 | 4/156 (3%) | 0 | 5.2% | – | 0.098 | 0.093 |
-| beam 4 + hotwords 1.5 | 41/156 (26%) | 0 | 5.5% | 67/80 | 0.099 | 0.093 |
-| beam 4 + hotwords 3.0 | 61/156 (39%) | 0 | 6.7% | 78/80 | 0.101 | 0.094 |
+| Configuration | Name recall | False names | Other-word errors | Transcripts unlike beam 4 | RTF p95 (clips) | RTF median (30 s pieces) | RTF p95 (30 s pieces) |
+|---|---|---|---|---|---|---|---|
+| greedy (today) | 2/156 (1%) | 0 | 4.4% | – | 0.091 | 0.086 | 0.088 |
+| beam 4 | 4/156 (3%) | 0 | 5.2% | – | 0.100 | 0.092 | 0.094 |
+| beam 4 + hotwords 1.5 | 41/156 (26%) | 0 | 5.5% | 67/80 | 0.100 | 0.092 | 0.093 |
+| beam 4 + hotwords 3.0 | 61/156 (39%) | 0 | 6.7% | 78/80 | 0.099 | 0.092 | 0.093 |
 
 ```mermaid
 xychart-beta
@@ -74,14 +76,15 @@ bar [1, 3, 26, 39]
 ```
 
 - **Hotwords work** once encoded: recall rises steeply with the score, and
-  no listed name was heard where it was not said.
+  no clip had more mentions of a listed name than were said.
 - **The cost:**
   - other-word errors rise from 4.4% (greedy) to 5.5% at score 1.5, and to
     6.7% at 3.0;
   - at 3.0, 78 of 80 transcripts change, including some ordinary words
     (for example, a product name pulled into a nearby word).
-- **Speed is not an obstacle:** p95 RTF stays under 0.1 at the daemon's
-  30 s piece length, against the 0.3 limit for live use.
+- **Speed is not an obstacle:** at the daemon's 30 s piece length, the
+  median RTF is 0.092 and p95 0.093–0.094 with beam search (0.086 and
+  0.088 greedy), against the 0.3 limit for live use.
 - **Names are hard either way:** these names are invented and unusual.
   Many still come out close but not exact.
 
@@ -107,6 +110,8 @@ bar [1, 3, 26, 39]
 - **Runs:**
   - Two earlier runs did not count: one had an error in the other-word
     scoring, and in one the hotwords failed to encode.
-  - The table is from the third run, after both were fixed.
+  - A third run, after both fixes, gave the same recall and error rates as
+    the table but had no median for the 30 s pieces.
+  - The table is from the fourth run, which added it.
   - Decoding is deterministic, so recall and error rates repeat; RTF varies
     with machine load.

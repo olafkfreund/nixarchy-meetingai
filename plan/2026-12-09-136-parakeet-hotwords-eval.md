@@ -141,6 +141,8 @@ Revert the merge commit.
 - 2: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean
 - 3: `cargo run --release --example hotwords_eval -- --audio $scratch/hotwords --names tools/hotwords/names.txt --model-dir <daemon's Parakeet dir>` → greedy recall 2/156; beam 4 4/156; hotwords 1.5 41/156; hotwords 3.0 61/156; other-word errors 4.4% / 5.2% / 5.5% / 6.7%; p95 RTF on 30 s pieces at most 0.094; 0 encoding errors in stderr
 - 3: docs/eval/2026-12-parakeet-hotwords.md
+- 3: fourth run (after the second review) → the same recall and error rates; 30 s pieces RTF median 0.086 greedy, 0.092 beam and hotwords; 0 encoding errors in stderr
+- 2: an empty --audio directory → Error: "no .wav files in …"
 
 ## Review triage
 - codex-diff r1: 7 findings
@@ -151,3 +153,9 @@ Revert the merge commit.
 - codex-diff r1 F5 speed was measured only on short clips => fixed (also 30 s pieces)
 - codex-diff r1 F6 only the first mention of a name was counted => fixed (every occurrence; tests)
 - codex-diff r1 F7 the report said one run without mentioning the earlier ones => fixed (the report names the runs)
+- codex-diff r2: 5 findings
+- codex-diff r2 F1 [blocker] the replaced real name still appears in the #136 spec's example => fixed (removed from the spec). The same invented example name also appears in earlier specs and plans for #123 and #127, from before this task => rejected: out of this task's scope; it is a common invented example, not a meeting attendee, and is reported to the owner
+- codex-diff r2 F2 the false-name count is per clip, not per position => fixed (the report describes it as clip-level and words the conclusion that way)
+- codex-diff r2 F3 the median RTF on 30 s pieces was missing => fixed (emitted; fourth run; report table)
+- codex-diff r2 F4 the scratch directory could reuse an existing path => fixed (a UUID directory made with create_dir)
+- codex-diff r2 F5 an empty audio directory panicked in percentile => fixed (a clear error, checked)

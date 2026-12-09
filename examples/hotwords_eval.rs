@@ -246,8 +246,9 @@ fn main() -> Result<(), String> {
         .map(str::to_owned)
         .collect();
     let names: Vec<Vec<String>> = name_lines.iter().map(|n| words(n)).collect();
-    let scratch = std::env::temp_dir().join(format!("hotwords-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    // A fresh directory of our own: create_dir fails rather than reuse one that exists.
+    let scratch = std::env::temp_dir().join(format!("hotwords-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&scratch).map_err(|e| e.to_string())?;
     let hotwords = scratch.join("hotwords.txt");
     std::fs::write(
         &hotwords,
@@ -275,16 +276,20 @@ fn main() -> Result<(), String> {
             ))
         })
         .collect::<Result<_, String>>()?;
+    if clips.is_empty() {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return Err(format!("no .wav files in {}", audio.display()));
+    }
     let pieces = live_pieces(&clips);
     println!(
-        "| Configuration | Accepted | Name recall | False names | Other-word errors | Transcripts unlike beam 4 | RTF p95 (clips) | RTF p95 (30 s pieces) |"
+        "| Configuration | Accepted | Name recall | False names | Other-word errors | Transcripts unlike beam 4 | RTF p95 (clips) | RTF median (30 s pieces) | RTF p95 (30 s pieces) |"
     );
-    println!("|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|");
     let mut beam: Option<Vec<String>> = None;
     for setup in &SETUPS {
         let Some(rec) = recognizer(&model, setup, &hotwords, &vocab) else {
             println!("{}", json!({"setup": setup.label, "accepted": false}));
-            println!("| {} | no | | | | | | |", setup.label);
+            println!("| {} | no | | | | | | | |", setup.label);
             continue;
         };
         let mut total = Score::default();
@@ -323,16 +328,20 @@ fn main() -> Result<(), String> {
         }
         let recall = total.names_hit as f64 / total.names_said.max(1) as f64;
         let wer = total.other_errors as f64 / total.other_words.max(1) as f64;
-        let (p95, piece_p95) = (percentile(&rtfs, 0.95), percentile(&piece_rtfs, 0.95));
+        let (p95, piece_median, piece_p95) = (
+            percentile(&rtfs, 0.95),
+            percentile(&piece_rtfs, 0.5),
+            percentile(&piece_rtfs, 0.95),
+        );
         println!(
             "{}",
             json!({"setup": setup.label, "accepted": true, "files": clips.len(), "pieces": pieces.len(),
                    "names_said": total.names_said, "names_hit": total.names_hit,
                    "false_names": total.false_names, "other_word_error_rate": wer,
-                   "differ_from_beam": differ, "rtf_p95_clips": p95, "rtf_p95_pieces": piece_p95})
+                   "differ_from_beam": differ, "rtf_p95_clips": p95, "rtf_median_pieces": piece_median, "rtf_p95_pieces": piece_p95})
         );
         println!(
-            "| {} | yes | {}/{} ({:.0}%) | {} | {:.1}% | {} | {:.3} | {:.3} |",
+            "| {} | yes | {}/{} ({:.0}%) | {} | {:.1}% | {} | {:.3} | {:.3} | {:.3} |",
             setup.label,
             total.names_hit,
             total.names_said,
@@ -341,6 +350,7 @@ fn main() -> Result<(), String> {
             wer * 100.0,
             differ.map_or("–".into(), |n| format!("{n}/{}", clips.len())),
             p95,
+            piece_median,
             piece_p95
         );
     }
