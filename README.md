@@ -200,8 +200,9 @@ series. The best six send their notes and matching lines to your chat
 provider, and the answer cites them: each **Based on** chip opens that
 meeting's notes, or the meeting at the cited line. The card says how many
 meetings it used and which provider answered (with "cloud" when it left
-this machine). Local-only interviews are never included, and nothing is
-saved as a chat.
+this machine). Local-only interviews are never included, an answer drawn
+from interviews keeps the interview limits (no scores or hiring advice),
+and nothing is saved as a chat.
 
 ### Find a meeting from the Omarchy menu
 

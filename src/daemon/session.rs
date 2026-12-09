@@ -209,6 +209,8 @@ const NOTES_BUDGET: usize = 6_000;
 const ASK_TIMEOUT: Duration = Duration::from_secs(90);
 #[cfg(test)]
 const ASK_TIMEOUT: Duration = Duration::from_secs(1);
+/// After the limit, how long a cancelled ask may take to clean up.
+const ASK_CLEANUP: Duration = Duration::from_secs(10);
 
 fn cited_sources(answer: &str, offered: &[(String, Source)]) -> Vec<Source> {
     let bytes = answer.as_bytes();
@@ -6775,7 +6777,7 @@ impl Daemon {
         if words.is_empty() {
             return empty(ask::NO_WORDS);
         }
-        let (config, system, labels, searched, remote) = {
+        let (config, system, labels, searched, remote, interview, said) = {
             let g = self.inner.lock();
             let c = g.db.connection();
             let hidden = candidates::local_only_ids(c).map_err(|e| e.to_string())?;
@@ -6854,13 +6856,31 @@ impl Daemon {
                 return empty(ask::NO_MATCH);
             }
             let (block, labels, searched) = ask::excerpts(&ranked);
+            if searched == 0 {
+                // Nothing fitted the budget: the question alone never goes to the provider.
+                return empty(ask::NO_MATCH);
+            }
+            // Interviews keep their rule here too: no assessment of a candidate (README, Limits).
+            let mut said = Vec::new();
+            let mut interview = false;
+            for (_, source) in labels.iter().filter(|(_, s)| s["kind"] == "notes") {
+                let meeting = source["meeting"].as_str().unwrap_or_default();
+                if candidates::for_meeting(c, meeting)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+                {
+                    interview = true;
+                    said.extend(candidates::said(c, meeting));
+                }
+            }
             let local = self.local_now(&g);
             let config = self
                 .chat_config(&g.settings, local)
                 .ok_or_else(|| no_model(local))?;
             let system = format!(
-                "{}\n\n{block}\n\n{}",
+                "{}{}\n\n{block}\n\n{}",
                 ask::SYSTEM,
+                if interview { ask::INTERVIEW_RULE } else { "" },
                 response_instruction(g.settings.response_length, &g.settings.response_language)
             );
             // The excerpts leave the machine: Cloud stays on while it sends (during a recording).
@@ -6869,27 +6889,33 @@ impl Daemon {
             if remote.is_some() {
                 self.emit_state(&g);
             }
-            (config, system, labels, searched, remote)
+            (config, system, labels, searched, remote, interview, said)
         };
         let cloud = remote.is_some();
-        let (_keep_open, rx) = tokio::sync::watch::channel(false);
         let context = TurnContext {
             system: Some(system),
             images: Vec::new(),
         };
         let history = [Message::user(question)];
-        let client = engine::http_client();
-        let call = engine::stream_chat(&client, &config, &history, &context, Arc::new(rx), |_| {});
-        let outcome = tokio::time::timeout(ASK_TIMEOUT, call).await;
+        let once = |extra: &'static str| {
+            let mut context = context.clone();
+            if !extra.is_empty() {
+                context.system = context.system.map(|s| format!("{s}\n\n{extra}"));
+            }
+            let (config, history) = (config.clone(), history.clone());
+            async move { Self::ask_once(&config, &history, &context).await }
+        };
+        let outcome = if interview {
+            // Held back until the verdict guard has seen it, as an interviewer's answer is.
+            guard::with_retry(&said, once).await
+        } else {
+            once("").await
+        };
         if remote.is_some() {
             drop(remote);
             self.emit_state(&self.inner.lock());
         }
-        let answer = match outcome {
-            Err(_) => return Err(ask::TIMED_OUT.into()),
-            Ok(Err(error)) => return Err(error.to_string()),
-            Ok(Ok(answer)) => answer,
-        };
+        let answer = outcome?;
         let sources = ask::cited(&answer, &labels);
         tracing::info!(
             event = "meetings_ask",
@@ -6902,6 +6928,28 @@ impl Daemon {
             json!({"answer": answer, "sources": sources, "searched": searched,
                   "provider": config.id, "cloud": cloud}),
         )
+    }
+
+    /// One provider call for `meetings_ask`. At the time limit the call is cancelled and given a
+    /// moment to finish, so a provider can run its own cleanup (OpenCode aborts and deletes its
+    /// session) instead of being dropped mid-request.
+    async fn ask_once(
+        config: &ProviderConfig,
+        history: &[Message],
+        context: &TurnContext,
+    ) -> Result<String, String> {
+        let (cancel, rx) = tokio::sync::watch::channel(false);
+        let client = engine::http_client();
+        let call = engine::stream_chat(&client, config, history, context, Arc::new(rx), |_| {});
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => result.map_err(|e| e.to_string()),
+            () = tokio::time::sleep(ASK_TIMEOUT) => {
+                let _ = cancel.send(true);
+                let _ = tokio::time::timeout(ASK_CLEANUP, &mut call).await;
+                Err(ask::TIMED_OUT.into())
+            }
+        }
     }
 
     fn session_delete(&self, id: &str) -> Result<Value, String> {
@@ -10542,9 +10590,30 @@ mod command_tests {
         reply: &str,
         delay: Duration,
     ) -> std::thread::JoinHandle<Vec<u8>> {
+        let (url, handle) = stub_server(marker, reply, delay, false);
+        let id = local_custom(d, "openai", &url).await;
+        d.inner.lock().settings.chat_provider = id;
+        handle
+    }
+
+    /// The stub chat server behind `reply_test_provider`: its URL and the first request with
+    /// `marker`. `sse` answers as a stream (`data:` lines), as streaming providers expect.
+    fn stub_server(
+        marker: &'static str,
+        reply: &str,
+        delay: Duration,
+        sse: bool,
+    ) -> (String, std::thread::JoinHandle<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/test", listener.local_addr().unwrap());
-        let body = json!({"choices":[{"message":{"content": reply}}]}).to_string();
+        let body = if sse {
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content": reply}}]})
+            )
+        } else {
+            json!({"choices":[{"message":{"content": reply}}]}).to_string()
+        };
         let handle = std::thread::spawn(move || {
             loop {
                 let (mut socket, _) = listener.accept().unwrap();
@@ -10586,9 +10655,7 @@ mod command_tests {
                 }
             }
         });
-        let id = local_custom(d, "openai", &url).await;
-        d.inner.lock().settings.chat_provider = id;
-        handle
+        (url, handle)
     }
 
     async fn sent_request(request: std::thread::JoinHandle<Vec<u8>>) -> String {
@@ -10890,6 +10957,111 @@ mod command_tests {
             .unwrap_err();
         assert_eq!(err, ask::TIMED_OUT);
         assert_eq!(d.remote_turns.load(Ordering::Relaxed), 0);
+        // Local-only with only a non-local Ollama: the question's own message, nothing sent.
+        let mut ollama = credentials::Credential::chat("ollama", "");
+        ollama.model = "mock".into();
+        ollama.base_url = "https://192.0.2.1:11434".into(); // TEST-NET: never reached
+        credentials::save(&d.vault, &ollama).unwrap();
+        d.inner.lock().settings.chat_provider = "ollama".into();
+        d.local_only.store(true, Ordering::Relaxed);
+        {
+            let g = d.inner.lock();
+            assert!(
+                d.chat_config(&g.settings, true).is_none(),
+                "precondition: no local model"
+            );
+        }
+        let err = d
+            .handle("meetings.ask", json!({"question": "quasar"}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, no_model(true));
+        d.local_only.store(false, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn a_cloud_ask_holds_cloud_until_it_ends() {
+        let d = daemon();
+        ask_meeting(
+            &d,
+            "Comet sync",
+            "2026-01-01 10:00:00",
+            "comet notes",
+            &["comet line"],
+            None,
+        );
+        // A built-in provider pointed at the stub: classified as leaving the machine.
+        let (url, request) = stub_server("comet", "Per [M1].", Duration::from_millis(600), true);
+        let mut cloud = credentials::Credential::chat("ollama-cloud", "sk-test-not-real");
+        cloud.base_url = url;
+        credentials::save(&d.vault, &cloud).unwrap();
+        d.inner.lock().settings.chat_provider = "ollama-cloud".into();
+        let config = d.chat_config(&d.inner.lock().settings, false).unwrap();
+        assert!(
+            !local_notes_provider(&config),
+            "precondition: a remote provider"
+        );
+        let ask = tokio::spawn({
+            let d = d.clone();
+            async move {
+                d.handle("meetings.ask", json!({"question": "comet"}), None)
+                    .await
+            }
+        });
+        let mut held = false;
+        for _ in 0..50 {
+            if d.remote_turns.load(Ordering::Relaxed) == 1 {
+                held = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(held, "Cloud was never held while the ask ran");
+        let r = ask.await.unwrap().unwrap();
+        sent_request(request).await;
+        assert_eq!(r["cloud"], true);
+        assert_eq!(r["provider"], "ollama-cloud");
+        assert_eq!(d.remote_turns.load(Ordering::Relaxed), 0);
+        // A failure releases it too: the stub is gone, so the next ask fails to connect.
+        let err = d
+            .handle("meetings.ask", json!({"question": "comet"}), None)
+            .await;
+        assert!(err.is_err());
+        assert_eq!(d.remote_turns.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn an_ask_over_interviews_passes_the_verdict_guard() {
+        let d = daemon();
+        let m = ask_meeting(
+            &d,
+            "Kestrel interview",
+            "2026-01-01 10:00:00",
+            "kestrel notes",
+            &["kestrel answer"],
+            None,
+        );
+        {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &m).unwrap();
+        }
+        // The stub serves both tries and returns the retry's request (it carries the reminder).
+        let request = reply_test_provider(
+            &d,
+            "previous answer contained an assessment",
+            "A strong candidate: hire [M1].",
+            Duration::ZERO,
+        )
+        .await;
+        let err = d
+            .handle("meetings.ask", json!({"question": "kestrel"}), None)
+            .await
+            .unwrap_err();
+        let body = sent_request(request).await;
+        assert_eq!(err, guard::WITHHELD);
+        assert!(body.contains("Some excerpts are from interviews"));
     }
 
     #[tokio::test]
