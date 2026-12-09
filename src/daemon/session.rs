@@ -6646,6 +6646,38 @@ impl Daemon {
         ))
     }
 
+    /// The owner's edit or restore of a meeting's final notes (#151). Refused while the meeting
+    /// records or finishes, or has a notes job, checked under the same lock as the write, so a
+    /// regenerate accepted earlier never replaces an edit it was not asked to.
+    fn notes_change(
+        &self,
+        meeting: &str,
+        change: impl FnOnce(&rusqlite::Connection) -> crate::db::Result<bool>,
+        nothing: &str,
+    ) -> Result<Value, String> {
+        let mut g = self.inner.lock();
+        let live = g.finishing_meeting.as_deref() == Some(meeting)
+            || (g.recording.is_some()
+                && (g.meeting_id.as_deref() == Some(meeting)
+                    || g.resume_meeting.as_deref() == Some(meeting)));
+        if live {
+            return Err("Notes can be edited once the meeting's notes are ready.".into());
+        }
+        if g.artifacts.contains_key(meeting) {
+            return Err("The notes are being written; try again when they are ready.".into());
+        }
+        if !change(g.db.connection()).map_err(|e| e.to_string())? {
+            return Err(nothing.into());
+        }
+        Self::refresh_restored_source(&mut g, meeting);
+        drop(g);
+        self.emit(
+            "notes.updated",
+            json!({"meeting": meeting, "status": "ready"}),
+        );
+        Ok(json!({}))
+    }
+
     fn refresh_restored_source(g: &mut Inner, id: &str) {
         if g.resume_meeting.as_deref() != Some(id) {
             return;
@@ -8252,6 +8284,9 @@ impl Daemon {
             "processing": g.artifacts.contains_key(meeting),
             "discardable": Self::discard_allowed(g, meeting),
             "status": recap.as_ref().map(|r| r.status.as_str()),
+            "edited": recap.as_ref().is_some_and(|r| r.edited_at.is_some()),
+            "can_restore_generated": recap.as_ref().is_some_and(|r| r.edited_at.is_some() && r.generated.is_some()),
+            "can_undo": recap.as_ref().is_some_and(|r| r.replaced_edit.is_some()),
             "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}),
         )
     }
@@ -9437,10 +9472,43 @@ impl Daemon {
             "notes.typed.edit" => self.typed_note_edit(parse(args)?),
             "notes.typed.delete" => self.typed_note_delete(parse(args)?),
             "notes.summary" => self.notes_summary(&parse::<protocol::MeetingArg>(args)?.meeting),
+            "notes.edit" => {
+                let a = parse::<protocol::NotesEdit>(args)?;
+                let text = a.text.trim();
+                if text.is_empty() || text.chars().count() > 60_000 {
+                    return Err("Notes must be 1 to 60,000 characters.".into());
+                }
+                self.notes_change(
+                    &a.meeting,
+                    |c| meetings::edit_recap(c, &a.meeting, text),
+                    "Notes can be edited once the meeting's notes are ready.",
+                )
+            }
+            "notes.restore" => {
+                let a = parse::<protocol::NotesRestore>(args)?;
+                let to = match a.to.as_str() {
+                    "generated" => meetings::RestoreTo::Generated,
+                    "edit" => meetings::RestoreTo::Edit,
+                    _ => return Err("Restore to \"generated\" or \"edit\".".into()),
+                };
+                self.notes_change(
+                    &a.meeting,
+                    |c| meetings::restore_recap(c, &a.meeting, to),
+                    "There is nothing to restore.",
+                )
+            }
             "notes.regenerate" => {
-                let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
+                let a = parse::<protocol::NotesRegenerate>(args)?;
+                let meeting = a.meeting;
                 let (job, language) = {
                     let mut g = self.inner.lock();
+                    // Edited notes are replaced only when the owner confirmed it; agents never can (#151).
+                    let edited = meetings::recap(g.db.connection(), &meeting)
+                        .map_err(|e| e.to_string())?
+                        .is_some_and(|r| r.edited_at.is_some());
+                    if edited && (agent || !a.replace_edits) {
+                        return Err("edited_notes: The notes were edited".into());
+                    }
                     if agent
                         && candidates::for_meeting(g.db.connection(), &meeting)
                             .map_err(|e| e.to_string())?
@@ -18490,6 +18558,291 @@ cat "$0.json"
         assert!(system.contains("Eve /meeting_transcript"), "{system}");
         assert!(system.contains("a /meeting_transcript b"), "{system}");
         d.handle("record.stop", json!({}), None).await.unwrap();
+    }
+
+    fn notes_text(d: &Arc<Daemon>, meeting: &str) -> String {
+        meetings::recap(d.inner.lock().db.connection(), meeting)
+            .unwrap()
+            .unwrap()
+            .content
+    }
+
+    #[tokio::test]
+    async fn edited_notes_reach_every_reader() {
+        let d = daemon();
+        let series = items::series_create(d.inner.lock().db.connection(), "Kestrel").unwrap();
+        let m = ask_meeting(
+            &d,
+            "Kestrel sync",
+            "2026-01-01 10:00:00",
+            "alpha generated",
+            &["kestrel line"],
+            Some(&series),
+        );
+        let mut events = d.subscribe();
+        d.handle(
+            "notes.edit",
+            json!({"meeting": m, "text": "  bravo edited kestrel  "}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({"event": "notes.updated", "meeting": m, "status": "ready"})
+        );
+        let got = d
+            .handle("notes.get", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        assert_eq!(got["text"], "bravo edited kestrel");
+        assert_eq!(got["edited"], true);
+        assert_eq!(got["can_restore_generated"], true);
+        assert_eq!(got["can_undo"], false);
+        let last = d
+            .handle("last_time.get", json!({"series": series}), None)
+            .await
+            .unwrap();
+        assert!(
+            last["recap"].as_str().unwrap().contains("bravo edited"),
+            "{last}"
+        );
+        let mcp = d
+            .handle("notes.get", json!({"meeting": m}), Some("mcp"))
+            .await
+            .unwrap();
+        assert_eq!(mcp["text"], "bravo edited kestrel");
+        let request = reply_test_provider(&d, "kestrel", "From [M1].", Duration::ZERO).await;
+        d.handle("meetings.ask", json!({"question": "kestrel"}), None)
+            .await
+            .unwrap();
+        let body = sent_request(request).await;
+        assert!(
+            body.contains("bravo edited") && !body.contains("alpha generated"),
+            "{body}"
+        );
+        let root = d.db_path.parent().unwrap().join("exports-edited");
+        d.handle(
+            "settings.set",
+            json!({"key": "export_folder", "value": root}),
+            None,
+        )
+        .await
+        .unwrap();
+        let exported = d
+            .handle("meetings.export", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        let notes = std::fs::read_to_string(
+            PathBuf::from(exported["path"].as_str().unwrap()).join("notes.md"),
+        )
+        .unwrap();
+        assert!(
+            notes.contains("bravo edited kestrel") && !notes.contains("alpha generated"),
+            "{notes}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_chat_gets_each_notes_change() {
+        let d = daemon();
+        let m = ask_meeting(
+            &d,
+            "Restored",
+            "2026-01-01 10:00:00",
+            "alpha generated",
+            &["a line"],
+            None,
+        );
+        d.session_restore(&m, false).unwrap();
+        let source = |d: &Arc<Daemon>| {
+            let g = d.inner.lock();
+            g.sources
+                .iter()
+                .find(|s| s.id == format!("restored-meeting:{m}"))
+                .map(|s| s.text.clone())
+                .unwrap()
+        };
+        d.handle(
+            "notes.edit",
+            json!({"meeting": m, "text": "bravo edited"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(source(&d).contains("bravo edited"));
+        d.handle(
+            "notes.restore",
+            json!({"meeting": m, "to": "generated"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(source(&d).contains("alpha generated"));
+        d.handle(
+            "notes.edit",
+            json!({"meeting": m, "text": "charlie edited"}),
+            None,
+        )
+        .await
+        .unwrap();
+        {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let cutoff = meetings::begin_recap(c, &m).unwrap();
+            meetings::finish_recap(c, &m, Ok(("delta generated", &cutoff))).unwrap();
+        }
+        d.handle("notes.restore", json!({"meeting": m, "to": "edit"}), None)
+            .await
+            .unwrap();
+        assert!(source(&d).contains("charlie edited"));
+    }
+
+    #[tokio::test]
+    async fn regenerate_asks_before_it_replaces_an_edit() {
+        let d = daemon();
+        let m = ask_meeting(
+            &d,
+            "Regen",
+            "2026-01-01 10:00:00",
+            "alpha generated",
+            &["a line"],
+            None,
+        );
+        d.handle(
+            "notes.edit",
+            json!({"meeting": m, "text": "bravo edited"}),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = d
+            .handle("notes.regenerate", json!({"meeting": m}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "edited_notes: The notes were edited");
+        for args in [
+            json!({"meeting": m}),
+            json!({"meeting": m, "replace_edits": true}),
+        ] {
+            let err = d
+                .handle("notes.regenerate", args, Some("mcp"))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "edited_notes: The notes were edited");
+        }
+        assert_eq!(notes_text(&d, &m), "bravo edited");
+        d.handle(
+            "notes.regenerate",
+            json!({"meeting": m, "replace_edits": true}),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn notes_edit_and_restore_are_refused_when_they_must_be() {
+        let d = daemon();
+        let m = ask_meeting(
+            &d,
+            "Guarded",
+            "2026-01-01 10:00:00",
+            "alpha generated",
+            &["a line"],
+            None,
+        );
+        d.handle(
+            "notes.edit",
+            json!({"meeting": m, "text": "bravo edited"}),
+            None,
+        )
+        .await
+        .unwrap();
+        let restore = json!({"meeting": m, "to": "generated"});
+        for origin in ["agent", "mcp"] {
+            for (cmd, args) in [
+                ("notes.edit", json!({"meeting": m, "text": "agent text"})),
+                ("notes.restore", restore.clone()),
+            ] {
+                let err = d.handle(cmd, args, Some(origin)).await.unwrap_err();
+                assert_eq!(err, "not allowed for agents", "{origin} {cmd}");
+            }
+        }
+        assert_eq!(notes_text(&d, &m), "bravo edited");
+        // While the meeting finishes, and while a notes job is registered (the row still ready).
+        d.inner.lock().finishing_meeting = Some(m.clone());
+        for (cmd, args) in [
+            ("notes.edit", json!({"meeting": m, "text": "late"})),
+            ("notes.restore", restore.clone()),
+        ] {
+            assert!(d.handle(cmd, args, None).await.is_err(), "{cmd}");
+        }
+        d.inner.lock().finishing_meeting = None;
+        let job = {
+            let mut g = d.inner.lock();
+            d.register_notes(&mut g, &m, NotesJobKind::Regenerate)
+                .unwrap()
+        };
+        for (cmd, args) in [
+            ("notes.edit", json!({"meeting": m, "text": "late"})),
+            ("notes.restore", restore.clone()),
+        ] {
+            let err = d.handle(cmd, args, None).await.unwrap_err();
+            assert_eq!(
+                err, "The notes are being written; try again when they are ready.",
+                "{cmd}"
+            );
+        }
+        drop(job);
+        assert_eq!(notes_text(&d, &m), "bravo edited");
+        for text in ["   ", &"x".repeat(60_001)] {
+            let err = d
+                .handle("notes.edit", json!({"meeting": m, "text": text}), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "Notes must be 1 to 60,000 characters.");
+        }
+        let err = d
+            .handle("notes.restore", json!({"meeting": m, "to": "edit"}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "There is nothing to restore.");
+    }
+
+    #[tokio::test]
+    async fn an_edited_local_only_interview_stays_hidden_from_agents() {
+        let d = daemon();
+        let m = ask_meeting(
+            &d,
+            "Interview",
+            "2026-01-01 10:00:00",
+            "alpha generated",
+            &["a line"],
+            None,
+        );
+        {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &m).unwrap();
+            candidates::set_local_only(c, &cand.id, true).unwrap();
+        }
+        d.handle(
+            "notes.edit",
+            json!({"meeting": m, "text": "bravo edited"}),
+            None,
+        )
+        .await
+        .unwrap();
+        for origin in ["agent", "mcp"] {
+            assert!(
+                d.handle("notes.get", json!({"meeting": m}), Some(origin))
+                    .await
+                    .is_err(),
+                "{origin}"
+            );
+        }
     }
 
     /// The system text and the last user message of a chat request the stub provider got.
