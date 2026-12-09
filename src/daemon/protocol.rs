@@ -284,6 +284,14 @@ pub struct NotesEdit {
     pub text: String,
 }
 
+/// `meetings.retranscribe {meeting, engine?, language?}` (#131).
+#[derive(Debug, Deserialize)]
+pub struct Retranscribe {
+    pub meeting: String,
+    pub engine: Option<String>,
+    pub language: Option<String>,
+}
+
 /// `audio.delete {meeting}`: delete a meeting's kept audio (#131).
 #[derive(Debug, Deserialize)]
 pub struct AudioDelete {

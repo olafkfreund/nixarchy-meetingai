@@ -363,6 +363,13 @@ settings keys stay, ignored.
 - 3: Turning `keep_audio` off deletes all kept audio, so "a stretch with keeping off" can only show up as a meeting that already has lines but no audio. The test covers that case: lines recorded with keeping off, then a kept resume, gives incomplete audio.
 - 3: The local-only tests call `open_audio_writer` directly, as `record.start` does, because starting a local-only interview needs a loopback speech engine that tests do not have. Pause is not tested here: paused audio is dropped before `SessionEvent::Audio`, upstream of the tap. Stream termination ends in the same `finish_recording` teardown as a normal stop, and the stop test covers it.
 - 3: The sweep deletes everything while `keep_audio` is off, so Nix forcing it off purges at the first run. The task starts in `run` after the Nix settings are applied.
+- 4: `meetings.retranscribe` replies at once with `{total}` and runs in a task. The task sends `retranscribe.progress`, then `transcript.replaced`, then the regenerate's usual events, and ends with `retranscribe.done {meeting, error?, notice?}`. It does not answer the command itself: a long meeting would outlast a socket reply.
+- 4: Refused while any recording runs ("Stop recording first."), not only that meeting's: the live engine and re-transcription share Parakeet's single decoder.
+- 4: A gap between chunks (a resume) closes the open utterances and restarts the splitter's clock at the next chunk's offset, so lines keep meeting time.
+- 4: `write_meeting_artifacts` now returns whether the notes were written; a failed regenerate keeps the old recap, so its status would not show the failure.
+- 4: When the re-transcribed meeting is the session's current meeting, it is restored again afterwards so the overlay shows the new lines.
+- 4: `notes.get` gains `audio: {kept, complete, expires_at, retranscribing}`. The plan placed it under "What the shell sees"; it lands with this step.
+- 4: Tests use a per-daemon recogniser hook instead of the process-global fake Parakeet decoder, so holding the engine open cannot race the decoder tests.
 
 ## Evidence
 
@@ -374,6 +381,9 @@ settings keys stay, ignored.
 - 3 red: `cargo test --lib -- local_only_or_keeping` without the revocation in `set_candidate` → FAILED (the writer was still open after the transition)
 - 3 red: `cargo test --lib -- the_sweep_runs` with the first sweep after the interval instead of at start → FAILED (expired audio survived the start)
 - 3: `timeout 1800 nix develop -c cargo test` → lib 773 passed; the known load flake `database_daemon_lock_is_exclusive_until_released` failed at load 42 and passed alone; all integration suites ok; clippy clean
+- 4: `timeout 900 nix develop -c cargo test --lib -- retranscribe a_failing_engine a_notes_failure while_it_runs replace_lines keep_audio_ audio_delete` → 9 passed (real times and channels with overlapping speech, two recording sessions, a late bookmark moved to the nearest line, edits cleared, notes from the new lines and items.updated, progress 1/2 and 2/2; a failing engine and no speech change nothing; a notes failure keeps the new lines and says so; while running: a second run, audio.delete, delete and resume refused; refusals for agents, mcp, no audio, incomplete audio, an interview and a recording; notes.get audio info)
+- 4 red: `cargo test --lib -- a_failure_inside_replace_lines` with `replace_lines` run outside a transaction → FAILED (the lines were gone after the injected failure)
+- 4: `timeout 1800 nix develop -c cargo test` → lib 779 passed; the known load flakes `database_daemon_lock_is_exclusive_until_released` and `refresh_failure_preserves_the_saved_row` failed at load 52 and passed alone; integration suites ok; clippy clean
 
 ## Review triage
 

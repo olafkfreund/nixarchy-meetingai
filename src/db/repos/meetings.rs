@@ -630,6 +630,61 @@ pub fn edit_line(c: &Connection, id: &str, text: &str) -> Result<Option<EditedLi
     .optional()?)
 }
 /// Bookmark or unbookmark a line; false when the line does not exist.
+/// A recognised line for [`replace_lines`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewLine {
+    pub who: &'static str,
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fail `replace_lines` after its delete, to prove the transaction (tests only).
+    pub static FAIL_AFTER_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Replace a meeting's transcript in one transaction (#131). Each bookmark moves to the new
+/// line whose start is nearest its old line's start. Any failure leaves the old lines and
+/// bookmarks as they were.
+pub fn replace_lines(c: &Connection, meeting: &str, lines: &[NewLine]) -> Result<()> {
+    let tx = c.unchecked_transaction()?;
+    let marked: Vec<f64> = tx
+        .prepare(
+            "SELECT l.start_time FROM line_bookmarks b JOIN meeting_lines l ON l.id=b.line_id
+             WHERE b.meeting_id=?1",
+        )?
+        .query_map([meeting], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute("DELETE FROM line_bookmarks WHERE meeting_id=?1", [meeting])?;
+    tx.execute("DELETE FROM meeting_lines WHERE meeting_id=?1", [meeting])?;
+    #[cfg(test)]
+    if FAIL_AFTER_DELETE.with(std::cell::Cell::get) {
+        return Err(rusqlite::Error::InvalidQuery.into());
+    }
+    let mut placed = Vec::with_capacity(lines.len());
+    for line in lines {
+        let id = add_line(
+            &tx, meeting, line.who, None, &line.text, line.start, line.end,
+        )?;
+        placed.push((id, line.start));
+    }
+    for at in marked {
+        if let Some((id, _)) = placed
+            .iter()
+            .min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()))
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO line_bookmarks(line_id,meeting_id) VALUES(?1,?2)",
+                params![id, meeting],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn set_bookmark(c: &Connection, line: &str, on: bool) -> Result<bool> {
     let found = if on {
         c.execute(
@@ -830,6 +885,62 @@ pub fn format_duration(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn new_line(who: &'static str, text: &str, start: f64) -> NewLine {
+        NewLine {
+            who,
+            text: text.to_owned(),
+            start,
+            end: start + 1.0,
+        }
+    }
+
+    #[test]
+    fn replace_lines_swaps_the_transcript_and_moves_bookmarks_to_the_nearest_new_line() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "Retake", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let other = start(c, "Other", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let early = add_line(c, &m, "me", None, "early", 1.0, 2.0).unwrap();
+        let late = add_line(c, &m, "them", None, "late", 600.0, 601.0).unwrap();
+        let kept = add_line(c, &other, "me", None, "untouched", 1.0, 2.0).unwrap();
+        edit_line(c, &early, "early, edited").unwrap();
+        set_bookmark(c, &late, true).unwrap();
+        set_bookmark(c, &kept, true).unwrap();
+        replace_lines(
+            c,
+            &m,
+            &[
+                new_line("me", "hello", 0.5),
+                new_line("them", "overlapping", 0.8),
+                new_line("them", "near the end", 590.0),
+            ],
+        )
+        .unwrap();
+        let now = lines(c, &m).unwrap();
+        let texts: Vec<&str> = now.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["hello", "overlapping", "near the end"]);
+        assert!(now.iter().all(|l| !l.edited));
+        let marks = bookmarks(c, &m).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].text, "near the end");
+        assert_eq!(bookmarks(c, &other).unwrap()[0].id, kept);
+    }
+
+    #[test]
+    fn a_failure_inside_replace_lines_leaves_lines_and_bookmarks() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "Retake", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let line = add_line(c, &m, "me", None, "original", 1.0, 2.0).unwrap();
+        set_bookmark(c, &line, true).unwrap();
+        FAIL_AFTER_DELETE.with(|f| f.set(true));
+        let failed = replace_lines(c, &m, &[new_line("me", "new", 0.0)]);
+        FAIL_AFTER_DELETE.with(|f| f.set(false));
+        assert!(failed.is_err());
+        assert_eq!(lines(c, &m).unwrap()[0].id, line);
+        assert_eq!(bookmarks(c, &m).unwrap()[0].id, line);
+    }
 
     #[test]
     fn series_candidates_filter_mode_candidate_series_and_start() {

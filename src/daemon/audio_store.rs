@@ -165,6 +165,13 @@ impl AudioStore {
         Ok(paths.into_iter().map(|(_, p)| p).collect())
     }
 
+    /// How many chunks the meeting's audio has.
+    pub fn chunk_count(&self, meeting: &str) -> usize {
+        self.meeting_dir(meeting, false)
+            .and_then(|dir| self.chunk_paths_in(&dir))
+            .map_or(0, |p| p.len())
+    }
+
     /// Whether any audio is kept for the meeting.
     pub fn has(&self, meeting: &str) -> bool {
         self.meeting_dir(meeting, false)
