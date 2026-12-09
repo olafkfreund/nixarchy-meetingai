@@ -1,6 +1,7 @@
 //! The headless daemon: orchestration of capture, speech, chat and notes,
 //! driven over a unix socket by the Quickshell plugin and `ctl`.
 
+pub mod ask;
 pub mod calendar;
 pub mod callstate;
 pub mod nix_settings;
