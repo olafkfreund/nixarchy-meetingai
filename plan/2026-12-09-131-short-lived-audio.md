@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 131
 spec: spec/2026-12-09-131-short-lived-audio.md
 tiers:
