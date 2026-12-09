@@ -550,6 +550,8 @@ struct Inner {
     pause_gen: u64,
     /// `record.tap` copy of the audio the transcriber receives.
     tap: Option<super::tap::Tap>,
+    /// This recording's kept audio (#131), while `keep_audio` is on and it is not local-only.
+    audio_writer: Option<super::audio_store::Writer>,
     /// Last 30 s of microphone audio; time 0 is the start of the current recording.
     ring: MicRing,
     transcript: Vec<Entry>,
@@ -620,6 +622,8 @@ pub struct Daemon {
     db_path: PathBuf,
     vault: Vault,
     capture: bool,
+    /// Kept meeting audio (#131); None when its folder or key could not be opened.
+    audio: Option<Arc<super::audio_store::AudioStore>>,
     tx: broadcast::Sender<Value>,
     pub shutdown: Notify,
     /// Bumped by Cancel and a session reset: a `chat.send` still preparing (screenshot delay) drops out.
@@ -1614,10 +1618,15 @@ impl Daemon {
             .flatten()
             .map(|p| p.id);
         let (tx, _) = broadcast::channel(1024);
+        let audio = super::audio_store::AudioStore::open(&options.vault_dir)
+            .map(Arc::new)
+            .map_err(|e| tracing::warn!(event = "audio_store_unavailable", error = %e))
+            .ok();
         Ok(Arc::new(Self {
             db_path: options.db_path,
             vault,
             capture: options.capture,
+            audio,
             tx,
             shutdown: Notify::new(),
             send_epoch: AtomicU64::new(0),
@@ -1699,6 +1708,7 @@ impl Daemon {
                 speaker_offset: 0,
                 last_elapsed: 0.0,
                 tap: None,
+                audio_writer: None,
                 ring: MicRing::new(VOICE_RING_SECONDS, audio::SAMPLE_RATE),
                 transcript: Vec::new(),
                 cite: Vec::new(),
@@ -1786,6 +1796,7 @@ impl Daemon {
             "handoff_pending": g.handoff.as_ref().is_some_and(|h| (g.recording.is_some() || g.finishing_meeting.is_some()) && h.at.elapsed() < Duration::from_secs(120)),
             "since": g.recording.as_ref().map_or(0, |r| r.since_ms),
             "paused": Self::paused(g),
+            "audio_kept": g.audio_writer.is_some(),
             "cloud": self.cloud(g),
             "paused_ms": g.recording.as_ref().map_or(0, |r| r.paused.as_millis() as u64),
             "paused_at": g.recording.as_ref().and_then(|r| r.paused_at).map_or(0, |p| p.1),
@@ -4915,6 +4926,7 @@ impl Daemon {
                         }
                     }
                     g.meeting_id = Some(id.clone());
+                    self.open_audio_writer(g, &id);
                     Self::adopt_call(g, false);
                     self.update_call_end(g);
                     let resumed = g.resume_meeting.as_deref() == Some(id.as_str());
@@ -5110,6 +5122,7 @@ impl Daemon {
                     SessionEvent::Audio(mut samples) => {
                         self.route_audio(&mut samples);
                         self.tap_audio(&samples);
+                        self.keep_audio(&samples);
                         let now = Instant::now();
                         {
                             let mut g = self.inner.lock();
@@ -5232,6 +5245,163 @@ impl Daemon {
         }
     }
 
+    /// Start keeping this recording's audio (#131) when the setting is on and the meeting is
+    /// not local-only. Audio that will not cover the whole meeting is marked incomplete: a
+    /// meeting that already has lines but no audio, or a stretch recorded without keeping.
+    fn open_audio_writer(&self, g: &mut Inner, meeting: &str) {
+        if let Some(old) = g.audio_writer.take()
+            && let Err(e) = old.finish()
+        {
+            tracing::warn!(event = "audio_keep_failed", error = %e);
+        }
+        let Some(store) = &self.audio else {
+            return;
+        };
+        let kept = store.has(meeting);
+        if !g.settings.keep_audio || self.local_now(g) {
+            if kept && store.mark_incomplete(meeting).is_err() {
+                tracing::warn!(event = "audio_keep_failed", reason = "mark incomplete");
+            }
+            return;
+        }
+        let earlier = meetings::has_lines(g.db.connection(), meeting).unwrap_or(true);
+        let opened = if earlier && !kept {
+            store.mark_incomplete(meeting)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| store.writer(meeting, g.meeting_offset));
+        match opened {
+            Ok(writer) => g.audio_writer = Some(writer),
+            Err(e) => tracing::warn!(event = "audio_keep_failed", error = %e),
+        }
+    }
+
+    fn keep_audio(&self, samples: &[f32]) {
+        let mut g = self.inner.lock();
+        if g.audio_writer.is_none() {
+            return;
+        }
+        // The transitions revoke at once; this is the second line.
+        if self.local_now(&g) {
+            if let Some(writer) = g.audio_writer.take() {
+                let meeting = writer.meeting().to_owned();
+                drop(writer);
+                self.delete_audio(&meeting);
+            }
+            return;
+        }
+        if let Some(writer) = g.audio_writer.as_mut()
+            && let Err(e) = writer.push(samples)
+        {
+            tracing::warn!(event = "audio_keep_failed", error = %e);
+            let meeting = writer.meeting().to_owned();
+            g.audio_writer = None;
+            if let Some(store) = &self.audio {
+                let _ = store.mark_incomplete(&meeting);
+            }
+        }
+    }
+
+    /// Write the short last chunk after the recording drained.
+    fn finish_audio(&self, g: &mut Inner) {
+        if let Some(writer) = g.audio_writer.take()
+            && let Err(e) = writer.finish()
+        {
+            tracing::warn!(event = "audio_keep_failed", error = %e);
+        }
+    }
+
+    /// Stop keeping `meeting`'s audio and delete what was kept. A failed delete is logged;
+    /// the sweep removes audio of meetings that no longer exist.
+    fn drop_audio(&self, g: &mut Inner, meeting: &str) {
+        if g.audio_writer
+            .as_ref()
+            .is_some_and(|w| w.meeting() == meeting)
+        {
+            g.audio_writer = None;
+        }
+        self.delete_audio(meeting);
+    }
+
+    fn delete_audio(&self, meeting: &str) {
+        if let Some(store) = &self.audio
+            && let Err(e) = store.delete(meeting)
+        {
+            tracing::warn!(event = "audio_delete_failed", error = %e);
+        }
+    }
+
+    /// `keep_audio` is off: stop keeping and delete every meeting's audio.
+    fn drop_all_audio(&self, g: &mut Inner) {
+        g.audio_writer = None;
+        if let Some(store) = &self.audio
+            && let Err(e) = store.delete_all()
+        {
+            tracing::warn!(event = "audio_delete_failed", error = %e);
+        }
+    }
+
+    /// Delete audio past its keep time, and audio of meetings that no longer exist (#131).
+    fn sweep_audio(&self) {
+        let Some(store) = &self.audio else {
+            return;
+        };
+        let g = self.inner.lock();
+        if !g.settings.keep_audio {
+            drop(g);
+            if let Err(e) = store.delete_all() {
+                tracing::warn!(event = "audio_delete_failed", error = %e);
+            }
+            return;
+        }
+        let live: std::collections::HashSet<String> = [
+            g.meeting_id.as_deref(),
+            g.finishing_meeting.as_deref(),
+            g.audio_writer.as_ref().map(|w| w.meeting()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+        let keep = Duration::from_secs(u64::from(g.settings.audio_keep_hours) * 3600);
+        let c = g.db.connection();
+        let swept = store.sweep(std::time::SystemTime::now(), keep, &live, |m| {
+            match meetings::ended_unix(c, m) {
+                Ok(None) => None,
+                Ok(Some(end)) => Some(
+                    end.and_then(|s| u64::try_from(s).ok())
+                        .map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s)),
+                ),
+                // Unreadable: keep it until the next sweep.
+                Err(_) => Some(Some(std::time::SystemTime::now())),
+            }
+        });
+        match swept {
+            Ok(gone) if !gone.is_empty() => {
+                tracing::info!(event = "audio_swept", meetings = gone.len());
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(event = "audio_delete_failed", error = %e),
+        }
+    }
+
+    /// At start-up and then every `every`: the kept-audio sweep. With `keep_audio` off (a Nix
+    /// setting forced it off, say), the first run deletes everything kept.
+    pub fn spawn_audio_sweep(self: &Arc<Self>, every: Duration) {
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(daemon) = me.upgrade() else {
+                    return;
+                };
+                daemon.sweep_audio();
+                drop(daemon);
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+
     fn tap_audio(&self, samples: &[f32]) {
         let mut g = self.inner.lock();
         // Local-only can begin mid-tap (interview start, candidate switch): close it at once.
@@ -5317,6 +5487,7 @@ impl Daemon {
             if let Some(tap) = g.tap.take() {
                 tap.finish();
             }
+            self.finish_audio(&mut g);
             if let Some(r) = &g.recording {
                 g.last_elapsed = g.meeting_offset + r.active().as_secs_f64();
             }
@@ -7078,6 +7249,7 @@ impl Daemon {
         }
         conversations::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         meetings::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
+        self.drop_audio(g, id);
         Ok(json!({}))
     }
 
@@ -7327,6 +7499,9 @@ impl Daemon {
             self.emit("notice", json!({"text": "Speech engine and language changes apply at the next recording start."}));
         }
         self.auto_stop_disallowed(g); // a mode change can take consent away
+        if !g.settings.keep_audio {
+            self.drop_all_audio(g);
+        }
         if g.settings.inactivity_stop_minutes == 0 {
             self.clear_inactivity(g, "off");
         }
@@ -7890,6 +8065,15 @@ impl Daemon {
         g.candidate = id;
         self.local_only.store(local, Ordering::Relaxed);
         if local {
+            // Nothing of a local-only meeting is kept: revoke now and delete what was kept.
+            let kept = [
+                g.audio_writer.as_ref().map(|w| w.meeting().to_owned()),
+                g.meeting_id.clone(),
+                g.finishing_meeting.clone(),
+            ];
+            for meeting in kept.into_iter().flatten() {
+                self.drop_audio(g, &meeting);
+            }
             self.autoshots_epoch.fetch_add(1, Ordering::AcqRel);
             let was_on = g.autoshots.as_ref().is_some_and(|a| !a.at_limit);
             g.autoshots = None;
@@ -8129,6 +8313,9 @@ impl Daemon {
     ) -> Result<Value, String> {
         let id = &candidate.id;
         candidates::delete_all(g.db.connection(), id).map_err(|e| e.to_string())?;
+        if let Some(meeting) = &candidate.meeting_id {
+            self.drop_audio(g, meeting);
+        }
         // The session may hold the interview's sources and chat (or its question bank in prompts).
         if g.candidate.as_deref() == Some(id)
             || (candidate.meeting_id.is_some() && g.resume_meeting == candidate.meeting_id)
@@ -9243,8 +9430,10 @@ impl Daemon {
                 self.elig_gen.fetch_add(1, Ordering::AcqRel);
                 let row = candidates::get(c, &a.id).map_err(|e| e.to_string())?;
                 if a.on
-                    && let Some(meeting) = row.as_ref().and_then(|r| r.meeting_id.as_deref())
+                    && let Some(meeting) = row.as_ref().and_then(|r| r.meeting_id.clone())
                 {
+                    self.drop_audio(&mut g, &meeting);
+                    let meeting = meeting.as_str();
                     if let Some(NotesArtifact {
                         local: known @ Some(_),
                         ..
@@ -9487,6 +9676,19 @@ impl Daemon {
                     |c| meetings::edit_recap(c, &a.meeting, text),
                     "Notes can be edited once the meeting's notes are ready.",
                 )
+            }
+            "audio.delete" => {
+                let a = parse::<protocol::AudioDelete>(args)?;
+                let mut g = self.inner.lock();
+                let live = g
+                    .audio_writer
+                    .as_ref()
+                    .is_some_and(|w| w.meeting() == a.meeting);
+                self.drop_audio(&mut g, &a.meeting);
+                if live {
+                    self.emit_state(&g);
+                }
+                Ok(json!({}))
             }
             "notes.restore" => {
                 let a = parse::<protocol::NotesRestore>(args)?;
@@ -14850,6 +15052,341 @@ cat "$0.json"
             normalize("  Infra\u{ad}\n structure   ROCKS "),
             "infrastructure rocks"
         );
+    }
+
+    // ----- kept audio (#131) ---------------------------------------------
+
+    /// One second of interleaved stereo audio at a constant level.
+    fn second_of(level: f32) -> Vec<f32> {
+        vec![level; crate::audio::SAMPLE_RATE as usize * 2]
+    }
+
+    fn kept_chunks(d: &Daemon, m: &str) -> Vec<super::super::audio_store::Chunk> {
+        let store = d.audio.as_ref().unwrap();
+        store
+            .chunks(m)
+            .map(|it| it.collect::<std::io::Result<Vec<_>>>().unwrap())
+            .unwrap_or_default()
+    }
+
+    async fn stop_and_settle(d: &Arc<Daemon>) {
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        for _ in 0..400 {
+            let settled = {
+                let g = d.inner.lock();
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
+            };
+            if settled {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the recording did not settle");
+    }
+
+    async fn keeping(d: &Arc<Daemon>, on: bool) {
+        d.handle(
+            "settings.set",
+            json!({"key": "keep_audio", "value": on}),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn put_audio(d: &Daemon, m: &str) {
+        let store = d.audio.as_ref().unwrap();
+        let mut writer = store.writer(m, 0.0).unwrap();
+        writer.push(&second_of(0.25)).unwrap();
+        writer.finish().unwrap();
+        assert!(store.has(m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keep_audio_writes_minute_chunks_and_the_short_last_one_after_the_drain() {
+        let d = daemon();
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["audio_kept"], true, "{state}");
+        for _ in 0..61 {
+            d.keep_audio(&second_of(0.25));
+        }
+        assert_eq!(
+            kept_chunks(&d, &m).len(),
+            1,
+            "the first minute is written as it fills"
+        );
+        stop_and_settle(&d).await;
+        let chunks = kept_chunks(&d, &m);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].offset, 0.0);
+        assert_eq!(chunks[1].offset, 60.0);
+        assert_eq!(
+            chunks[1].samples.len(),
+            crate::audio::SAMPLE_RATE as usize * 2
+        );
+        assert!((chunks[1].samples[0] - 0.25).abs() < 1e-3);
+        assert!(d.audio.as_ref().unwrap().complete(&m));
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["audio_kept"], false, "{state}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_kept_with_the_setting_off_or_for_a_local_only_session() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let off = d.inner.lock().meeting_id.clone().unwrap();
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        assert!(!d.audio.as_ref().unwrap().has(&off));
+
+        // A local-only session (recording one needs a loopback engine, so open the writer as
+        // record.start does).
+        keeping(&d, true).await;
+        let local = short_meeting(&d).await;
+        d.local_only.store(true, Ordering::Relaxed);
+        {
+            let mut g = d.inner.lock();
+            d.open_audio_writer(&mut g, &local);
+            assert!(g.audio_writer.is_none());
+        }
+        assert!(!d.audio.as_ref().unwrap().has(&local));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_only_or_keeping_off_mid_recording_deletes_at_once_and_a_restart_keeps_nothing() {
+        let d = daemon();
+        // Local-only turning on: the session switches to a local-only candidate.
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        for _ in 0..61 {
+            d.keep_audio(&second_of(0.25));
+        }
+        assert!(d.audio.as_ref().unwrap().has(&m));
+        let candidate = {
+            let g = d.inner.lock();
+            let c = candidates::create(g.db.connection(), "Candidate A").unwrap();
+            candidates::set_local_only(g.db.connection(), &c.id, true).unwrap();
+            c.id
+        };
+        {
+            let mut g = d.inner.lock();
+            d.set_candidate(&mut g, Some(candidate));
+            // No further frame: the transition itself revoked and deleted.
+            assert!(g.audio_writer.is_none());
+        }
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+        stop_and_settle(&d).await;
+        {
+            // A restart while local-only keeps nothing (opened as record.start does).
+            let mut g = d.inner.lock();
+            d.open_audio_writer(&mut g, &m);
+            assert!(g.audio_writer.is_none(), "a resume keeps nothing");
+        }
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+
+        // Keeping turned off.
+        let d = daemon();
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        for _ in 0..61 {
+            d.keep_audio(&second_of(0.25));
+        }
+        let other = {
+            let g = d.inner.lock();
+            meetings::start(
+                g.db.connection(),
+                "Other",
+                "",
+                "en",
+                None,
+                Default::default(),
+            )
+            .unwrap()
+        };
+        put_audio(&d, &other);
+        keeping(&d, false).await;
+        assert!(d.inner.lock().audio_writer.is_none());
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+        assert!(!d.audio.as_ref().unwrap().has(&other));
+        stop_and_settle(&d).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_appends_and_a_stretch_without_keeping_marks_the_audio_incomplete() {
+        let d = daemon();
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert_eq!(d.inner.lock().meeting_id.as_deref(), Some(m.as_str()));
+        d.keep_audio(&second_of(0.5));
+        stop_and_settle(&d).await;
+        let chunks = kept_chunks(&d, &m);
+        assert_eq!(chunks.len(), 2, "the resume appends");
+        assert!(d.audio.as_ref().unwrap().complete(&m));
+
+        // A meeting recorded while keeping was off has lines and no audio: once kept, its
+        // audio does not cover the whole meeting. (Turning keeping off deletes all kept audio,
+        // so this is how a stretch without keeping shows.)
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        {
+            let g = d.inner.lock();
+            meetings::add_line(g.db.connection(), &m, "mic", None, "earlier", 0.0, 1.0).unwrap();
+        }
+        stop_and_settle(&d).await;
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert_eq!(d.inner.lock().meeting_id.as_deref(), Some(m.as_str()));
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        assert!(d.audio.as_ref().unwrap().has(&m));
+        assert!(!d.audio.as_ref().unwrap().complete(&m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_meeting_delete_path_deletes_its_audio() {
+        let d = daemon();
+        let has = |d: &Daemon, m: &str| d.audio.as_ref().unwrap().has(m);
+
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        d.handle("session.delete", json!({"id": m}), None)
+            .await
+            .unwrap();
+        assert!(!has(&d, &m), "session.delete");
+
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        d.handle("session.discard", json!({"id": m}), None)
+            .await
+            .unwrap();
+        assert!(!has(&d, &m), "session.discard");
+
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        let candidate = {
+            let g = d.inner.lock();
+            let c = candidates::create(g.db.connection(), "Candidate B").unwrap();
+            candidates::link_meeting(g.db.connection(), &c.id, &m).unwrap();
+            c.id
+        };
+        d.handle("candidates.delete", json!({"id": candidate}), None)
+            .await
+            .unwrap();
+        assert!(!has(&d, &m), "candidates.delete");
+
+        // The export-confirmation path.
+        let root = d.db_path.parent().unwrap().join("exports");
+        d.handle(
+            "settings.set",
+            json!({"key": "export_folder", "value": root}),
+            None,
+        )
+        .await
+        .unwrap();
+        let m = short_meeting(&d).await;
+        d.handle("meetings.export", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        put_audio(&d, &m);
+        let preview = d
+            .handle("session.delete.preview", json!({"id": m}), None)
+            .await
+            .unwrap();
+        let token = preview["token"].as_str().unwrap().to_owned();
+        d.handle("session.delete", json!({"id": m, "token": token}), None)
+            .await
+            .unwrap();
+        assert!(!has(&d, &m), "export-confirmed delete");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audio_delete_works_during_the_recording_and_is_owner_only() {
+        let d = daemon();
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        for _ in 0..61 {
+            d.keep_audio(&second_of(0.25));
+        }
+        for origin in ["agent", "mcp"] {
+            let err = d
+                .handle("audio.delete", json!({"meeting": m}), Some(origin))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "not allowed for agents", "{origin}");
+        }
+        assert!(d.audio.as_ref().unwrap().has(&m));
+        d.handle("audio.delete", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["audio_kept"], false, "{state}");
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        assert!(
+            !d.audio.as_ref().unwrap().has(&m),
+            "nothing after the delete"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_runs_at_start_deleting_expired_and_forced_off_audio() {
+        let d = daemon();
+        keeping(&d, true).await;
+        let old = short_meeting(&d).await;
+        let recent = short_meeting(&d).await;
+        put_audio(&d, &old);
+        put_audio(&d, &recent);
+        d.inner
+            .lock()
+            .db
+            .connection()
+            .execute(
+                "UPDATE meetings SET ended_at='2000-01-01 00:00:00' WHERE id=?1",
+                [&old],
+            )
+            .unwrap();
+        d.spawn_audio_sweep(Duration::from_secs(3600));
+        for _ in 0..200 {
+            if !d.audio.as_ref().unwrap().has(&old) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !d.audio.as_ref().unwrap().has(&old),
+            "expired audio survived the start"
+        );
+        assert!(d.audio.as_ref().unwrap().has(&recent));
+
+        // A Nix setting forcing keeping off: everything goes at start.
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        assert!(!d.inner.lock().settings.keep_audio);
+        d.spawn_audio_sweep(Duration::from_secs(3600));
+        for _ in 0..200 {
+            if !d.audio.as_ref().unwrap().has(&m) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!d.audio.as_ref().unwrap().has(&m));
     }
 
     #[tokio::test]

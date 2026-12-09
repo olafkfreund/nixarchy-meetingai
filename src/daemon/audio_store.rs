@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use aes_gcm::aead::{Aead, Payload};
@@ -134,11 +135,12 @@ impl AudioStore {
     }
 
     /// A writer that appends to the meeting's audio, its first chunk starting at `offset_s`.
-    pub fn writer(&self, meeting: &str, offset_s: f64) -> io::Result<Writer<'_>> {
+    pub fn writer(self: &Arc<Self>, meeting: &str, offset_s: f64) -> io::Result<Writer> {
         let dir = self.meeting_dir(meeting, true)?;
         let next = self.chunk_paths_in(&dir)?.len();
         Ok(Writer {
-            store: self,
+            store: Arc::clone(self),
+            meeting: meeting.to_owned(),
             dir,
             next,
             offset: offset_s,
@@ -289,8 +291,9 @@ impl AudioStore {
 }
 
 /// Appends a recording's audio to its meeting, one encrypted chunk per minute.
-pub struct Writer<'a> {
-    store: &'a AudioStore,
+pub struct Writer {
+    store: Arc<AudioStore>,
+    meeting: String,
     dir: PathBuf,
     next: usize,
     /// Meeting time, in seconds, where the buffered audio starts.
@@ -298,7 +301,12 @@ pub struct Writer<'a> {
     buffer: Vec<i16>,
 }
 
-impl Writer<'_> {
+impl Writer {
+    /// The meeting this writer keeps audio for.
+    pub fn meeting(&self) -> &str {
+        &self.meeting
+    }
+
     /// Add interleaved stereo samples; full chunks are written as they fill.
     pub fn push(&mut self, samples: &[f32]) -> io::Result<()> {
         for s in samples {
@@ -358,7 +366,7 @@ mod tests {
     #[test]
     fn samples_round_trip_across_a_reopen_in_order_with_offsets() {
         let dir = data_dir();
-        let store = AudioStore::open(&dir).unwrap();
+        let store = Arc::new(AudioStore::open(&dir).unwrap());
         let m = meeting();
         let first = pcm(CHUNK_SAMPLES + 3_200, 1);
         let mut writer = store.writer(&m, 0.0).unwrap();
@@ -385,7 +393,7 @@ mod tests {
     #[test]
     fn chunks_are_encrypted_private_and_tamper_evident() {
         let dir = data_dir();
-        let store = AudioStore::open(&dir).unwrap();
+        let store = Arc::new(AudioStore::open(&dir).unwrap());
         let m = meeting();
         let samples = pcm(3_200, 3);
         let mut writer = store.writer(&m, 0.0).unwrap();
@@ -421,7 +429,7 @@ mod tests {
         let outside = data_dir();
         fs::write(outside.join("keep.txt"), "kept").unwrap();
         // A linked meeting folder.
-        let store = AudioStore::open(&dir).unwrap();
+        let store = Arc::new(AudioStore::open(&dir).unwrap());
         let m = meeting();
         std::os::unix::fs::symlink(&outside, dir.join("audio").join(&m)).unwrap();
         assert!(store.writer(&m, 0.0).is_err());
@@ -451,7 +459,7 @@ mod tests {
     #[test]
     fn incomplete_audio_stays_incomplete() {
         let dir = data_dir();
-        let store = AudioStore::open(&dir).unwrap();
+        let store = Arc::new(AudioStore::open(&dir).unwrap());
         let m = meeting();
         let mut writer = store.writer(&m, 0.0).unwrap();
         writer.push(&pcm(1_600, 1)).unwrap();
@@ -469,7 +477,7 @@ mod tests {
     #[test]
     fn the_sweep_keeps_recent_and_live_audio_and_deletes_expired_and_orphaned() {
         let dir = data_dir();
-        let store = AudioStore::open(&dir).unwrap();
+        let store = Arc::new(AudioStore::open(&dir).unwrap());
         let [old, recent, live, orphan, crashed] =
             [meeting(), meeting(), meeting(), meeting(), meeting()];
         for m in [&old, &recent, &live, &orphan, &crashed] {

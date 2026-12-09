@@ -358,7 +358,11 @@ settings keys stay, ignored.
 
 ## Deviations
 
-None yet.
+- 3: `Writer` holds an `Arc` of the store, not a borrow, so it can live on `Inner`. The daemon opens the store at `Options::vault_dir` (the data folder); if it cannot be opened, nothing is kept and a warning is logged.
+- 3: `candidate.local_only` refuses turning on during that candidate's recording, so mid-recording local-only arrives through `set_candidate` (switching to a local-only candidate). That revokes the writer and deletes the meeting's audio. `candidate.local_only` on a past interview deletes that meeting's audio.
+- 3: Turning `keep_audio` off deletes all kept audio, so "a stretch with keeping off" can only show up as a meeting that already has lines but no audio. The test covers that case: lines recorded with keeping off, then a kept resume, gives incomplete audio.
+- 3: The local-only tests call `open_audio_writer` directly, as `record.start` does, because starting a local-only interview needs a loopback speech engine that tests do not have. Pause is not tested here: paused audio is dropped before `SessionEvent::Audio`, upstream of the tap. Stream termination ends in the same `finish_recording` teardown as a normal stop, and the stop test covers it.
+- 3: The sweep deletes everything while `keep_audio` is off, so Nix forcing it off purges at the first run. The task starts in `run` after the Nix settings are applied.
 
 ## Evidence
 
@@ -366,6 +370,10 @@ None yet.
 - 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0; clippy clean
 - 2: `timeout 900 nix develop -c cargo test --lib -- audio_store` → 5 passed (an exact round trip across a reopen with offsets; the bytes hold no plaintext PCM; a changed byte or offset fails; 0600 and 0700 modes; linked meeting folders and a linked root refused, a non-UUID id refused, a sibling folder's file untouched; incomplete stays incomplete; the sweep keeps recent, live and end-less recent audio and deletes expired and orphaned)
 - 2 red: `cargo test --lib -- chunks_are_encrypted` with plaintext written instead of the ciphertext → FAILED
+- 3: `timeout 900 nix develop -c cargo test --lib -- keep_audio_ nothing_is_kept local_only_or_keeping a_resume_appends every_meeting_delete audio_delete_works the_sweep_runs audio_store settings` → 45 passed
+- 3 red: `cargo test --lib -- local_only_or_keeping` without the revocation in `set_candidate` → FAILED (the writer was still open after the transition)
+- 3 red: `cargo test --lib -- the_sweep_runs` with the first sweep after the interval instead of at start → FAILED (expired audio survived the start)
+- 3: `timeout 1800 nix develop -c cargo test` → lib 773 passed; the known load flake `database_daemon_lock_is_exclusive_until_released` failed at load 42 and passed alone; all integration suites ok; clippy clean
 
 ## Review triage
 

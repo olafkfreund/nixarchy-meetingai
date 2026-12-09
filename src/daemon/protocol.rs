@@ -284,6 +284,12 @@ pub struct NotesEdit {
     pub text: String,
 }
 
+/// `audio.delete {meeting}`: delete a meeting's kept audio (#131).
+#[derive(Debug, Deserialize)]
+pub struct AudioDelete {
+    pub meeting: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct NotesRestore {
     pub meeting: String,

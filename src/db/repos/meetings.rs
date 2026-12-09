@@ -479,6 +479,26 @@ pub fn untitled(c: &Connection, limit: usize) -> Result<Vec<(String, String)>> {
         })
         .collect()
 }
+/// When the meeting ended, in Unix seconds: None when it does not exist, Some(None) when it
+/// has no end (it is open, or a crash left it open).
+pub fn ended_unix(c: &Connection, id: &str) -> Result<Option<Option<i64>>> {
+    Ok(c.query_row(
+        "SELECT CAST(strftime('%s', ended_at) AS INTEGER) FROM meetings WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+/// Whether the meeting has any transcript line.
+pub fn has_lines(c: &Connection, id: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meeting_lines WHERE meeting_id=?1)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
 pub fn delete(c: &Connection, meeting_id: &str) -> Result<()> {
     let tx = c.unchecked_transaction()?;
     tx.execute("DELETE FROM meetings WHERE id=?1", [meeting_id])?;
