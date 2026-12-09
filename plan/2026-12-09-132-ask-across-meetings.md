@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 132
 spec: spec/2026-12-09-132-ask-across-meetings.md
 tiers:
