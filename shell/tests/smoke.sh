@@ -4,9 +4,38 @@
 # Needs a running Wayland session (the overlay is a layer-shell window).
 set -euo pipefail
 # QML problems show as warnings on stdout or stderr: a binding loop, a TypeError, a ReferenceError, any file.qml:line
-qml_bad='ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError'
+qml_bad='ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError|RangeError'
 
 here=$(cd "$(dirname "$0")/.." && pwd)
+# #162: every file or folder picker reports its visibility under its own name, so the overlay can
+# go below it while it is open. A new picker must be wired here and in Overlay.qml.
+python3 - "$here" <<'PY'
+import glob, re, sys
+names = {"attach", "profileAttach", "exportFolder", "exportPrompt"}
+blocks = []
+for path in sorted(glob.glob(sys.argv[1] + "/*.qml")):
+    # comments do not count: a commented-out handler must fail
+    text = re.sub(r"//[^\n]*", "", open(path).read())
+    for m in re.finditer(r"\b(FileDialog|FolderDialog) \{", text):
+        depth, i = 0, m.end() - 1
+        while True:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            if depth == 0:
+                break
+            i += 1
+        blocks.append((path.rsplit("/", 1)[-1], text[m.start():i + 1]))
+seen = []
+for where, body in blocks:
+    # Overlay.qml's own dialog calls the overlay; the others emit their component's signal.
+    reporter = "pickerSeen" if where == "Overlay.qml" else "pickerShown"
+    m = re.search(r'(?m)^\s*onVisibleChanged:\s*root\.' + reporter + r'\("(\w+)",\s*visible\)', body)
+    if not m or m.group(1) not in names:
+        sys.exit(f"FAIL (pickers): a dialog in {where} does not report its visibility with root.{reporter} under a known name")
+    seen.append(m.group(1))
+if len(blocks) != 4 or set(seen) != names:
+    sys.exit(f"FAIL (pickers): want the 4 named pickers once each, got {seen}")
+print("pickers: 4 dialogs report their visibility")
+PY
 tree=${OMARCHY_SHELL_TREE:-/nix/store/gmshfnfmc8wrz4f85f49b3xx1j8a6v0l-nixarchy-omarchy-tree/shell}
 work=$(mktemp -d /tmp/nm.XXXX)   # short: unix socket paths cap at 108 bytes
 trap 'kill $(jobs -p) 2>/dev/null || true; chmod -R u+w "$work"; rm -rf "$work"' EXIT
@@ -284,7 +313,7 @@ python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon
 fake=$!
 sleep 0.5
 : > "$work/notify.args"
-timeout 50 quickshell -p "$work/cfg" > "$work/desktop.out" 2> "$work/desktop.err" || true
+timeout 60 quickshell -p "$work/cfg" > "$work/desktop.out" 2> "$work/desktop.err" || true
 kill "$fake" 2>/dev/null || true
 rm -f "$work/notify.action"; unset NOTIFY_ACTION_FILE   # later scenarios: every notification is dismissed again
 if grep -aE "$qml_bad" "$work/desktop.err" "$work/desktop.out"; then echo "FAIL (desktop): QML errors above" >&2; exit 1; fi
@@ -319,6 +348,9 @@ want.update({
 want.update({
     "first": True, "meters": {"shown": True, "bars": [24, 24], "micVaries": True, "sysFlat": True, "frosted": True}, "room": True,
     "muted": True, "still": True, "refilled": True, "pausedFlat": True, "reopenedClear": True, "stopped": True, "fullAlpha": True,
+    "closedOnce": True, "shellHide": True, "reopened": True,
+    "pickLowered": True, "pickStillLow": True, "pickRestored": True, "pickCompactRecording": True, "compactFocusBack": True,
+    "summonKeeps": True, "reopenClears": True, "lateCloseKeepsOther": True, "libraryShown": True,
 })
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:
