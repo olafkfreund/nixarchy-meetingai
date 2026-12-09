@@ -1056,7 +1056,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/lines.log" --lines &
 fake=$!
 sleep 0.5
-timeout 40 quickshell -p "$work/cfg" > "$work/lines.out" 2> "$work/lines.err" || true
+timeout 50 quickshell -p "$work/cfg" > "$work/lines.out" 2> "$work/lines.err" || true
 kill "$fake" 2>/dev/null || true
 if grep -aE "$qml_bad" "$work/lines.err" "$work/lines.out" | grep -av 'GEO {'; then echo "FAIL (lines): QML errors above" >&2; exit 1; fi
 python3 "$here/tests/check-geometry.py" "$work/lines.out"
@@ -1067,11 +1067,20 @@ if line is None:
     sys.exit("FAIL (lines): no harness dump")
 d = json.loads(line[line.index("LINES ") + 6:])
 bad = []
-for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting"):
+for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting", "editorShowsMarkdown", "cleanCancelNoAsk", "escapeAsks", "dirtyCancelAsks", "declineKeepsDraft", "switchAsks", "editedMarkShown", "regenerateShownWhenEdited", "revertShown", "regenerateAsks", "undoShown", "undoRestored"):
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 cmds = open(sys.argv[2]).read()
 log_lines = cmds.splitlines()
+# Notes edit (#151): one save to meeting 3; Regenerate sent once, only after confirming, with the flag; Undo.
+edits = [l for l in log_lines if l.startswith("payload notes.edit ")]
+if len(edits) != 1 or '"meeting": "3"' not in edits[0] or "Owner fix" not in edits[0]:
+    bad.append("notes.edit payloads: " + repr(edits))
+regen3 = [l for l in log_lines if l.startswith("payload notes.regenerate ") and '"meeting": "3"' in l]
+if regen3 != ['payload notes.regenerate {"meeting": "3", "replace_edits": true}']:
+    bad.append("notes.regenerate for meeting 3: " + repr(regen3))
+if 'payload notes.restore {"meeting": "3", "to": "edit"}' not in log_lines:
+    bad.append("no Undo restore for meeting 3")
 # The "/" picker (#129): Enter, arrows and a click run recipes; /catch runs catch-up; no match is a question.
 if log_lines.count('recipe run {"id": 2}') != 1 or log_lines.count('recipe run {"id": 1}') != 2:
     bad.append("want recipe 2 run once (Enter) and recipe 1 twice (arrows, click)")

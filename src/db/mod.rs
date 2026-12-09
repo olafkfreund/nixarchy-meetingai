@@ -156,6 +156,9 @@ impl Database {
                 ("meeting_exports", "write_id", "TEXT"),
                 ("meeting_exports", "ownership", "TEXT"),
                 ("meeting_items", "minor", "INTEGER NOT NULL DEFAULT 0"),
+                ("meeting_recaps", "generated", "TEXT"),
+                ("meeting_recaps", "edited_at", "TEXT"),
+                ("meeting_recaps", "replaced_edit", "TEXT"),
                 ("meeting_items", "filed", "TEXT"),
                 ("meetings", "recurrence", "TEXT"),
                 ("series", "recurrence", "TEXT"),
@@ -259,6 +262,35 @@ mod tests {
             ["a@example.test"]
         );
         assert_eq!(meetings::get(c, &id).unwrap().unwrap().title, "Kept");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recap_edit_columns_are_added_to_an_old_database_and_notes_keep_their_text() {
+        let dir = std::env::temp_dir().join(format!("nm-recap-old-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("h.db");
+        let id = {
+            let db = Database::open(&path).unwrap();
+            let c = db.connection();
+            let id = meetings::start(c, "t", "", "en", None, Default::default()).unwrap();
+            let cutoff = meetings::begin_recap(c, &id).unwrap();
+            meetings::finish_recap(c, &id, Ok(("kept notes", &cutoff))).unwrap();
+            c.execute_batch(
+                "ALTER TABLE meeting_recaps DROP COLUMN generated;
+                 ALTER TABLE meeting_recaps DROP COLUMN edited_at;
+                 ALTER TABLE meeting_recaps DROP COLUMN replaced_edit;",
+            )
+            .unwrap();
+            id
+        };
+        let db = Database::open(&path).unwrap();
+        let r = meetings::recap(db.connection(), &id).unwrap().unwrap();
+        assert_eq!(r.content, "kept notes");
+        assert_eq!(
+            (r.generated, r.edited_at, r.replaced_edit),
+            (None, None, None)
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -279,6 +279,27 @@ pub struct MeetingArg {
     pub meeting: String,
 }
 
+/// `notes.regenerate`; edited notes need `replace_edits` (#151).
+#[derive(Debug, Deserialize)]
+pub struct NotesRegenerate {
+    pub meeting: String,
+    #[serde(default)]
+    pub replace_edits: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotesEdit {
+    pub meeting: String,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotesRestore {
+    pub meeting: String,
+    /// "generated" (Revert) or "edit" (Undo).
+    pub to: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct CatchUp {

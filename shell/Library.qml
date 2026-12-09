@@ -42,6 +42,12 @@ Item {
     property bool notesProcessing: false   // notes.get / notes.processing: background recap/export in flight
     property var notesChunks: []      // notes.get chunks: the timeline
     property var notesTyped: []       // notes.get typed: the user's own notes {id, t, text} (#128)
+    property bool notesEdited: false      // notes.get edited: the owner changed the final notes (#151)
+    property bool notesCanRevert: false   // notes.get can_restore_generated
+    property bool notesCanUndo: false     // notes.get can_undo: a regenerate replaced an edit
+    property string editingMeeting: ""    // the meeting whose notes are being edited; a draft belongs to it
+    property string editOriginal: ""      // the text the edit started from, to tell a changed draft
+    property bool notesSaving: false      // a Save is on its way; the editor waits for its reply
     property string typedError: ""
     property var meetingItems: []     // items.list of the selected meeting
     readonly property var minorItems: meetingItems.filter(function(i) { return i.minor === true; })
@@ -164,7 +170,50 @@ Item {
         var row = root.sessions.find(function(s) { return s.kind === "meeting" && String(s.id) === String(id); });
         root.select(row || { id: id, kind: "meeting", title: "" });
     }
+    // Editing the final notes (#151). A refresh never touches the draft; leaving it asks first.
+    function notesDirty() { return root.editingMeeting !== "" && notesEditor.text !== root.editOriginal; }
+    function startEdit() {
+        root.editingMeeting = root.selectedId;
+        root.editOriginal = root.notes;
+        notesEditor.text = root.notes;
+        notesEditor.forceActiveFocus();
+    }
+    function stopEdit() { root.editingMeeting = ""; root.editOriginal = ""; }
+    function cancelEdit() {
+        if (!root.notesDirty()) { root.stopEdit(); return; }
+        root.confirmRequested("Discard your changes to the notes?", "Discard", function() { root.stopEdit(); }, null);
+    }
+    function saveEdit() {
+        var meeting = root.editingMeeting, text = notesEditor.text;
+        root.error = "";
+        root.notesSaving = true;
+        root.client.send("notes.edit", { meeting: meeting, text: text }, function(r) {
+            root.notesSaving = false;
+            if (r.ok) { if (root.editingMeeting === meeting && notesEditor.text === text) root.stopEdit(); }
+            else root.error = String(r.error || "request failed");
+        });
+    }
+    // The meeting is the one shown when the button was pressed, not when a dialog is confirmed.
+    function restoreNotes(to, meeting) {
+        root.error = "";
+        root.client.send("notes.restore", { meeting: meeting, to: to }, function(r) {
+            if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
+        });
+    }
+    function regenerate(replaceEdits, meeting) {
+        root.error = "";
+        root.client.send("notes.regenerate", replaceEdits ? { meeting: meeting, replace_edits: true } : { meeting: meeting }, function(r) {
+            if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
+        });
+    }
     function select(s) {
+        if (root.editingMeeting !== "" && String(s.id) !== root.editingMeeting) {
+            if (root.notesDirty()) {
+                root.confirmRequested("Discard your changes to the notes?", "Discard", function() { root.stopEdit(); root.select(s); }, null);
+                return;
+            }
+            root.stopEdit();
+        }
         var id = String(s.id);
         root.selectedId = id;
         root.narrowNotes = s.kind === "meeting" && !root.wideNotes;
@@ -249,6 +298,9 @@ Item {
             root.notesProcessing = r.ok && !!r.data && r.data.processing === true;
             root.notesChunks = r.ok && r.data && Array.isArray(r.data.chunks) ? r.data.chunks : [];
             root.notesTyped = r.ok && r.data && Array.isArray(r.data.typed) ? r.data.typed : [];
+            root.notesEdited = r.ok && !!r.data && r.data.edited === true;
+            root.notesCanRevert = r.ok && !!r.data && r.data.can_restore_generated === true;
+            root.notesCanUndo = r.ok && !!r.data && r.data.can_undo === true;
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
         });
     }
@@ -1139,7 +1191,8 @@ Item {
                             font.pixelSize: root.theme.body
                         }
                         Flow {
-                            visible: root.notesBannerText !== "" || root.recapStatus === "failed" || root.recapStatus === "interrupted"
+                            // Also for ready notes: Edit, Revert and Undo sit here (#151).
+                            visible: root.notesBannerText !== "" || root.recapStatus === "failed" || root.recapStatus === "interrupted" || (root.notesPhase === "ready" && root.recapStatus === "ready")
                             width: parent.width
                             spacing: Style.spacing.xs
                             UiText {
@@ -1158,7 +1211,8 @@ Item {
                             }
                             IconButton {
                                 objectName: "regenerateNotes"
-                                visible: (root.notesPhase === "ready" || root.notesPhase === "empty") && root.recapStatus !== "pending" && (!root.notesCaptureInterrupted || root.selectedHasLines) && (root.notesStale || root.recapStatus === "failed" || root.recapStatus === "interrupted" || root.notesCaptureInterrupted)
+                                // An edit alone is not stale, so edited notes keep Regenerate (#151).
+                                visible: root.editingMeeting === "" && (root.notesPhase === "ready" || root.notesPhase === "empty") && root.recapStatus !== "pending" && (!root.notesCaptureInterrupted || root.selectedHasLines) && (root.notesStale || root.notesEdited || root.recapStatus === "failed" || root.recapStatus === "interrupted" || root.notesCaptureInterrupted)
                                 ts: root.theme.ts
                                 text: (root.recapStatus === "failed" || root.recapStatus === "interrupted") ? "Retry" : (root.notes === "" ? "Generate notes" : "Regenerate")
                                 bordered: true
@@ -1167,11 +1221,36 @@ Item {
                                 tooltipText: root.notesProcessing ? "Notes are processing" : root.notesCaptureInterrupted ? "Write notes from the saved transcript" : "Write the notes again from the corrected transcript"
                                 onClicked: {
                                     var meeting = root.selectedId;
-                                    root.error = "";
-                                    root.client.send("notes.regenerate", { meeting: meeting }, function(r) {
-                                        if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
-                                    });
+                                    if (root.notesEdited) root.confirmRequested("Your edits will be replaced. You can undo this afterwards.", "Regenerate", function() { root.regenerate(true, meeting); }, null);
+                                    else root.regenerate(false, meeting);
                                 }
+                            }
+                            IconButton {
+                                objectName: "editNotes"
+                                visible: root.editingMeeting === "" && root.notesPhase === "ready" && root.recapStatus === "ready" && !root.notesProcessing
+                                ts: root.theme.ts
+                                text: "Edit"
+                                bordered: true
+                                tooltipText: "Correct the notes; search, Ask, agents and exports use your version"
+                                onClicked: root.startEdit()
+                            }
+                            IconButton {
+                                objectName: "revertNotes"
+                                visible: root.editingMeeting === "" && root.notesCanRevert
+                                ts: root.theme.ts
+                                text: "Revert to generated"
+                                bordered: true
+                                tooltipText: "Replace your edits with the generated notes"
+                                onClicked: { var meeting = root.selectedId; root.confirmRequested("Replace your edits with the generated notes?", "Revert", function() { root.restoreNotes("generated", meeting); }, null); }
+                            }
+                            IconButton {
+                                objectName: "undoNotes"
+                                visible: root.editingMeeting === "" && root.notesCanUndo
+                                ts: root.theme.ts
+                                text: "Undo"
+                                bordered: true
+                                tooltipText: "Bring back your edited notes"
+                                onClicked: root.restoreNotes("edit", root.selectedId)
                             }
                             IconButton {
                                 objectName: "deleteInterrupted"
@@ -1206,13 +1285,39 @@ Item {
                             font.pixelSize: root.theme.body
                         }
                         UiText {
-                            visible: root.notesPhase === "ready"
+                            objectName: "notesEditedMark"
+                            visible: root.notesPhase === "ready" && root.notesEdited && root.editingMeeting === ""
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            text: "Edited"
+                            color: Commons.Color.popups.text
+                            opacity: root.theme.dim
+                            font.italic: true
+                            font.pixelSize: root.theme.caption
+                        }
+                        UiText {
+                            visible: root.notesPhase === "ready" && root.editingMeeting === ""
                             width: parent.width
                             textFormat: Text.MarkdownText
                             wrapMode: Text.Wrap
                             text: root.capHeadings(root.notes)
                             color: Commons.Color.popups.text
                             font.pixelSize: root.theme.body
+                        }
+                        Field {   // the raw Markdown while editing (#151)
+                            id: notesEditor
+                            objectName: "notesEditor"
+                            visible: root.editingMeeting !== "" && root.editingMeeting === root.selectedId
+                            width: parent.width
+                            Accessible.name: "Edit the notes"
+                            readOnly: root.notesSaving
+                            Keys.onEscapePressed: function(e) { root.cancelEdit(); if (e) e.accepted = true; }
+                        }
+                        Row {
+                            visible: notesEditor.visible
+                            spacing: Style.spacing.xs
+                            IconButton { objectName: "saveNotes"; ts: root.theme.ts; text: root.notesSaving ? "Saving…" : "Save"; bordered: true; enabled: !root.notesSaving; tooltipText: "Save your edited notes"; onClicked: root.saveEdit() }
+                            IconButton { objectName: "cancelNotes"; ts: root.theme.ts; text: "Cancel"; bordered: true; tooltipText: "Stop editing"; onClicked: root.cancelEdit() }
                         }
                         component Link: IconButton {   // m:ss that jumps to the line; plain time when there is none
                             id: lnk

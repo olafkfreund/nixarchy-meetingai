@@ -1282,8 +1282,32 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send({"id": req["id"], "ok": True, "data": {}})
                 cast({"event": "transcript.bookmarked", "id": lid, "on": on})
                 continue
+            if lines_mode and cmd in ("notes.edit", "notes.restore"):   # #151: the owner's edit, in memory
+                a = req.get("args", {})
+                log(f"payload {cmd} " + json.dumps(a, sort_keys=True))
+                if cmd == "notes.edit":
+                    if not LINE_NOTES.get("edited"):
+                        LINE_NOTES["generated"] = LINE_NOTES["text"]
+                    LINE_NOTES.update(text=a.get("text", ""), edited=True, can_restore_generated=True, can_undo=False)
+                elif a.get("to") == "edit":
+                    LINE_NOTES.update(generated=LINE_NOTES["text"], text=LINE_NOTES.pop("replaced", ""), edited=True, can_restore_generated=True, can_undo=False)
+                else:
+                    LINE_NOTES.update(text=LINE_NOTES.get("generated", ""), edited=False, can_restore_generated=False)
+                self.send({"id": req["id"], "ok": True, "data": {}})
+                cast({"event": "notes.updated", "meeting": a.get("meeting"), "status": "ready"})
+                continue
             if lines_mode and cmd == "notes.regenerate":
                 m = req.get("args", {}).get("meeting", "1")
+                log("payload notes.regenerate " + json.dumps(req.get("args", {}), sort_keys=True))
+                if LINE_NOTES.get("edited"):
+                    if not req.get("args", {}).get("replace_edits"):
+                        self.send({"id": req["id"], "ok": False, "error": "edited_notes: The notes were edited"})
+                        continue
+                    LINE_NOTES.update(replaced=LINE_NOTES["text"], edited=False, can_restore_generated=False, can_undo=True,
+                                      text="## Summary\nRegenerated over the edit")
+                    self.send({"id": req["id"], "ok": True, "data": {}})
+                    cast({"event": "notes.updated", "meeting": m})
+                    continue
                 self.send({"id": req["id"], "ok": True, "data": {}})
                 if LINE_NOTES["status"] == "ready":
                     LINE_NOTES.update(status="pending")
