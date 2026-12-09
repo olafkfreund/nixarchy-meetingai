@@ -192,6 +192,13 @@ Rectangle {
                                 UiText { width: Math.min(implicitWidth, grp.width - unlink.width - Style.spacing.md * 3 - root.iconPx); elide: Text.ElideRight; mayCut: true; textFormat: Text.PlainText; anchors.verticalCenter: parent.verticalCenter; text: "continues: " + String(cell.modelData.origin_text || "an earlier item"); color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption }
                                 IconButton { id: unlink; ts: root.theme.ts; iconText: root.iClose; tooltipText: "Unlink from the earlier item"; onClicked: root.daemon.updateItem(cell.modelData.id, { origin_item: "" }) }
                             }
+                            IconButton {   // where an agent filed the item (#133)
+                                objectName: "filedItem"
+                                visible: !!cell.modelData.filed
+                                x: Style.spacing.md + root.iconPx
+                                ts: root.theme.ts; text: "Filed \u2197"; tooltipText: String(cell.modelData.filed || "")
+                                onClicked: root.daemon.openLink(cell.modelData.filed)
+                            }
                         }
                     }
                     Repeater { model: grp.rows; delegate: rowCmp }

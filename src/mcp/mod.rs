@@ -227,6 +227,20 @@ mod tests {
     }
 
     #[test]
+    fn item_text_shows_the_id_and_the_filed_link() {
+        let filed = json!({"id": "i1", "status": "open", "kind": "action", "text": "Ship",
+                           "filed": "https://example.test/1"});
+        assert_eq!(
+            item_text(&filed),
+            "[open] action (id i1): Ship — filed: https://example.test/1"
+        );
+        let plain =
+            json!({"id": "i2", "status": "done", "kind": "decision", "text": "Go", "filed": null});
+        assert_eq!(item_text(&plain), "[done] decision (id i2): Go");
+        assert_eq!(given(json!({"a": 1, "b": null})), json!({"a": 1}));
+    }
+
+    #[test]
     fn suggestions_from_another_turn_are_ignored() {
         assert!(!matching_suggestion(&json!({"turn": 1}), Some(2), true));
         assert!(!matching_suggestion(&json!({}), Some(2), true));
@@ -371,6 +385,76 @@ struct ItemsArgs {
     series: Option<String>,
     /// Only items with this status (open, done or dropped).
     status: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct ItemUpdateArgs {
+    /// Item id, as meeting_items shows it.
+    id: String,
+    /// open or done.
+    status: Option<String>,
+    /// 1 to 500 characters.
+    text: Option<String>,
+    /// Up to 120 characters; empty clears it.
+    owner: Option<String>,
+    /// Up to 120 characters; empty clears it.
+    due: Option<String>,
+    /// Where you filed the item: an https:// or obsidian:// link; empty clears it.
+    filed: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct ItemCreateArgs {
+    /// Meeting id from meetings_list.
+    meeting: String,
+    /// action, decision or question.
+    kind: String,
+    /// 1 to 500 characters.
+    text: String,
+    /// Up to 120 characters.
+    owner: Option<String>,
+    /// Up to 120 characters.
+    due: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct RenameArgs {
+    /// Meeting id from meetings_list.
+    meeting: String,
+    /// Speaker key: a number from the transcript (0, 1, ...) or "them".
+    key: String,
+    /// The speaker's name, up to 60 characters; empty removes it.
+    name: String,
+}
+
+/// Arguments without the fields left out, so the daemon sees only what the agent gave.
+fn given(args: Value) -> Value {
+    let mut args = args;
+    if let Some(map) = args.as_object_mut() {
+        map.retain(|_, v| !v.is_null());
+    }
+    args
+}
+
+/// One item as meeting_items shows it: the id agents update it by, and its filed link (#133).
+fn item_text(i: &Value) -> String {
+    let mut text = format!(
+        "[{}] {} (id {}): {}",
+        i["status"].as_str().unwrap_or_default(),
+        i["kind"].as_str().unwrap_or_default(),
+        i["id"].as_str().unwrap_or_default(),
+        i["text"].as_str().unwrap_or_default()
+    );
+    if let Some(link) = i["filed"].as_str() {
+        text += &format!(" — filed: {link}");
+    }
+    text
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -570,14 +654,7 @@ impl Server {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|i| {
-                        format!(
-                            "[{}] {}: {}",
-                            i["status"].as_str().unwrap_or_default(),
-                            i["kind"].as_str().unwrap_or_default(),
-                            i["text"].as_str().unwrap_or_default()
-                        )
-                    })
+                    .map(item_text)
                     .collect::<Vec<_>>()
                     .join("\n");
                 (text, json!({"items": items}))
@@ -680,6 +757,49 @@ impl Server {
             request("record.stop", json!({}))
                 .await
                 .map(|d| ("Recording stopped.".into(), d)),
+        )
+    }
+
+    #[tool(
+        description = "Update an action, decision or question: status, text, owner, due date, or the link where you filed it. Needs the user's switch (state.get agent_writes).",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn items_update(&self, Parameters(a): Parameters<ItemUpdateArgs>) -> CallToolResult {
+        let args = given(json!({"id": a.id, "status": a.status, "text": a.text,
+                                "owner": a.owner, "due": a.due, "filed": a.filed}));
+        done(
+            request("items.update", args)
+                .await
+                .map(|d| (item_text(&d), d)),
+        )
+    }
+
+    #[tool(
+        description = "Add an action, decision or question to a meeting. Needs the user's switch (state.get agent_writes).",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn items_create(&self, Parameters(a): Parameters<ItemCreateArgs>) -> CallToolResult {
+        let args = given(json!({"meeting": a.meeting, "kind": a.kind, "text": a.text,
+                                "owner": a.owner, "due": a.due}));
+        done(
+            request("items.create", args)
+                .await
+                .map(|d| (item_text(&d), d)),
+        )
+    }
+
+    #[tool(
+        description = "Name a speaker in a meeting's transcript. Needs the user's switch (state.get agent_writes).",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn speakers_rename(&self, Parameters(a): Parameters<RenameArgs>) -> CallToolResult {
+        done(
+            request(
+                "speakers.rename",
+                json!({"meeting": a.meeting, "key": a.key, "name": a.name}),
+            )
+            .await
+            .map(|d| ("Renamed the speaker.".into(), d)),
         )
     }
 

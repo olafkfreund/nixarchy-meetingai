@@ -556,9 +556,16 @@ them.
 `programs.nixarchy-meetingai.skills.enable` (default on) installs a `meetingai`
 skill for Claude Code, Codex and agy. Ask "show me my latest meeting notes",
 "what did we agree about X" or "search my meetings for Y"; the agent reads them
-read-only through `nixarchy-meetingai ctl --agent`, which the app enforces:
-it refuses every command except reads and never shows local-only interviews. What it reads goes to that agent's
-own provider. The skill links into `~/.claude/skills`, `~/.agents/skills` and
+through `nixarchy-meetingai ctl --agent`, which the app enforces: it refuses
+every command except reads and never shows local-only interviews. What it reads goes to that agent's
+own provider.
+
+With "Let AI agents change items and speaker names" on in Settings (or
+`settings.mcpAllowWrite = true`), an agent may also update and add action
+items and name speakers. Ask "file my open action items as GitHub issues": the
+agent files each one with its own tools and records the link on the item, which
+then shows **Filed ↗** in the Library and the items panel. It skips items that
+are already filed. The switch is off by default, and only you can turn it on. The skill links into `~/.claude/skills`, `~/.agents/skills` and
 `~/.gemini/antigravity/skills`; an existing file at one of those paths makes
 activation fail, so move it first or set `skills.enable = false`.
 An agent's question never takes or sends an image.
@@ -570,9 +577,9 @@ session or reopening a meeting from an agent keeps a screenshot that's waiting
 for your question.
 
 The agent flag is chosen by the caller: any program running as you can reach
-the daemon without it. It keeps an agent that follows the skill read-only and
-away from local-only interviews; it is not a sandbox for software you do not
-trust.
+the daemon without it. It keeps an agent that follows the skill away from
+local-only interviews, and to reads unless you turn on the switch above; it is
+not a sandbox for software you do not trust.
 
 ## Nix options
 
@@ -1391,6 +1398,27 @@ null
 
 
 
+## programs\.nixarchy-meetingai\.settings\.mcpAllowWrite
+
+
+
+Let AI agents change items and speaker names (default off)\.
+
+
+
+*Type:*
+null or boolean
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
 ## programs\.nixarchy-meetingai\.settings\.meetingMode
 
 
@@ -1681,12 +1709,16 @@ agy mcp add meetingai nixarchy-meetingai mcp
 Tools: `meeting_status`, `transcript_get`, `current_answer`, `ask`,
 `meetings_list`, `meeting_notes`, `meeting_items`, `series_list`,
 `notes_regenerate`, `session_new`, `session_restore`, `record_start`,
-`record_stop`, `settings_set`. Resources: `meeting://current/transcript`,
+`record_stop`, `settings_set`, `items_update`, `items_create`,
+`speakers_rename`. Resources: `meeting://current/transcript`,
 `meeting://{id}/transcript`, `meeting://{id}/notes`.
 
 - `record_start` is refused unless you turn on "Let AI agents start
   recording"; agents cannot change that setting, the API key, or give
   interview consent.
+- `items_update`, `items_create` and `speakers_rename` are refused unless you
+  turn on "Let AI agents change items and speaker names". They never delete,
+  and in an interview they cannot write an assessment of the candidate.
 - Local-only interviews are invisible to agents.
 - The overlay shows a quiet notice when an agent records or asks something.
 - Whatever an agent reads goes to that agent's own provider.
@@ -1699,6 +1731,11 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
   kept in an encrypted database in your data directory.
 - Text goes to a cloud provider only when you choose one; local-only
   interviews never do.
+- Agents read only, unless you turn on "Let AI agents change items and speaker
+  names". That switch covers an agent's own edits to items and speaker names
+  in meetings that are not local-only. It does not cover what the app does
+  itself, such as making the notes and items when an agent stops a recording
+  or regenerates notes.
 - Delete a meeting from Settings, Restore; delete an interview's data with
   "Delete candidate…".
 - A database from before encryption is converted once. The old unencrypted

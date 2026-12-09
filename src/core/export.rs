@@ -23,6 +23,8 @@ pub struct Item {
     pub status: String,
     /// Mentioned-only actions; listed under "Mentioned" after the others.
     pub minor: bool,
+    /// Where an agent filed the item (#133).
+    pub filed: Option<String>,
 }
 
 pub struct Line {
@@ -209,6 +211,15 @@ fn item_line(i: &Item) -> String {
     }
     if i.status == "done" {
         o += " (done)";
+    }
+    if let Some(link) = &i.filed {
+        // Angle brackets keep `)`, `]` or `_` in the URL inside one link; the characters that
+        // would end or escape the destination are percent-encoded.
+        let link = link
+            .replace('\\', "%5C")
+            .replace('<', "%3C")
+            .replace('>', "%3E");
+        o += &format!(" ([filed](<{link}>))");
     }
     o + "\n"
 }
@@ -1847,6 +1858,7 @@ mod tests {
                     due: Some("Friday".into()),
                     status: "done".into(),
                     minor: false,
+                    filed: None,
                 },
                 Item {
                     kind: "decision".into(),
@@ -1855,6 +1867,7 @@ mod tests {
                     due: None,
                     status: "open".into(),
                     minor: false,
+                    filed: None,
                 },
                 Item {
                     kind: "decision".into(),
@@ -1863,6 +1876,7 @@ mod tests {
                     due: None,
                     status: "dropped".into(),
                     minor: false,
+                    filed: None,
                 },
             ],
             lines: vec![Line {
@@ -2398,6 +2412,25 @@ mod tests {
     }
 
     #[test]
+    fn a_filed_item_shows_its_link_as_one_link() {
+        let mut e = fixture("Sync");
+        e.items.push(Item {
+            kind: "action".into(),
+            text: "File it".into(),
+            owner: None,
+            due: None,
+            status: "open".into(),
+            minor: false,
+            filed: Some("https://example.test/a_(b)]<c>\\d".into()),
+        });
+        let s = render(&e);
+        assert!(
+            s.contains("- File it ([filed](<https://example.test/a_(b)]%3Cc%3E%5Cd>))"),
+            "{s}"
+        );
+    }
+
+    #[test]
     fn minor_actions_follow_a_mentioned_line() {
         let mut e = fixture("Sync");
         e.items.push(Item {
@@ -2407,6 +2440,7 @@ mod tests {
             due: None,
             status: "open".into(),
             minor: true,
+            filed: None,
         });
         // Non-minor action listed after a minor one in input order: it must still come first.
         e.items.insert(
@@ -2418,6 +2452,7 @@ mod tests {
                 due: None,
                 status: "open".into(),
                 minor: false,
+                filed: None,
             },
         );
         let s = render(&e);

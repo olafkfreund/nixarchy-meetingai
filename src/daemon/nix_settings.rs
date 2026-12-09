@@ -56,7 +56,8 @@ fn valid(key: &str, value: &str) -> bool {
             | "calendar_enabled"
             | "reduce_motion"
             | "echo_gate"
-            | "mcp_allow_record" => {
+            | "mcp_allow_record"
+            | "mcp_allow_write" => {
                 matches!(value, "true" | "false")
             }
             "chat_provider" | "live_provider" => {
@@ -176,6 +177,13 @@ mod tests {
         store::set(db.connection(), "text_scale", "90").unwrap();
         apply(&db, &n).unwrap();
         assert_eq!(get(&db, "text_scale").as_deref(), Some("120"));
+    }
+
+    #[test]
+    fn mcp_allow_write_is_a_bool() {
+        assert!(valid("mcp_allow_write", "true"));
+        assert!(valid("mcp_allow_write", "false"));
+        assert!(!valid("mcp_allow_write", "yes"));
     }
 
     #[test]

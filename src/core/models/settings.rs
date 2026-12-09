@@ -238,6 +238,8 @@ pub struct Settings {
     pub text_scale: u32,
     /// Whether MCP clients (AI agents) may start recording.
     pub mcp_allow_record: bool,
+    /// Whether AI agents may change items and speaker names (#133).
+    pub mcp_allow_write: bool,
     /// Temporarily skip checking recorded speech against the owner's voice.
     pub voice_check_paused: bool,
     pub export_folder: String,
@@ -294,6 +296,7 @@ impl Default for Settings {
             meeting_mode: MeetingMode::General,
             text_scale: 100,
             mcp_allow_record: false,
+            mcp_allow_write: false,
             voice_check_paused: false,
             export_folder: String::new(),
             export_meetings: true,
@@ -325,6 +328,7 @@ mod keys {
     pub const MEETING_MODE: &str = "meeting_mode";
     pub const TEXT_SCALE: &str = "text_scale";
     pub const MCP_ALLOW_RECORD: &str = "mcp_allow_record";
+    pub const MCP_ALLOW_WRITE: &str = "mcp_allow_write";
     pub const VOICE_CHECK_PAUSED: &str = "voice_check_paused";
 }
 
@@ -440,6 +444,7 @@ impl Settings {
                 .unwrap_or(defaults.meeting_mode),
             text_scale: number(keys::TEXT_SCALE, defaults.text_scale).clamp(80, 160),
             mcp_allow_record: flag(keys::MCP_ALLOW_RECORD, defaults.mcp_allow_record),
+            mcp_allow_write: flag(keys::MCP_ALLOW_WRITE, defaults.mcp_allow_write),
             voice_check_paused: flag(keys::VOICE_CHECK_PAUSED, defaults.voice_check_paused),
             export_folder: text("export_folder", &defaults.export_folder),
             export_meetings: flag("export_meetings", defaults.export_meetings),
@@ -455,7 +460,7 @@ impl Settings {
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 47] {
+    fn pairs(&self) -> [(&'static str, String); 48] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -530,6 +535,7 @@ impl Settings {
                     .to_string(),
             ),
             (keys::MCP_ALLOW_RECORD, self.mcp_allow_record.to_string()),
+            (keys::MCP_ALLOW_WRITE, self.mcp_allow_write.to_string()),
             (
                 keys::VOICE_CHECK_PAUSED,
                 self.voice_check_paused.to_string(),
@@ -696,6 +702,7 @@ mod tests {
             meeting_mode: MeetingMode::TeamMeeting,
             text_scale: 130,
             mcp_allow_record: true,
+            mcp_allow_write: true,
             voice_check_paused: true,
             export_folder: "/tmp/meetings".into(),
             export_meetings: false,
@@ -730,6 +737,14 @@ mod tests {
             Settings::load(&database).unwrap().inactivity_stop_minutes,
             0
         );
+    }
+
+    #[test]
+    fn mcp_allow_write_defaults_off_and_loads() {
+        let database = database();
+        assert!(!Settings::load(&database).unwrap().mcp_allow_write);
+        Settings::set(&database, "mcp_allow_write", "true").unwrap();
+        assert!(Settings::load(&database).unwrap().mcp_allow_write);
     }
 
     #[test]

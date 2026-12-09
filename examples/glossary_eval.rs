@@ -176,6 +176,7 @@ fn score(path: &str, dir: &str, none: bool, g: &Glossary) -> R<()> {
                     due: None,
                     source_line,
                     origin_item: None,
+                    is_final: false,
                 },
             )
             .map_err(|e| e.to_string())?;

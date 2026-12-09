@@ -73,6 +73,8 @@ compact_arg = "--compact" in sys.argv   # #138: start in the compact view, with 
 desktop = "--desktop" in sys.argv   # copy buttons, notes-ready casts and recording toggles driven by the harness's test.* commands
 DESK = {"refuse_summary": False, "brief": "series"}   # brief: which brief.get reply (#130)
 LIB_NOTES = {"1": "# Meeting recap\n## Summary\nfake", "3": "# Quick recap\nfake" if discard else ""}
+LIB_ITEMS = [{"id": "f1", "meeting_id": 1, "series_id": None, "kind": "action", "text": "File the release notes", "owner": None, "due": None, "status": "open",
+              "source_line": None, "t0": None, "origin_item": None, "draft": 0, "minor": False, "filed": "https://example.test/issues/42", "created_at": "2026-10-30 09:30:00"}]   # an agent filed it (#133)
 stopping_arg = next((a.split("=", 1)[1] if "=" in a else "call_end:7:30" for a in sys.argv if a == "--stopping" or a.startswith("--stopping=")), None)
 inactivity_arg = next((int(a.split("=", 1)[1]) if "=" in a else 10 for a in sys.argv if a == "--inactivity" or a.startswith("--inactivity=")), None)
 window_states = "--window-states" in sys.argv
@@ -205,6 +207,7 @@ DATA = {
         {"key": "reduce_motion", "label": "Reduce motion", "value": False},
         {"key": "export_meetings", "label": "Export meetings", "value": True},
         {"key": "export_folder", "label": "Export folder", "value": ""},
+        {"key": "mcp_allow_write", "label": "Mcp allow write", "value": False},   # the Library's label override names it (#133)
     ],
     "series.list": [],
     "candidates.list": [],
@@ -1108,6 +1111,8 @@ class Handler(socketserver.StreamRequestHandler):
             elif lines_mode and cmd == "items.list":
                 m = str(req.get("args", {}).get("meeting") or state.get("meeting") or "1")
                 data = [dict(i) for i in LINE_ITEMS if i["meeting_id"] == m]
+            elif library and cmd == "items.list":
+                data = [dict(i) for i in LIB_ITEMS if str(i["meeting_id"]) == str(req.get("args", {}).get("meeting"))]
             elif library and cmd == "notes.get":
                 data = {"text": LIB_NOTES.get(str(req.get("args", {}).get("meeting")), ""), "stale": False}
             elif drop and cmd == "transcript.get":

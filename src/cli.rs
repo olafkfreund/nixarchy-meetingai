@@ -42,8 +42,9 @@ const USAGE: &str = concat!(
     "  nixarchy-meetingai ctl CMD [JSON]   send one command, e.g. ctl state.get\n",
     "                                      or ctl chat.send '{\"text\":\"hi\"}'\n",
     "  nixarchy-meetingai ctl --agent CMD [JSON]\n",
-    "                                      read-only, for AI agents: local-only interviews\n",
-    "                                      stay hidden and anything but reads is refused\n",
+    "                                      for AI agents: reads, plus item and speaker\n",
+    "                                      changes when the user allows them (setting\n",
+    "                                      mcp_allow_write); local-only interviews stay hidden\n",
     "  nixarchy-meetingai mcp              MCP server over stdio, for AI agents\n",
     "  nixarchy-meetingai --version | --help",
 );

@@ -205,6 +205,15 @@ pub struct ItemsUpdate {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ItemsCreate {
+    pub meeting: String,
+    pub kind: String,
+    pub text: String,
+    pub owner: Option<String>,
+    pub due: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ScreenshotsList {
     pub meeting: String,
 }

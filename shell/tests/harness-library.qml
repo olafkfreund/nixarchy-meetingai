@@ -65,6 +65,8 @@ ShellRoot {
     // the overlay's own Escape handler, so changing it is caught
     function pressEscape(lib) { overlay.escapePressed(); }
     // card geometry sets, then dumps one tick later (layout needs a pass): wide (100%/150%) and narrow, units around the wide threshold
+    property var opened: []   // links the Filed buttons asked to open (#133)
+    property int tail: 0      // phases after the geometry queue
     property var queue: []
     property bool queueRun: false
     function applyEntry(e, lib) {
@@ -87,6 +89,7 @@ ShellRoot {
             } else if (root.phase === 4) {
                 overlay.showLibrary("settings");   // the session list loads on a tab change
             } else if (root.phase === 5) {
+                root.out.writeLabel = root.visibleText(card, "Let AI agents change items and speaker names") !== "";   // the override, not the daemon's label
                 overlay.showLibrary("restore");
             } else if (root.phase === 7) {
                 Geo.dump(card, overlay.ctl, "library", overlay.winW, overlay.winH);   // before any search or selection
@@ -209,8 +212,38 @@ ShellRoot {
                 root.queue.push({ tag: "restore", w: 0 });
                 root.queueRun = true;
             } else if (root.phase > 38 && !root.queueRun) {
-                console.log("LIBRARY " + JSON.stringify(root.out));
-                Qt.quit();
+                root.tail++;
+                if (root.tail === 1) {   // #133: Filed, live refresh, and the items panel's Filed
+                    lib.client.opener = function(u) { root.opened.push(String(u)); };   // never a real browser
+                    overlay.showLibrary("restore");
+                } else if (root.tail === 2) {
+                    r = root.row(card, "openNotes", "Fake standup");
+                    if (r) r.clicked();
+                } else if (root.tail === 5) {
+                    var fb = root.find(card, "filed0");
+                    root.out.libFiledShown = !!fb && String(fb.text).indexOf("Filed") === 0 && String(fb.tooltipText) === "https://example.test/issues/42";
+                    if (fb) fb.clicked();
+                    root.out.libFiledOpened = root.opened.join(",");
+                    lib.meetingItems = [];
+                    lib.client.onEvent({ event: "items.updated", meeting: 3 });   // another meeting: the selection is left alone
+                } else if (root.tail === 6) {
+                    root.out.otherLeftAlone = lib.meetingItems.length === 0;
+                    lib.client.onEvent({ event: "items.updated", meeting: 1 });
+                } else if (root.tail === 7) {
+                    root.out.selectedRefreshed = lib.meetingItems.length === 1;
+                    overlay.library = false;
+                    lib.client.settings = Object.assign({}, lib.client.settings, { meeting_mode: "team_meeting" });
+                    lib.client.setItems([Object.assign({}, lib.meetingItems[0] || {}, { meeting_id: "m2" })]);
+                } else if (root.tail === 8) {
+                    var pb = root.find(card, "filedItem");
+                    root.out.panelFiledShown = !!pb;
+                    root.opened = [];
+                    if (pb) pb.clicked();
+                    root.out.panelFiledOpened = root.opened.join(",");
+                } else if (root.tail === 9) {
+                    console.log("LIBRARY " + JSON.stringify(root.out));
+                    Qt.quit();
+                }
             }
         }
     }

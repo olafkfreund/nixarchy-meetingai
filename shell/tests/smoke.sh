@@ -236,6 +236,10 @@ want("noResultsEarly", False)
 want("emptyBefore", "Select a meeting to read its notes")
 want("chatEmpty", "Chats have no notes. Use Restore to open this one.")
 want("backSearch", "Fake")
+for key in ("writeLabel", "libFiledShown", "otherLeftAlone", "selectedRefreshed", "panelFiledShown"):
+    want(key, True)   # #133: the switch's label, Filed in the Library and the items panel, live refresh
+want("libFiledOpened", "https://example.test/issues/42")
+want("panelFiledOpened", "https://example.test/issues/42")
 want("loading", "Loading notes\u2026")
 want("quickLoading", "Loading notes\u2026")
 want("quickEmpty", "No notes yet for this meeting.")

@@ -54,6 +54,8 @@ Item {
     signal notesUpdated(var meeting)
     signal notesTyped(var meeting)   // notes.typed.changed (#128)
     signal recipesChanged()          // recipes.changed (#129)
+    signal itemsChangedFor(var meeting)      // every items.updated, for the Library's selected meeting (#133)
+    signal speakerRenamedFor(var meeting)    // every speakers.renamed (#133)
     signal levels(real mic, real system)   // every levels sample, repeats included, for the compact meters (#159)
     signal briefReady(var start, string key)   // brief.ready (#130): a calendar meeting is about to start
     signal notesReady(var meeting, var local)   // a meeting's end-of-meeting notes saved; local may be undefined
@@ -186,6 +188,10 @@ Item {
         if (e.indexOf("local_only: ") === 0) return e.slice(12);
         return e;
     }
+
+    // A filed item's link opens outside the app; tests replace the opener (#133).
+    property var opener: function(url) { Qt.openUrlExternally(url); }
+    function openLink(url) { root.opener(String(url)); }
 
     function refreshItems(meeting) {
         root.send("items.list", { meeting: meeting }, function(r) { if (r.ok) root.setItems(r.data || []); });
@@ -411,7 +417,7 @@ Item {
         case "answer.done": root.answering = false; root.answerDone(); if (ev.provider) root.now = Object.assign({}, root.now, { provider: String(ev.provider), model: String(ev.model || root.now.model) }); break;
         case "answer.error": if (ev.turn === undefined || ev.turn === root.now.turn || root.now.turn === -2) root.answerFailed(String(ev.message || ev.error || "")); break;
         case "suggestion": if (ev.turn === root.now.turn) root.suggestions = root.suggestions.concat([String(ev.text)]).slice(0, 3); break;
-        case "speakers.renamed": root.speakerRenamed(ev); break;
+        case "speakers.renamed": root.speakerRenamed(ev); root.speakerRenamedFor(ev.meeting); break;
         case "transcript.edited":
             for (var e = 0; e < lines.count; e++) {
                 if (lines.get(e).who === "answer") lines.setProperty(e, "changedAfter", true);
@@ -426,7 +432,7 @@ Item {
             for (var b = 0; b < lines.count; b++) if (lines.get(b).lineId === ev.id) lines.setProperty(b, "bookmarked", ev.on === true);
             break;
         case "notice": if (ev.kind === "providers") root.providerNotice = String(ev.text || ""); else root.addRow("notice", "", String(ev.text || ""), false); break;
-        case "items.updated": if (ev.meeting === root.state.meeting) root.refreshItems(ev.meeting); break;
+        case "items.updated": if (ev.meeting === root.state.meeting) root.refreshItems(ev.meeting); root.itemsChangedFor(ev.meeting); break;
         case "earlier_item": if (ev.meeting === root.state.meeting) root.earlierItem = { item: ev.item || ({}), quote: String(ev.quote || ""), line: ev.line, meeting: ev.meeting, new_item: ev.new_item }; break;
         case "questions.updated": if (ev.candidate === root.shownCandidate) root.refreshCand(); break;
         case "notes.attempt_started":
