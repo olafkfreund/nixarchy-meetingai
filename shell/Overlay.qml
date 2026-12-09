@@ -154,6 +154,7 @@ Item {
 
     function open(payloadJson) {
         var wasOpen = root.opened;
+        if (!wasOpen) root.pickers = ({});   // a picker whose close never came cannot keep it lowered
         root.opened = true;
         root.setupDismissed = false;
         var p = {};
@@ -240,12 +241,24 @@ Item {
             screen: [root.winW, root.winH], geom: root.geom, noFocus: win.WlrLayershell.keyboardFocus === WlrKeyboardFocus.None,
             maskIsCard: win.mask.item === card, scrim: win.contentItem.children.some(function(c) { return c.objectName === "scrim" && c.visible; }),
             answerRoom: compactNow.answerRoom, answerLine: metrics.nowBody, cardAlpha: card.color.a,
+            layer: win.WlrLayershell.layer === WlrLayer.Bottom ? 1 : win.WlrLayershell.layer === WlrLayer.Overlay ? 3 : -1,
+            focus: win.WlrLayershell.keyboardFocus === WlrKeyboardFocus.None ? "none" : "onDemand", shown: win.visible,
             compactKeys: keys.map(function(k) { return Number(st["compact_" + k]); }), overlayKeys: keys.map(function(k) { return Number(st["overlay_" + k]); })
         };
     }
     readonly property real ctl: metrics.ctl
 
+    // File pickers open now, by name (#162). While any is open the overlay goes below ordinary
+    // windows, where the picker is drawn, and takes no keys. A reopen clears it; a summon keeps it.
+    property var pickers: ({})
+    readonly property bool picking: Object.keys(root.pickers).length > 0
+    function pickerSeen(name, shown) {
+        var next = Object.assign({}, root.pickers);
+        if (shown) next[name] = true; else delete next[name];
+        root.pickers = next;
+    }
     function close() {
+        if (!root.opened) return;   // the shell's hide() calls close() back (#162)
         root.opened = false;
         if (root.shell && typeof root.shell.hide === "function") root.shell.hide(root.pluginId);
     }
@@ -359,8 +372,8 @@ Item {
         color: "transparent"
         exclusionMode: ExclusionMode.Ignore
         WlrLayershell.namespace: "nixarchy-meetingai"
-        WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.keyboardFocus: root.compact ? WlrKeyboardFocus.None : WlrKeyboardFocus.OnDemand
+        WlrLayershell.layer: root.picking ? WlrLayer.Bottom : WlrLayer.Overlay
+        WlrLayershell.keyboardFocus: root.compact || root.picking ? WlrKeyboardFocus.None : WlrKeyboardFocus.OnDemand
 
         // While recording the window only takes input over the card; clicks elsewhere reach the apps below.
         function syncArea() {
@@ -540,6 +553,7 @@ Item {
                     }
                     FolderDialog {
                         id: exportPromptDialog
+                        onVisibleChanged: root.pickerSeen("exportPrompt", visible)
                         onAccepted: {
                             var p = decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, ""));
                             root.chooseExportFolder(p);
@@ -552,6 +566,7 @@ Item {
                     settingsHeader: settingsControls
                     onConfirmRequested: function(message, label, yes, options) { root.ask(message, label, yes, options); }
                     onCloseRequested: root.library = false
+                    onPickerShown: function(name, shown) { root.pickerSeen(name, shown); }
                     visible: root.library
                     client: backend
                     theme: metrics
@@ -571,6 +586,7 @@ Item {
                     Composer {
                         id: composer
                         theme: metrics
+                        onPickerShown: function(name, shown) { root.pickerSeen(name, shown); }
                         anchors.bottom: parent.bottom
                         width: parent.width
                         team: root.team

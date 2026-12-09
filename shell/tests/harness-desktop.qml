@@ -82,12 +82,39 @@ ShellRoot {
     property int briefCount: 0
     QtObject {   // stand-in for the shell: summon hands the payload to the overlay's open(), as Omarchy's shell does
         id: shellStub
+        property int hides: 0
         function summon(id, payload) { root.summoned.push(payload); overlay.open(payload); return true; }
         function toggle(id, payload) { return true; }
+        // As Omarchy's shell does: hide() calls the panel's close() back (#162).
+        function hide(id) { shellStub.hides++; overlay.close(); return true; }
     }
+    property int base: 0
+    // #162: the Composer and the Library, found while visible and kept (find() skips hidden items).
+    function keyed(it, depth) {
+        if (!it || (depth || 0) > 60) return null;
+        if (typeof it.fieldKey === "function") return it;
+        var kids = it.children || [];
+        for (var i = 0; i < kids.length; i++) { var f = keyed(kids[i], (depth || 0) + 1); if (f) return f; }
+        return null;
+    }
+    function libraryOf(it, depth) {
+        if (!it || (depth || 0) > 60) return null;
+        if (typeof it.capHeadings === "function") return it;
+        var kids = it.children || [];
+        for (var i = 0; i < kids.length; i++) { var f = libraryOf(kids[i], (depth || 0) + 1); if (f) return f; }
+        return null;
+    }
+    property var comp: null
+    property var libObj: null
+    property var draftInput: null
+    property var before: null
+    property int waits: 0
+    property bool recordingSeen: false
+    function lowered(d) { return d.layer === 1 && d.focus === "none" && d.shown === true; }
+    function state() { var d = overlay.compactDump(); return { geom: JSON.stringify(d.geom), library: d.library, tab: root.libObj.tab, selected: root.libObj.selectedId, draft: String(root.draftInput.text) }; }
     Client { id: tc }
     Service { id: svc; shell: shellStub }
-    Overlay { id: overlay; Component.onCompleted: overlay.open("{}") }
+    Overlay { id: overlay; shell: shellStub; Component.onCompleted: overlay.open("{}") }
     Timer {
         interval: 400; repeat: true; running: true
         onTriggered: {
@@ -317,6 +344,77 @@ ShellRoot {
                 overlay.setCompact(false);
             } else if (root.phase === 96) {
                 root.out.fullAlpha = overlay.compactDump().cardAlpha === 1;
+            } else if (root.phase === 97) {   // #162: closing once, with a shell whose hide() calls close() back
+                overlay.open("{}");
+                overlay.library = false;
+                overlay.lastOpen = false;
+                overlay.previewText = "";
+            } else if (root.phase === 98) {   // Escape: close() calls hide() once; hide's close() returns at once
+                root.base = shellStub.hides;
+                overlay.escapePressed();
+                root.out.closedOnce = !overlay.opened && shellStub.hides === root.base + 1;
+            } else if (root.phase === 99) {   // the shell's own hide: hide, close, hide, close (returns)
+                overlay.open("{}");
+                root.base = shellStub.hides;
+                shellStub.hide("nixarchy.meetingai");
+                root.out.shellHide = !overlay.opened && shellStub.hides === root.base + 2;
+            } else if (root.phase === 100) {
+                overlay.open("{}");
+                root.out.reopened = overlay.opened;
+            } else if (root.phase === 101) {   // #162 pickers: full view, a draft typed, the Library on a meeting
+                overlay.setCompact(false);
+                root.comp = root.keyed(card);
+                root.libObj = root.libraryOf(card);
+                root.draftInput = root.find(card, "composerInput");
+                if (root.draftInput) root.draftInput.text = "draft text";
+                overlay.showLibrary("restore");
+                root.libObj.selectById("1");
+            } else if (root.phase === 102) {
+                root.before = root.state();
+                root.out.libraryShown = root.before.library === true;   // the state compared below includes it
+                root.comp.pickerShown("attach", true);   // through the Composer's signal, as its dialog does
+            } else if (root.phase === 103) {
+                var d1 = overlay.compactDump();
+                root.out.pickLowered = d1.layer === 1 && d1.focus === "none" && d1.shown && overlay.opened
+                    && JSON.stringify(root.state()) === JSON.stringify(root.before);
+                root.libObj.pickerShown("profileAttach", true);   // a second picker, through the Library's signal
+                root.comp.pickerShown("attach", false);
+            } else if (root.phase === 104) {
+                root.out.pickStillLow = root.lowered(overlay.compactDump());
+                root.libObj.pickerShown("profileAttach", false);
+            } else if (root.phase === 105) {
+                var d2 = overlay.compactDump();
+                root.out.pickRestored = d2.layer === 3 && d2.focus === "onDemand" && d2.shown
+                    && JSON.stringify(root.state()) === JSON.stringify(root.before);
+                overlay.setCompact(true);
+                tc.send("test.recording", { on: true });
+            } else if (root.phase === 106) {   // wait until the overlay sees the recording
+                var oc = root.overlayClient(overlay);
+                if (!(oc && oc.recording) && root.waits++ < 5) { root.phase--; return; }
+                root.recordingSeen = !!oc && oc.recording;   // never started: the recording check below fails
+                overlay.pickerSeen("exportPrompt", true);   // the overlay's own dialog reports here
+            } else if (root.phase === 107) {
+                var oc2 = root.overlayClient(overlay);
+                root.out.pickCompactRecording = root.recordingSeen && !!oc2 && oc2.recording && overlay.compactDump().compact
+                    && root.lowered(overlay.compactDump());
+                overlay.pickerSeen("exportPrompt", false);
+                var d3 = overlay.compactDump();
+                root.out.compactFocusBack = d3.focus === "none" && d3.layer === 3;   // compact's own rule
+                tc.send("test.recording", { on: false });
+                overlay.setCompact(false);
+            } else if (root.phase === 108) {   // a summon keeps a live picker; a reopen clears a stale one
+                root.comp.pickerShown("attach", true);
+                overlay.open("{}");
+                root.out.summonKeeps = root.lowered(overlay.compactDump());
+                root.comp.pickerShown("attach", false);
+                root.libObj.pickerShown("exportFolder", true);   // its close never comes
+                overlay.close();
+                overlay.open("{}");
+                root.out.reopenClears = overlay.compactDump().layer === 3;
+                root.comp.pickerShown("attach", true);
+                root.libObj.pickerShown("exportFolder", false);   // late: must not raise it over attach
+                root.out.lateCloseKeepsOther = root.lowered(overlay.compactDump());
+                root.comp.pickerShown("attach", false);
                 console.log("DESKTOP " + JSON.stringify(root.out));
                 Qt.quit();
             }

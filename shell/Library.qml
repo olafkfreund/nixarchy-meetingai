@@ -69,6 +69,7 @@ Item {
     property bool askSeries: false    // scope: the selected meeting's series instead of all meetings
     property string linesDoneFor: ""
     signal closeRequested()
+    signal pickerShown(string name, bool shown)   // a file picker opened or closed (#162)
     readonly property bool wideNotes: root.width >= Style.space(760) * theme.ts
     property bool narrowNotes: false
     onWideNotesChanged: { if (wideNotes) narrowNotes = false; }   // narrowing again keeps the list until a meeting is chosen
@@ -1463,6 +1464,7 @@ Item {
             }
             FileDialog {
                 id: attachDialog
+                onVisibleChanged: root.pickerShown("profileAttach", visible)
                 nameFilters: ["Documents (*.pdf *.txt *.md)"]
                 onAccepted: {
                     var p = decodeURIComponent(String(selectedFile).replace(/^file:\/\//, ""));
@@ -2031,6 +2033,7 @@ Item {
         }
         FolderDialog {
             id: exportFolderDialog
+            onVisibleChanged: root.pickerShown("exportFolder", visible)
             onAccepted: {
                 var p = decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, ""));
                 root.setExportFolder(p);
