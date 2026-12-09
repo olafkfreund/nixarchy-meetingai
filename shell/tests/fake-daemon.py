@@ -145,6 +145,7 @@ GROUND_SOURCES = [
     {"kind": "notes", "id": "old-1", "t0": 600.0, "t1": 912.0, "speaker": "", "snippet": "Earlier migration notes"},
 ]
 RENAMED = [False]
+ASK = {"error": False, "slow": False, "series": False}   # meetings.ask in grounded mode (#132)
 TYPED = []            # typed notes (#128): {"id", "meeting", "t", "text"}
 TYPED_STALE = set()   # meetings whose typed notes changed: notes.get says stale
 TYPED_IDS = [0]       # monotonic, like the AUTOINCREMENT table
@@ -751,6 +752,10 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send({"id": req.get("id"), "ok": False, "error": "missing origin shell"})
                 os._exit(1)
             log(cmd + (" " + str(req.get("args", {}).get("key")) if cmd == "settings.set" else " " + str(req.get("args", {}).get("language")) if cmd == "meeting.language.set" else "") + (" title=" + str(req.get("args", {}).get("title", "")) + (" new" if req.get("args", {}).get("new") else "") + " reason=" + ("call" if req.get("args", {}).get("reason") == "call" else "user") if cmd == "record.start" else "") + (" reason=" + str(req.get("args", {}).get("reason")) if cmd == "record.stop" and req.get("args", {}).get("reason") else "") + (" gen=" + str(req.get("args", {}).get("gen")) if cmd == "record.keep" else "") + (" line=" + str(req.get("args", {}).get("line")) + " text=" + str(req.get("args", {}).get("text", "")) if cmd == "chat.send" and req.get("args", {}).get("line") else " text=" + str(req.get("args", {}).get("text", "")) if cmd == "chat.send" else "") + (" app_request" if cmd == "chat.send" and req.get("args", {}).get("app_request") else ""))
+            if grounded and cmd in ("test.ask_error", "test.ask_slow", "test.ask_series"):   # #132
+                ASK[cmd[len("test.ask_"):]] = bool(req.get("args", {}).get("on", True))
+                self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
             if desktop and cmd.startswith("test."):
                 a = req.get("args", {})
                 if cmd == "test.cast":
@@ -1051,6 +1056,21 @@ class Handler(socketserver.StreamRequestHandler):
                     threading.Timer(1.0, self.send, args=(reply,)).start()
                 else:
                     self.send(reply)
+                continue
+            if grounded and cmd == "meetings.ask":   # #132: one notes source and one line in the other meeting
+                log("payload meetings.ask " + json.dumps(req.get("args", {}), sort_keys=True))
+                if ASK["error"]:
+                    ASK["error"] = False
+                    reply = {"id": req["id"], "ok": False, "error": "The provider did not answer in time"}
+                else:
+                    reply = {"id": req["id"], "ok": True, "data": {
+                        "answer": "The migration moved to Tuesday [M1] and Dana agreed [M2.1].", "searched": 2, "provider": "claude-sub", "cloud": True,
+                        "sources": [{"kind": "notes", "meeting": "m2", "title": "Other meeting", "started_at": "2026-10-29 09:00:00"},
+                                    {"kind": "line", "meeting": "m1", "title": "Fake standup", "started_at": "2026-10-30 09:00:00", "id": "old-1", "t0": 61.0, "speaker": "Speaker 2", "snippet": "Old migration detail"}]}}
+                threading.Timer(1.2 if ASK["slow"] else 0.3, self.send, args=(reply,)).start()
+                continue
+            if grounded and cmd == "series.suggest" and ASK["series"]:
+                self.send({"id": req["id"], "ok": True, "data": {"series": {"id": "s9", "name": "Platform standup"}, "suggestion": None}})
                 continue
             if grounded and cmd == "transcript.get":
                 args = req.get("args", {})

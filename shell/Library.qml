@@ -62,6 +62,11 @@ Item {
     }
     property string menuFor: ""
     property var lineHits: []         // transcript.search rows for the query
+    // Ask across meetings (#132): one question at a time; a reply whose seq is stale is dropped.
+    property bool asking: false
+    property int askSeq: 0
+    property var askCard: null        // {question, answer, sources, searched, provider, cloud, error}
+    property bool askSeries: false    // scope: the selected meeting's series instead of all meetings
     property string linesDoneFor: ""
     signal closeRequested()
     readonly property bool wideNotes: root.width >= Style.space(760) * theme.ts
@@ -171,6 +176,7 @@ Item {
         root.recapStatus = ""; root.recapError = "";
         root.notesRequest++;
         root.notesProcessing = false;
+        root.askSeries = false;
         root.seriesInfo = null; root.seriesOffer = null; root.seriesHidden = false; root.seriesBackfill = true; root.seriesError = ""; root.seriesRequest++;
         root.notesChunks = []; root.meetingItems = []; root.minorOpen = false; root.meetingBookmarks = []; root.meetingShots = []; root.shotOpen = ""; root.shotData = "";
         if (s.kind !== "meeting") { root.notesPhase = ""; return; }
@@ -377,6 +383,28 @@ Item {
     }
 
     function match(s) { return root.query === "" || String(s).toLowerCase().indexOf(root.query.toLowerCase()) >= 0; }
+    function ask() {
+        var q = root.query.trim();
+        if (q.length < 3 || root.asking) return;
+        var seq = ++root.askSeq;
+        var args = { question: q };
+        if (root.askSeries && root.seriesInfo) args.series = String(root.seriesInfo.id);
+        root.asking = true;
+        root.askCard = { question: q, answer: "", sources: [], searched: 0, provider: "", cloud: false, error: "" };
+        root.client.send("meetings.ask", args, function(r) {
+            if (seq !== root.askSeq) return;
+            root.asking = false;
+            root.askCard = r.ok ? Object.assign({ question: q, error: "" }, r.data || {})
+                : { question: q, answer: "", sources: [], searched: 0, error: root.client.plainError(r.error || "request failed") };
+        });
+    }
+    function closeAsk() { root.askSeq++; root.asking = false; root.askCard = null; }
+    function askDate(s) { var t = root.when({ started_at: s.started_at }); return t ? Qt.formatDate(new Date(t), Qt.locale().dateFormat(Locale.ShortFormat)) : ""; }
+    function askChipText(s) { return String(s.title || "Meeting") + " · " + root.askDate(s) + (s.kind === "line" ? " " + root.client.fmtTime(Number(s.t0) || 0) : ""); }
+    function openAskSource(s) {
+        if (s.kind === "line") root.openHit({ meeting: String(s.meeting), id: String(s.id) });
+        else root.selectById(String(s.meeting));
+    }
 
     function endpointHost(url) {
         var m = String(url || "").match(/^https?:\/\/([^\/]+)/);
@@ -488,7 +516,7 @@ Item {
     property string recipeError: ""
     onProvModeChanged: { root.formEpoch++; if (root.provMode !== "form") { provKey.text = ""; root.testMessage = ""; root.testingProvider = false; } }
     onTabChanged: { root.error = ""; root.provMode = ""; root.narrowNotes = false; root.load(); }
-    onVisibleChanged: { if (!visible) { root.provMode = ""; root.narrowNotes = false; } }   // closing drops a typed key
+    onVisibleChanged: { if (!visible) { root.provMode = ""; root.narrowNotes = false; root.closeAsk(); } }   // closing drops a typed key and an ask
     onPromptModeChanged: root.loadPrompt()
     onPromptKindChanged: root.loadPrompt()
     Component.onCompleted: root.load()
@@ -537,12 +565,40 @@ Item {
 
         PanelSeparator {}
 
-        Input {
-            objectName: "search"
-            ts: root.theme.ts
+        Row {
             width: parent.width
-            placeholderText: root.tab === "restore" ? "Search meetings, chats and transcripts" : "Search settings, chats, profiles"
-            onTextChanged: { root.query = text; root.search(); root.linesDoneFor = ""; linesTimer.restart(); }
+            spacing: Style.spacing.xs
+            Input {
+                objectName: "search"
+                ts: root.theme.ts
+                width: parent.width - (askRow.visible ? askRow.width + parent.spacing : 0)
+                placeholderText: root.tab === "restore" ? "Search meetings, chats and transcripts" : "Search settings, chats, profiles"
+                onTextChanged: { root.query = text; root.search(); root.linesDoneFor = ""; linesTimer.restart(); }
+            }
+            Row {   // ask the field's text across meetings (#132); Enter still searches
+                id: askRow
+                visible: root.tab === "restore"
+                spacing: Style.spacing.xs
+                IconButton {
+                    objectName: "askScope"
+                    visible: !!root.seriesInfo
+                    ts: root.theme.ts
+                    bordered: true
+                    text: root.askSeries && root.seriesInfo ? String(root.seriesInfo.name) : "All meetings"
+                    tooltipText: "Ask across all meetings, or only this meeting's series"
+                    onClicked: root.askSeries = !root.askSeries
+                }
+                IconButton {
+                    objectName: "askButton"
+                    ts: root.theme.ts
+                    bordered: true
+                    enabled: root.query.trim().length >= 3 && !root.asking
+                    opacity: enabled ? 1 : 0.5
+                    text: "Ask"
+                    tooltipText: "Ask this across your meetings; the answer cites them"
+                    onClicked: root.ask()
+                }
+            }
         }
         UiText {
             objectName: "noResults"
@@ -575,6 +631,97 @@ Item {
             text: root.exportStatus
             color: Commons.Color.popups.text
             font.pixelSize: root.theme.caption
+        }
+        Rectangle {   // the answer to an ask across meetings (#132)
+            id: askBox
+            objectName: "askCard"
+            visible: root.tab === "restore" && root.askCard !== null
+            width: parent.width
+            height: visible ? Math.min(askCol.implicitHeight + Style.spacing.sm * 2, Style.space(320) * root.theme.ts) : 0
+            radius: root.theme.radius
+            color: Qt.alpha(Commons.Color.foreground, 0.06)
+            border.color: Qt.alpha(Commons.Color.popups.border, 0.6)
+            Flickable {
+                anchors.fill: parent; anchors.margins: Style.spacing.sm
+                contentHeight: askCol.implicitHeight
+                clip: true
+                Column {
+                    id: askCol
+                    width: parent.width
+                    spacing: Style.spacing.xs
+                    RowLayout {
+                        width: parent.width
+                        UiText {
+                            objectName: "askQuestion"
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText; wrapMode: Text.Wrap
+                            text: root.askCard ? String(root.askCard.question) : ""
+                            color: Commons.Color.popups.text; font.pixelSize: root.theme.body; font.bold: true
+                        }
+                        IconButton { objectName: "askClose"; ts: root.theme.ts; iconText: String.fromCodePoint(0xf0156); tooltipText: "Close the answer"; onClicked: root.closeAsk() }
+                    }
+                    UiText {
+                        objectName: "askStatus"
+                        visible: root.asking || (root.askCard !== null && root.askCard.error !== "")
+                        width: parent.width
+                        textFormat: Text.PlainText; wrapMode: Text.Wrap
+                        text: root.asking ? "Asking across meetings…" : root.askCard ? "Error: " + root.askCard.error : ""
+                        color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption
+                    }
+                    UiText {
+                        objectName: "askAnswer"
+                        visible: !root.asking && root.askCard !== null && String(root.askCard.answer || "") !== ""
+                        width: parent.width
+                        textFormat: Text.MarkdownText; wrapMode: Text.Wrap
+                        text: root.askCard ? String(root.askCard.answer || "") : ""
+                        color: Commons.Color.popups.text; font.pixelSize: root.theme.body
+                        onLinkActivated: function(link) { Qt.openUrlExternally(link); }
+                    }
+                    Flow {
+                        objectName: "askSources"
+                        visible: !root.asking && root.askCard !== null && (root.askCard.sources || []).length > 0
+                        width: parent.width
+                        spacing: Style.spacing.xs
+                        UiText { height: root.theme.ctl; verticalAlignment: Text.AlignVCenter; textFormat: Text.PlainText; text: "Based on"; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption }
+                        Repeater {
+                            model: root.askCard ? root.askCard.sources || [] : []
+                            IconButton {
+                                required property var modelData
+                                required property int index
+                                objectName: "askChip" + index
+                                ts: root.theme.ts
+                                bordered: true
+                                text: root.askChipText(modelData)
+                                tooltipText: modelData.kind === "line" && root.client.recording && String(modelData.meeting) !== root.client.currentMeeting
+                                    ? "Opens after the recording" : String(modelData.snippet || "Open this meeting's notes")
+                                onClicked: root.openAskSource(modelData)
+                            }
+                        }
+                    }
+                    RowLayout {
+                        visible: !root.asking && root.askCard !== null && root.askCard.error === ""
+                        width: parent.width
+                        UiText {
+                            objectName: "askFrom"
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText; wrapMode: Text.Wrap
+                            text: root.askCard ? "From " + Number(root.askCard.searched || 0) + (Number(root.askCard.searched) === 1 ? " meeting" : " meetings")
+                                + (root.askCard.provider ? " · answered by " + root.askCard.provider + (root.askCard.cloud ? " · cloud" : "") : "") : ""
+                            color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption
+                        }
+                        IconButton {
+                            id: askCopy
+                            objectName: "askCopy"
+                            property bool copied: false
+                            visible: root.askCard !== null && String(root.askCard.answer || "") !== ""
+                            ts: root.theme.ts
+                            text: copied ? "Copied" : "Copy"
+                            onClicked: { root.client.copy(String(root.askCard.answer)); copied = true; askCopied.restart(); }
+                            Timer { id: askCopied; interval: 1500; onTriggered: askCopy.copied = false }
+                        }
+                    }
+                }
+            }
         }
         Item {
             visible: root.tab === "restore"
