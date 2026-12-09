@@ -15,9 +15,11 @@ files:
   - src/daemon/ask.rs
   - src/daemon/session.rs
   - src/daemon/protocol.rs
+  - src/daemon/server.rs
+  - tests/daemon_flow.rs
   - shell/Library.qml
   - shell/tests/fake-daemon.py
-  - shell/tests/harness-library.qml
+  - shell/tests/harness-grounded.qml
   - shell/tests/smoke.sh
   - README.md
 dependencies: []
@@ -137,14 +139,65 @@ reply shape, and step 3 describes both. So `coders:` is empty.
   always answers `ok`. A sibling `reply_test_provider(d, marker, reply)`
   takes the reply text, so citation tests can return `[M1] … [M1.2]`. The
   existing helper is left as it is.
-- **Shell test home:** `harness-library.qml` (already used for the restore
-  tab, line hits and `openHit`), with `meetings.ask` answered by
-  `fake-daemon.py`.
+- **Shell test home:** `harness-grounded.qml`. It already drives the
+  Library's line hits through `openHit` into a restored meeting whose rows
+  replay (`harness-grounded.qml:77`–`:106`, the fake's grounded
+  `session.restore`), so a line chip can be followed until the line really
+  opens. `meetings.ask` is answered by `fake-daemon.py` with that mode's
+  meeting and line ids.
+- **Retrieval order (refines the spec's 50 / 200 limits, so that filters
+  cannot starve the result):**
+  1. Per word, `meetings::search(c, word, 500)`, the repo's cap.
+  2. Drop ineligible meetings (`askable`, series) **before** any ranking
+     or limit.
+  3. Score each eligible meeting by distinct words matched; keep the best
+     12, ties to the newer.
+  4. For those 12 only, `search_lines(c, word, Some(meeting), 8)` per
+     word. The lines are deduplicated by line id, so a line matching two
+     words counts once, for the bonus and in the excerpt.
+  5. Add the line bonus (at most 3), re-rank, and keep 6.
+
+  `search_lines` is never called without a meeting, so newer out-of-scope
+  lines cannot use up a global limit. Shortcut: only the newest 500
+  matching meetings per word are seen; upgrade to a SQL eligibility filter
+  if a library grows past that.
+- **Budget admission:** meetings are admitted in **score** order until the
+  16,000-character budget is spent (a meeting that does not fit is skipped
+  whole, and the next one is tried). The admitted set is then labelled
+  `M1`… newest first.
+- **"Exact words" are substrings.** The existing helpers match with `instr`
+  and FTS phrases, so `plan` also finds `planet`. The approved spec chose
+  these helpers, so this is kept and the README says "meetings that
+  contain those words".
+- **Cloud while idle:** `cloud()` returns false without a live recording
+  (`session.rs:2026`), and the bar shows Cloud only while recording
+  (`BarWidget.qml:128`). The title job has the same rule. So
+  `RemoteTurn` covers an ask during a recording. For every ask, the reply
+  also carries `provider` (the config id) and `cloud` (whether it left the
+  machine), and the card shows "Answered by ‹provider›" with "· cloud"
+  when it did. The bar's idle behaviour is not changed.
+- **Not blocking the shell:** the socket reader runs commands in order
+  unless they are in its slow list (`server.rs:94`). `"meetings.ask"` is
+  added to that list, so a `record.stop` on the same connection is not
+  held behind an ask.
+- **Failures:**
+  - `chat_config` returning `None` gives `no_model(local)`
+    (`session.rs:1490`), the same message a question gets, with no
+    request sent;
+  - the time limit is `const ASK_TIMEOUT` (90 s; 1 s under `cfg(test)`),
+    and on expiry the reply is "The provider did not answer in time";
+  - `RemoteTurn` is a drop guard, so it is released on error and timeout
+    too, followed by `emit_state`.
+- **Library close:** the Library's `onVisibleChanged` (`Library.qml:491`)
+  also sets `asking = false`, `askCard = null` and bumps `askSeq`, and so
+  does × on the card, so a stale reply is ignored and Ask is usable again
+  after reopening.
 
 ## Steps
 
 1. Daemon (`src/daemon/ask.rs`, `mod.rs`, `protocol.rs`, `session.rs`).
    - `mod.rs`: `pub mod ask;`.
+   - `server.rs:94`: add `"meetings.ask"` to the slow-command list.
    - `protocol.rs`, beside `MeetingsSearch` (`:181`):
      `pub struct MeetingsAsk { pub question: String, pub series:
      Option<String> }`.
@@ -172,13 +225,39 @@ reply shape, and step 3 describes both. So `coders:` is empty.
        beside `"meetings.search"` (`:8763`). It is **not** added to the
        agent allowlist (`:8447`) or the mcp one, and an explicit test
        checks both refuse it.
+   - `tests/daemon_flow.rs`: on one socket connection, send
+     `meetings.ask` to a `provider_with` stub that waits about 2 s, then
+     `state.get`. The `state.get` reply arrives before the ask's.
    - Tests in `session.rs` (stub provider):
      - **the hint** without a provider call;
      - **no match** without a provider call;
-     - **ranking and series scope**, across four seeded meetings;
-     - **a local-only interview, and a meeting being recorded under
-       local-only (undecided), are never in the request body**, even when
-       they match best. The red run removes `askable` and sees them sent;
+     - **ranking, budget and scope**, across seven or more seeded
+       meetings:
+       - an older high-scoring meeting and a newer lower-scoring one
+         compete for the last budget, and the higher score wins;
+       - the admitted labels are newest first, and the 6-meeting cut and
+         `searched` are asserted;
+       - a line matching two words is excerpted once and counted once;
+       - the series scope keeps only that series;
+     - **filters before limits:** 60 newer out-of-scope meetings each
+       match the word, and one older in-scope meeting also does. The
+       older one is found, and only its markers reach the request body;
+     - **privacy**, with the request body checked for unique title, recap
+       and line markers:
+       - a local-only interview (`Some(true)`) is never sent;
+       - an undecided meeting (`None`) is never sent: the candidate
+         mismatch fixture (as at `session.rs:~11943`), with its
+         precondition `meeting_privacy == None` asserted first;
+       - an ordinary finished meeting is sent (positive control);
+       - the red run admits `None` in `askable` and sees the undecided
+         markers sent;
+     - **failures:**
+       - local-only with no local model gives the exact
+         `no_model(true)` text, and the stub sees no request;
+       - a stalled stub hits `ASK_TIMEOUT` and gives "The provider did not
+         answer in time";
+       - after either failure, `remote_turns` is back to 0;
+     - **reply fields:** `provider` and `cloud` are present;
      - **untagging:** a seeded line with `</meetings_excerpts>` stays
        inside the block in the request body;
      - **the caps** and leaving out a whole meeting;
@@ -193,7 +272,8 @@ reply shape, and step 3 describes both. So `coders:` is empty.
 
    → verify by `timeout 900 nix develop -c cargo test --lib ask` and
    `timeout 900 nix develop -c cargo test --lib meetings_ask`, then the
-   full `cargo test --lib` and `cargo clippy --all-targets -- -D warnings`.
+   full `timeout 900 nix develop -c cargo test` (integration tests
+   included) and `cargo clippy --all-targets -- -D warnings`.
    Heavy, so red runs are required: the privacy test without `askable`,
    and the untag test without `untag`.
 
@@ -230,23 +310,30 @@ reply shape, and step 3 describes both. So `coders:` is empty.
        - line chips `openHit({meeting, id})`; while
          `client.recording && meeting !== currentMeeting`, the tooltip is
          "Opens after the recording".
-   - `fake-daemon.py`: `meetings.ask` replies, after 0.3 s, with a fixed
-     answer and two sources, one notes and one line, pointing at two
-     existing fake meetings and a known line id. `test.ask_error` makes
-     the next ask fail.
-   - `harness-library.qml`: new phases at the end:
+   - the card shows "Answered by ‹provider›" (+ " · cloud") from the
+     reply;
+   - `onVisibleChanged` (`:491`) also clears `asking`, `askCard` and bumps
+     `askSeq`.
+   - `fake-daemon.py`: in grounded mode, `meetings.ask` replies after
+     0.3 s (1.5 s when `test.ask_slow` is set) with a fixed answer, and two
+     sources: notes of one grounded meeting, and a line of another (a
+     known `GROUND_ROWS` id). `test.ask_error` makes the next ask fail.
+   - `harness-grounded.qml`: new phases at the end:
      1. type a query, check Enter still searches;
      2. Ask: the card shows "Asking…", then the answer, "From 2 meetings"
         and 2 chips;
      3. Copy puts the answer on the clipboard;
      4. the notes chip selects that meeting;
      5. × closes it, and an ask closed before its reply stays closed;
+        closing the Library during a slow ask, reopening it and asking
+        again works, and the older reply is ignored;
      6. with a series selected, the scope shows its name and the request
         carries `series`;
      7. the error path.
 
-     The line chip is checked last, since it restores the meeting
-     (`pendingJump` set, `session.restore` sent).
+     The line chip is checked last: it restores the other meeting, and
+     the check waits until that line is the one opened and outlined, as
+     the existing `lineHit0` check does (`harness-grounded.qml:106`).
    - `smoke.sh`: assert the new harness fields.
 
    → verify by `nix develop .#shell -c bash shell/tests/smoke.sh`, then
@@ -286,7 +373,7 @@ reply shape, and step 3 describes both. So `coders:` is empty.
 
 ## Tests
 
-- `timeout 900 nix develop -c cargo test --lib` → pass (rerun the known
+- `timeout 900 nix develop -c cargo test` (lib and integration) → pass (rerun the known
   flaky lock test alone if it fails).
 - `cargo clippy --all-targets -- -D warnings` → clean.
 - `smoke.sh`, `lint.sh`, `keys.sh` → pass.
@@ -303,3 +390,13 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 8 findings
+- codex r1 F1 [blocker] Cloud stays off for an idle Library ask (cloud() needs a live recording; bar shows Cloud only while recording) => fixed (plan draft: RemoteTurn kept for asks during a recording; reply carries provider and cloud, and the card names the provider; idle bar unchanged, as for the title job)
+- codex r1 F2 a slow ask blocks later commands on the same connection => fixed (plan draft: meetings.ask in server.rs slow list; daemon_flow test on one connection)
+- codex r1 F3 filtering after the SQL limits can hide every eligible result => fixed (plan draft: fetch 500, filter before ranking, lines per kept meeting; test with 60 newer out-of-scope meetings)
+- codex r1 F4 the privacy test does not exercise undecided privacy => fixed (plan draft: candidate-mismatch fixture with its None precondition, unique markers, a positive control, red run admitting None)
+- codex r1 F5 closing the Library can keep the answer or leave Ask disabled => fixed (plan draft: onVisibleChanged clears asking, askCard and bumps askSeq; close-during-ask test)
+- codex r1 F6 ranking and budget order need an observable check => fixed (plan draft: score-order admission, newest-first labels, seven-plus meetings, a two-word line counted once)
+- codex r1 F7 provider failure behaviour lacks checks => fixed (plan draft: no_model(local), ASK_TIMEOUT const, remote_turns back to 0)
+- codex r1 F8 shell check stops before the line opens; Rust suite narrowed to --lib => fixed (plan draft: harness-grounded replay path waits for the opened line; full cargo test)
