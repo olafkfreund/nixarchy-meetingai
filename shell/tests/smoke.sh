@@ -4,7 +4,7 @@
 # Needs a running Wayland session (the overlay is a layer-shell window).
 set -euo pipefail
 # QML problems show as warnings on stdout or stderr: a binding loop, a TypeError, a ReferenceError, any file.qml:line
-qml_bad='ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError'
+qml_bad='ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError|RangeError'
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 tree=${OMARCHY_SHELL_TREE:-/nix/store/gmshfnfmc8wrz4f85f49b3xx1j8a6v0l-nixarchy-omarchy-tree/shell}
@@ -319,6 +319,7 @@ want.update({
 want.update({
     "first": True, "meters": {"shown": True, "bars": [24, 24], "micVaries": True, "sysFlat": True, "frosted": True}, "room": True,
     "muted": True, "still": True, "refilled": True, "pausedFlat": True, "reopenedClear": True, "stopped": True, "fullAlpha": True,
+    "closedOnce": True, "shellHide": True, "reopened": True,
 })
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:

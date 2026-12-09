@@ -246,6 +246,7 @@ Item {
     readonly property real ctl: metrics.ctl
 
     function close() {
+        if (!root.opened) return;   // the shell's hide() calls close() back (#162)
         root.opened = false;
         if (root.shell && typeof root.shell.hide === "function") root.shell.hide(root.pluginId);
     }
