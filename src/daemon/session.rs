@@ -1887,6 +1887,7 @@ impl Daemon {
                         .await
             {
                 next.attendees = super::calendar::attendees(&raw);
+                next.attendee_emails = super::calendar::attendee_emails(&raw);
             }
         }
         if !enabled {
@@ -1914,10 +1915,13 @@ impl Daemon {
                         .as_ref()
                         .filter(|e| same(e))
                         .or(g.brief.as_ref().filter(|e| same(e)))
-                        .map(|e| e.attendees.clone())
+                        .map(|e| (e.attendees.clone(), e.attendee_emails.clone()))
                 };
                 match known {
-                    Some(names) => n.attendees = names,
+                    Some((names, emails)) => {
+                        n.attendees = names;
+                        n.attendee_emails = emails;
+                    }
                     None if !n.calendar_id.is_empty() && !n.event_id.is_empty() => {
                         if let Some(raw) = super::calendar::fetch_raw(
                             &self.gog_program,
@@ -1927,6 +1931,7 @@ impl Daemon {
                         .await
                         {
                             n.attendees = super::calendar::attendees(&raw);
+                            n.attendee_emails = super::calendar::attendee_emails(&raw);
                         }
                     }
                     None => {}
@@ -4845,6 +4850,9 @@ impl Daemon {
                 let current = g.calendar.as_ref().filter(|e| e.current(now));
                 let cal = current.map(|e| e.title.clone());
                 let attendees = current.map(|e| e.attendees.clone()).unwrap_or_default();
+                let attendee_emails = current
+                    .map(|e| e.attendee_emails.clone())
+                    .unwrap_or_default();
                 // Only a team meeting on one unambiguous recurring event gets a recurrence.
                 // "" records that the event was ambiguous, so the meeting is never inferred later.
                 let stamp = current
@@ -4891,6 +4899,12 @@ impl Daemon {
                         && meetings::set_attendees(g.db.connection(), id, &attendees).is_err()
                     {
                         tracing::warn!("could not store the meeting attendees");
+                    }
+                    if !attendee_emails.is_empty()
+                        && meetings::set_attendee_emails(g.db.connection(), id, &attendee_emails)
+                            .is_err()
+                    {
+                        tracing::warn!("could not store the meeting attendee addresses");
                     }
                     if let Some(rec) = &stamp
                         && meetings::set_recurrence(g.db.connection(), id, rec).is_err()
@@ -14062,6 +14076,7 @@ cat "$0.json"
             calendar_id: String::new(),
             event_id: String::new(),
             attendees: vec!["Kiran Rao".into()],
+            attendee_emails: vec!["kr@example.test".into()],
             ..Default::default()
         };
         d.inner.lock().calendar = Some(ev(now + 60_000));
@@ -14070,6 +14085,11 @@ cat "$0.json"
             .unwrap();
         let m = d.inner.lock().meeting_id.clone().unwrap();
         assert_eq!(d.inner.lock().named_meeting.as_deref(), Some(m.as_str()));
+        // The production meeting-start write stores the addresses too (#154).
+        assert_eq!(
+            meetings::attendee_emails(d.inner.lock().db.connection(), &m).unwrap(),
+            ["kr@example.test"]
+        );
         assert_eq!(
             meetings::attendees(d.inner.lock().db.connection(), &m).unwrap(),
             ["Kiran Rao"]

@@ -24,6 +24,8 @@ pub struct Event {
     pub event_id: String,
     /// Names for the glossary; never logged and not written to `calendar.json`.
     pub attendees: Vec<String>,
+    /// Addresses for a follow-up draft (#154); never logged and not written to `calendar.json`.
+    pub attendee_emails: Vec<String>,
     /// `recurringEventId`: shared by every occurrence of a recurring invite; empty for one-offs.
     pub recurring_id: String,
     /// Another linked event with a different id overlaps this one, so its recurrence is not trusted.
@@ -298,6 +300,7 @@ pub fn carry(held: Option<&Event>, next: &mut Event) -> bool {
                 && h.calendar_id == next.calendar_id =>
         {
             next.attendees.clone_from(&h.attendees);
+            next.attendee_emails.clone_from(&h.attendee_emails);
             false
         }
         _ => !next.event_id.is_empty() && !next.calendar_id.is_empty(),
@@ -379,6 +382,37 @@ pub fn attendees(raw_json: &str) -> Vec<String> {
     names
 }
 
+/// Recipient addresses from a raw event (#154): the same people as `attendees` (the user and
+/// rooms skipped), lower-cased, de-duplicated, at most 30, and only plain `local@domain` forms.
+pub fn attendee_emails(raw_json: &str) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let mut emails: Vec<String> = Vec::new();
+    for a in root["attendees"].as_array().into_iter().flatten() {
+        if a["self"].as_bool() == Some(true) || a["resource"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(email) = a["email"].as_str().map(|e| e.trim().to_lowercase()) else {
+            continue;
+        };
+        let plain = email.matches('@').count() == 1
+            && !email.starts_with('@')
+            && !email.ends_with('@')
+            && email.len() <= 254
+            && !email.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | '<' | '>' | '"')
+            });
+        if plain && !emails.contains(&email) {
+            emails.push(email);
+        }
+        if emails.len() == 30 {
+            break;
+        }
+    }
+    emails
+}
+
 /// `calendar.json` (0600) in the daemon's runtime directory, for meeting-mode to use as a confirmer.
 pub fn write(dir: &Path, event: Option<&Event>, now: i64) {
     use std::io::Write;
@@ -403,6 +437,51 @@ pub fn write(dir: &Path, event: Option<&Event>, now: i64) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn attendee_emails_skip_the_user_rooms_duplicates_and_odd_addresses() {
+        let mut list: Vec<serde_json::Value> = vec![
+            json!({"email": "Me@Example.test", "self": true}),
+            json!({"email": "room@example.test", "resource": true}),
+            json!({"email": "Ann.Lee@Example.test"}),
+            json!({"email": "ann.lee@example.test"}),
+            json!({"email": "two@@example.test"}),
+            json!({"email": "a b@example.test"}),
+            json!({"email": "x,y@example.test"}),
+            json!({"displayName": "No address"}),
+        ];
+        for n in 0..40 {
+            list.push(json!({"email": format!("p{n}@example.test")}));
+        }
+        let emails = attendee_emails(&json!({"attendees": list}).to_string());
+        assert_eq!(emails[0], "ann.lee@example.test");
+        assert_eq!(emails.len(), 30);
+        assert!(
+            !emails
+                .iter()
+                .any(|e| e.starts_with("me@") || e.starts_with("room@"))
+        );
+        assert!(attendee_emails("not json").is_empty());
+    }
+
+    #[test]
+    fn carry_copies_the_addresses_with_the_names() {
+        let held = Event {
+            calendar_id: "c".into(),
+            event_id: "e".into(),
+            attendees: vec!["Ann Lee".into()],
+            attendee_emails: vec!["ann@example.test".into()],
+            ..Default::default()
+        };
+        let mut next = Event {
+            calendar_id: "c".into(),
+            event_id: "e".into(),
+            ..Default::default()
+        };
+        assert!(!carry(Some(&held), &mut next));
+        assert_eq!(next.attendee_emails, ["ann@example.test"]);
+    }
+
     use super::*;
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/gog-events.json");
