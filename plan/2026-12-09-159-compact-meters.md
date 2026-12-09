@@ -61,9 +61,12 @@ small enough that a fresh worker would cost more than it saves. So
 - **The meter takes its side as a property** (`side: "mic" | "system"`),
   and reads `daemon.state` and `daemon.levels` itself. Overlay places two
   of them in a `Row`. This avoids two near-identical components.
-- **History as a JS array property.** A Repeater over `24` with each bar's
-  height bound to `history[index]`. The array is replaced on each
-  sample, which re-evaluates the bindings once per sample.
+- **History as a JS array property.** A Repeater over `24`, with each
+  bar's height bound to its history entry, right-aligned. The array is
+  replaced on each sample, which re-evaluates the bindings once per
+  sample. No history is kept while the meter is hidden, still or stopped;
+  it is cleared on every recording transition and when reduce motion
+  turns on.
 - **Colours:** You uses `Commons.Color.accent`, the colour the
   transcript already uses for your own rows (`Transcript.qml:136`); Them
   uses `Commons.Color.popups.text`. No new token.
@@ -92,49 +95,94 @@ small enough that a fresh worker would cost more than it saves. So
        daemon.state.paused === true || daemon.state[side] === false`;
      - `readonly property bool still`: `Style.reduceMotion ||
        daemon.reduceMotion`;
-     - `Connections { target: daemon; function onLevels(mic, system) … }`
-       pushes `off ? 0 : (side === "mic" ? mic : system)` and keeps the
-       last `bars` values;
-     - `onOffChanged`: when `!daemon.recording`, set `history = []`;
-     - layout: a `UiText` label (**You** / **Them**, caption size, dim),
-       then the Repeater of bars (bottom-aligned `Rectangle`s, width
-       `(width - label) / bars - 1`, height `max(2, level * rowHeight)`).
-       With `still`, a single `Rectangle` whose width follows the current
-       level instead;
+     - `readonly property real level`: `off ? 0 : (side === "mic" ?
+       daemon.micLevel : daemon.systemLevel)` (the single bar's value);
+     - `Connections { target: root.daemon }`:
+       - `function onLevels(mic, system)` appends `off ? 0 : (side ===
+         "mic" ? mic : system)` and keeps the last `bars` values. It does
+         nothing when `still`, when `!root.visible` or when
+         `!daemon.recording`, so a hidden or reduced meter does no work;
+       - `function onRecordingChanged()` sets `history = []` on every
+         recording transition, whatever `off` was (a muted or paused stop
+         included);
+     - `onStillChanged`: `history = []` when it turns on;
+     - layout:
+       - a `UiText` label (**You** / **Them**, caption size, dim) of fixed
+         width `labelW`;
+       - an `Item { id: barArea; x: labelW; width: root.width - labelW;
+         height: root.height }` holding the Repeater of `bars`
+         bottom-aligned `Rectangle`s, each `width: barArea.width /
+         root.bars - 1` and `x: index * barArea.width / root.bars`;
+       - bar `i` shows `history[history.length - bars + i]` when that index
+         is ≥ 0, else 0, so samples fill from the right and missing ones
+         sit at the 2 px floor; `height: Math.max(2, value * barArea.height)`;
+       - with `still`, the Repeater is hidden and a single `Rectangle`
+         (`objectName: "levelBar"`) has `width: Math.max(2, root.level *
+         barArea.width)`;
      - `opacity: off ? theme.dim : 1`;
      - objectNames `"meter_" + side`, and `"bar" + index` on each bar.
    - `shell/Overlay.qml`:
      - card `color` (`:385`): `root.compact ? Qt.alpha(root.solid, 0.55)
        : root.solid`;
-     - in `compactView` (`:397`) between `compactHeader` and `compactNow`:
-       a `Row` with `objectName: "compactMeters"`,
-       `visible: backend.recording`, `height: metrics.caption * 1.4`, and
-       two `LevelMeter`s each `width: (parent.width - spacing) / 2`;
+     - in `compactView` (`:401`) between `compactHeader` and `compactNow`:
+       a `Row { id: compactMeters; objectName: "compactMeters";
+       width: compactView.width; height: metrics.caption * 1.4; spacing:
+       Style.spacing.sm; visible: backend.recording }` with two
+       `LevelMeter`s, each `width: (compactMeters.width -
+       compactMeters.spacing) / 2; height: compactMeters.height`;
      - `compactNow.height` (`:448`): subtract
-       `(compactMeters.visible ? compactMeters.height + parent.spacing : 0)`;
+       `(compactMeters.visible ? compactMeters.height + compactView.spacing : 0)`;
      - extend `compactDump()` (`:235`) with `cardAlpha: card.color.a`.
-   - `shell/tests/harness-desktop.qml`: new phases 83–87 before the final
-     dump, now at `:247`. The dump moves to the last new phase; the
-     existing `noBriefWhileRecording` and `summonedBrief` stay.
-     - **83:** `test.recording {on:true}`, open compact
-       (`svc.compact()`), then cast 30 `levels` events with fixed values
-       (mic rising 0.1→0.9, system constant 0.5).
-     - **84:** record `out.meters`:
+   - `shell/tests/harness-desktop.qml`: new phases 83–92, inserted before
+     the final dump (`:251`–`:252`). The dump and `Qt.quit()` move to the
+     last phase; `noBriefWhileRecording` and `summonedBrief` stay recorded
+     in phase 82.
+     Each check reads the overlay one phase (400 ms) after the cast it
+     depends on, because the fake daemon relays casts to the overlay's own
+     client. The meter objects are found while visible, in phase 84, and
+     kept in harness properties, so later phases can read their `history`
+     even after they are hidden.
+     - **83:** `test.recording {on:true}`; `svc.compact()`; cast one
+       `levels` event (mic 0.9, system 0.5).
+     - **84:** find and keep `meter_mic` and `meter_system`; record
+       `out.first`: `bar23` of the mic meter is the tallest, and bars 0–22
+       are at the 2 px floor. Cast 29 more `levels` (mic rising
+       0.1→0.9, system constant 0.5).
+     - **85:** record `out.meters`:
        - `compactMeters` visible;
        - 24 bars in each meter;
-       - the mic bars' heights are not all equal;
-       - the system bars are all equal and above the 2 px floor;
+       - the mic bars are not all equal;
+       - the system bars are all equal and above the floor;
        - `cardAlpha` is about 0.55.
-     - **85:** cast `state` with `mic: false`, then 24 more levels; record
-       `out.muted`: the mic bars are all at the floor and the meter is
-       dimmed, while the system bars still have height.
-     - **86:** `setSetting("reduce_motion", true)`; record `out.still`:
-       each meter has one bar. Then set it back.
-     - **87:** `test.recording {on:false}`; record `out.stopped`:
-       `compactMeters` is hidden and the history is empty. Open the full
-       view; record `out.fullAlpha === 1`. Then the dump and `Qt.quit()`.
-   - `shell/tests/smoke.sh`: in the desktop checks, assert `meters`,
-     `muted`, `still`, `stopped` and `fullAlpha` from the harness JSON,
+
+       Cast an answer (the existing answer scenario), so the Now card has
+       text.
+     - **86:** record `out.room`: `answerRoom / answerLine >= 2` (from
+       `compactDump()`) with the meters visible. Cast `state {mic:false}`.
+     - **87:** cast 24 `levels` with mic 0.8 and system alternating
+       0.2/0.7.
+     - **88:** record `out.muted`:
+       - the mic bars are all at the floor and the meter's opacity is
+         dimmed;
+       - the system `bar23` and `bar22` differ, and both are above the
+         floor.
+
+       Cast `state {mic:true}`.
+     - **89:** `setSetting("reduce_motion", true)`; cast one `levels` (mic
+       0.6).
+     - **90:** record `out.still`: each meter's history is empty, the bars
+       are hidden, and the mic `levelBar` width is about 0.6 of its area.
+       `setSetting("reduce_motion", false)`; cast `state {mic:false}`;
+       then `test.recording {on:false}`, so the stop happens while muted.
+     - **91:** record `out.stopped`: `compactMeters` is not visible, and
+       both kept meters have `history.length === 0`. Open the full view.
+     - **92:** record `out.fullAlpha` as `compactDump().cardAlpha === 1`;
+       then the dump and `Qt.quit()`.
+
+     The phases end at about 37 s of the 50 s desktop timeout
+     (`smoke.sh:275`).
+   - `shell/tests/smoke.sh`: in the desktop checks, assert `first`,
+     `meters`, `room`, `muted`, `still`, `stopped` and `fullAlpha` from the harness JSON,
      beside the existing `compactOpen` checks.
 
    → verify by `nix develop .#shell -c bash shell/tests/smoke.sh`, then
@@ -194,3 +242,10 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 5 findings
+- codex r1 F1 [blocker] history not cleared when stopping while muted or paused (onOffChanged does not fire) => fixed (plan draft: onRecordingChanged clears on every transition; phase 90 stops while muted, 91 checks both histories)
+- codex r1 F2 [blocker] phases read results before the overlay receives cast events; hidden items not findable => fixed (plan draft: each check one phase after its cast; meters kept from phase 84)
+- codex r1 F3 [blocker] reduced motion still accumulates history; hidden meters process samples => fixed (plan draft: no history while still, hidden or stopped; cleared when still turns on; phase 90 checks the empty history and the bar width)
+- codex r1 F4 [blocker] meter row width circular; unqualified width; no rendering rule for an empty history => fixed (plan draft: row width from compactView, barArea, right-aligned samples with a floor; phase 84 checks bar23)
+- codex r1 F5 [blocker] checks could pass with a frozen Them meter or no answer room => fixed (plan draft: alternating system levels while muted, answerRoom/answerLine >= 2 with meters visible)
