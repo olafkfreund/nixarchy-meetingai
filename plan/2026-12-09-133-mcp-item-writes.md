@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 133
 spec: spec/2026-12-09-133-mcp-item-writes.md
 tiers:
