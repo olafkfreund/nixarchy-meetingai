@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 131
 spec: spec/2026-12-09-131-short-lived-audio.md
 tiers:
@@ -92,44 +92,103 @@ So `coders:` is empty.
 
 - **A module `src/daemon/audio_store.rs`** owns everything on disk:
   - `AudioStore::open(data_dir)` loads or creates `audio.key`;
-  - `Writer::new(meeting)`, `push(&[f32])` (it converts to i16), and
-    `finish()`;
-  - `read(meeting) -> Vec<f32>` (interleaved);
+  - `Writer::open(meeting, offset_s)`: appends to existing chunks (it
+    continues their numbering), so a resumed meeting adds to the same
+    audio;
+  - `push(&[f32])` converts to i16; `finish()` writes the short last
+    chunk;
+  - `chunks(meeting) -> impl Iterator<Item = Result<Chunk>>`: decrypts one
+    chunk at a time, each 60 s stereo with its start offset, so nothing
+    holds a whole meeting in memory;
   - `delete(meeting)`, `delete_all()`, and `sweep(now, keep, live_ids,
     ends)`.
-
-  The chunk layout is: a 4-byte magic `MAAU`, a version byte, a 12-byte
-  nonce, then the ciphertext and tag. The plaintext is the i16 LE PCM.
-- **It is held on `Inner` like `tap`:** `g.audio_writer:
-  Option<audio_store::Writer>`.
+  - **Chunk layout:** a 4-byte magic `MAAU`, a version byte, the start
+    offset (f64, in the associated data), a 12-byte nonce, then the
+    ciphertext and tag. The plaintext is i16 LE PCM.
+  - **A manifest** `<meeting>/manifest` (encrypted the same way) holds
+    `complete: bool`.
+- **Containment:**
+  - Meeting ids are UUIDs and are checked as such (`Uuid::parse_str`)
+    before any path is built.
+  - The `audio` root and each meeting directory are opened with
+    `O_NOFOLLOW` and checked to be real directories inside the root.
+  - Every read, write and delete goes through those checks, so a
+    symlinked meeting directory is refused and nothing outside the root
+    is touched.
+- **Completeness:**
+  - When a writer opens for a meeting that already has lines but no
+    audio, or reopens after a recording stretch where keeping was off,
+    the manifest is set `complete: false`. It never goes back to true.
+  - `record_start` and resume decide this under the lock, from the
+    meeting's line count and whether its audio directory exists.
+  - Re-transcription refuses incomplete audio.
+- **Lifetime on `Inner`:** `g.audio_writer: Option<audio_store::Writer>`.
   - It is created in `record_start` when `keep_audio && !local_now`.
-  - It is fed in a new `keep_audio(&samples)`, called next to `tap_audio`.
-    It copies `tap_audio`'s rule (`:5234`): if `local_now` turns true, it
-    drops the writer and deletes that meeting's audio.
-  - It is finished in `stop_locked` (`:4976`).
-- **The sweep task** is spawned in the daemon's start-up next to the other
-  periodic tasks. It runs once at start, then hourly. The meeting end
-  times come from `meetings.ended_at`, and the live ids from `g`.
-- **Meeting delete:** `delete_session_rows` (`:7039`) calls
-  `audio_store.delete(id)` after the rows are gone.
-- **Setting off:** the `settings.set` path for `keep_audio = false` calls
-  `delete_all()`. The shell confirms before it sends this.
+  - It is fed in `keep_audio(&samples)`, next to `tap_audio`
+    (`session.rs:5109-5112`).
+  - **It is finished after the loop drains,** in the common teardown with
+    the tap (`finish_recording`, `:5314-5318`), not in `stop_locked`.
+    Normal stop and stream termination both write the short last chunk.
+- **Revoking at the transition, not on the next frame:**
+  - Local-only turning on, from any path that sets it (candidate local
+    only, session local only; `:7231-7240`, `:9201-9224`), revokes and
+    deletes at that moment, under the same lock: drop the writer and its
+    buffered tail, then `delete(meeting)`.
+  - Turning `keep_audio` off from any source does the same with
+    `delete_all()`. The sources are `settings.set` and Nix-enforced
+    settings applied at start (`src/daemon/mod.rs:59-61`): the start-up
+    path checks the loaded setting and purges when it is off and audio
+    exists.
+  - `keep_audio()` still checks `local_now` per frame as a second line.
+- **Deleting a meeting deletes its audio on every path:**
+  - `delete_session_rows` (`:7039`);
+  - candidate deletion (`:6962-6975`, `candidates.rs:302-319`);
+  - the export-confirmation candidate branch (`:7173-7176`).
+
+  A failed filesystem delete is logged and retried by the sweep, which
+  also deletes audio of meetings that no longer exist.
+- **`audio.delete {meeting}`** is owner only. During a recording of that
+  meeting it also revokes the writer.
+- **The sweep task** is spawned at start-up (`src/daemon/mod.rs:82`), next
+  to the other periodic tasks. It runs once at start, then hourly.
+  - End times come from `meetings.ended_at` (or the last chunk's time),
+    live ids from `g`.
+  - Meetings that no longer exist are swept too.
 - **Re-transcription:**
-  - It reads the chunks and splits the two channels. The mic is "me" and
-    the system channel "them", as live.
-  - It runs the batch engine per channel and merges the lines by start
-    time.
-  - **Replacing:** a new `meetings::replace_lines(tx, meeting, lines)`
-    deletes and inserts the lines. It remaps `line_bookmarks` to the new
-    line with the nearest `start_time`, and clears `edited_at`. One
-    transaction.
-  - It then calls the existing `notes.regenerate` internals
-    (`register_notes` + `write_meeting_artifacts`), which keep #151's rule
-    once that lands.
-  - It runs on a spawned task with progress events. A failure before the
-    transaction changes nothing.
-- **`state.get`** gains `audio_kept: bool` for the chip. A meeting's
-  `notes.get` gains `audio: {kept: bool, expires_at}` for the Library.
+  - **Reservation:** before spawning, under the lock, the meeting is
+    added to `g.retranscribing`.
+    - Resume (`:4598-4621`), delete (`:7021-7035`), `audio.delete` and a
+      second re-transcription check it and refuse with "This meeting is
+      being transcribed again".
+    - It is removed when the task ends, however it ends.
+  - **Recognition:** the chunks stream through the existing utterance
+    splitter `BatchChunks` (`transcription.rs:593-635`) one chunk at a
+    time. Its final utterance is flushed at the end. It yields (channel,
+    t0, t1, pcm) pieces, and the chosen engine's single-piece call
+    transcribes each one. So lines get real times, and channels keep "me"
+    and "them".
+  - **Replacing:** `meetings::replace_lines(tx, meeting, lines)` runs in
+    one transaction after all recognition succeeded:
+    - it deletes and inserts the lines;
+    - it remaps `line_bookmarks` to the new line with the nearest
+      `start_time`;
+    - it clears `edited_at`.
+
+    Zero recognised lines means no replacement and the "No speech found"
+    result. Any error inside the transaction rolls back lines and
+    bookmarks together.
+  - **Notes:** then `register_notes` + `write_meeting_artifacts`
+    (regenerate, which keeps #151's rule). If they fail, the result says
+    "Transcribed again; the notes could not be regenerated", and the recap
+    shows its existing failed state with Retry.
+  - **Progress:** `retranscribe.progress {meeting, done, total}` (chunks
+    done and total), then `notes.updated`.
+- **What the shell sees:**
+  - `state.get` gains `audio_kept: bool` for the chip.
+  - A meeting's `notes.get` gains `audio: {kept, complete, expires_at}`
+    for the Library.
+  - Numeric settings are mapped where the other numeric keys are
+    (`session.rs:147`, `:7220`).
 
 ## Steps
 
@@ -137,77 +196,118 @@ So `coders:` is empty.
    `calendar_enabled` and `brief_minutes`:
    - `settings.rs` (the `pairs` count goes up by two);
    - `nix_settings.rs` (a bool, and 1–168);
+   - the numeric mapping (`session.rs:147`, `:7220`);
    - `hm-module.nix`, the flake example, the fixture;
    - the README options block, regenerated;
-   - `Library.qml` labels, and the fake's `settings.search` rows.
+   - `Library.qml` labels (the `keep_audio` row's hint states "about 230
+     MB per hour of meeting"), and the fake's `settings.search` rows.
 
    → verify by `timeout 900 nix develop -c cargo test --lib settings` and
    the `docs-match` and `hm-settings-file` checks.
 
-2. `audio_store.rs` (+ `mod.rs`):
-   - the key, `Writer`, `read`, `delete`, `delete_all` and `sweep`.
+2. `audio_store.rs` (+ `src/daemon/mod.rs`):
+   - the key, `Writer` (append and offset), `chunks`, the manifest,
+     containment, `delete`, `delete_all` and `sweep`.
    - Tests:
-     - a round trip of exact samples (after i16);
+     - a round trip of exact samples (after i16), across a reopen
+       (append);
      - the file bytes do not contain the plaintext PCM;
-     - a changed byte fails to decrypt;
+     - a changed byte or offset fails to decrypt;
      - 0600 and 0700 modes;
-     - a symlinked `audio` directory is refused;
-     - the sweep keeps recent and live meetings and deletes expired ones.
+     - a symlinked `audio` root and a symlinked meeting directory are
+       refused, and a sibling directory's files survive every operation;
+     - a non-UUID id is refused;
+     - the sweep keeps recent and live meetings and deletes expired and
+       orphaned ones.
 
    → verify by `timeout 900 nix develop -c cargo test --lib audio_store`.
 
    Red run: with the encryption step bypassed (plaintext written), the
    "no plaintext" test fails.
 
-3. Keeping and deleting in the daemon (`session.rs`):
-   - the writer on `Inner`;
-   - `keep_audio()`, with the local-only rule;
-   - the finish at stop;
+3. Keeping and deleting in the daemon (`session.rs`, `mod.rs`):
+   - the writer and its lifetime (start, resume, completeness, finishing
+     after the drain);
+   - revocation at the transitions;
+   - the start-up purge when Nix forces it off;
+   - deletion on all three meeting-delete paths;
+   - `audio.delete`;
    - the sweep task;
-   - delete on meeting delete and on setting off;
    - `state.get` `audio_kept`.
    - Tests, with synthetic `SessionEvent::Audio` through the existing
      test hooks:
-     - chunks are written with the setting on;
+     - chunks are written with the setting on, including a short last
+       chunk on a normal stop and on stream termination;
      - none with it off, for a local-only candidate, or while paused;
-     - local-only turned on mid-meeting deletes the chunks;
-     - meeting delete and setting off delete;
+     - local-only turned on and the setting turned off while paused (no
+       further frames) each delete at once, and stop and restart keep
+       nothing;
+     - start-up with the setting forced off purges existing audio;
+     - meeting delete through the session, candidate and
+       export-confirmation paths deletes the audio;
+     - `audio.delete` works, also during that meeting's recording;
+     - a resume with keeping on appends, and the manifest stays complete;
+       a resume after a stretch with keeping off marks it incomplete;
+     - the sweep task runs at start, tested at daemon level with a short
+       interval;
      - `audio_kept` is reported.
 
    → verify by `timeout 900 nix develop -c cargo test --lib -- keep_audio
    audio`, then the full `cargo test` and clippy.
 
    Red runs:
-   - without the local-only check, the interview test finds chunks;
-   - without the sweep hookup, the expiry test finds old audio.
+   - without revocation at the local-only transition, the paused test
+     finds chunks;
+   - without the start-up sweep hookup, the daemon-level expiry test finds
+     old audio.
 
 4. Re-transcription (`protocol.rs`, `session.rs`, `meetings.rs`):
+   - the reservation;
+   - streaming the chunks through `BatchChunks`;
    - `replace_lines` with the bookmark remap;
    - the command and its refusals;
-   - the spawned task with progress events;
-   - the regenerate call.
-   - Tests, with a fake engine (the existing test speech provider hook):
-     - lines replaced and merged by time;
-     - bookmarks moved to the nearest line;
+   - progress events;
+   - the regenerate call and its failure result.
+   - Tests, with the fake decoder (`parakeet.rs:171-175`) or the test
+     speech provider:
+     - lines replaced with real times and channels, with overlapping
+       speech;
+     - a bookmark late in the meeting moved to the nearest new line;
      - edits cleared;
-     - notes regenerated;
-     - a failing engine leaves the old lines;
-     - the refusals: recording, no audio, interview, agent, mcp.
+     - notes **and items** regenerated;
+     - the `done` and `total` payloads;
+     - a failing engine leaves the old lines and bookmarks;
+     - a failure injected inside `replace_lines` after the delete rolls
+       back lines and bookmarks;
+     - zero recognised lines changes nothing and reports "No speech
+       found";
+     - a notes failure after replacement keeps the new lines and reports
+       it;
+     - with the fake engine held open, resume, delete, `audio.delete` and
+       a second re-transcription are refused;
+     - the refusals: recording, no audio, incomplete audio (a two-session
+       meeting missing its first session's audio), interview, agent,
+       mcp; a fully kept two-session meeting is allowed.
 
    → verify by `timeout 900 nix develop -c cargo test --lib --
    retranscribe replace_lines`.
 
-   Red run: without the transaction (lines deleted before the engine
-   finishes), the failure test finds no lines.
+   Red run: without the transaction in `replace_lines`, the injected
+   in-transaction failure leaves lines deleted.
 
 5. Shell:
    - `Header.qml`: the "Audio kept" chip from `state.audio_kept`.
    - `Library.qml`, on a meeting with `audio.kept`:
-     - **Transcribe again…** (`retranscribe`): a dialog with engine and
-       language and the two warnings, which sends
-       `meetings.retranscribe`;
-     - **Delete audio** (`deleteAudio`), with a confirmation;
-     - progress shown from `retranscribe.progress`.
+     - **Transcribe again…** (`retranscribe`), shown only when
+       `audio.complete`: a dialog with engine and language and the
+       warnings (transcript edits are lost; bookmarks move to the nearest
+       new line; an online engine sends the audio to its provider). It
+       sends `meetings.retranscribe`.
+     - For incomplete audio, a note "Audio was not kept for the whole
+       meeting".
+     - **Delete audio** (`deleteAudio`), with a confirmation.
+     - Progress from `retranscribe.progress`, handled where daemon events
+       are dispatched (`shell/Client.qml:439`).
    - The Settings confirmation when turning `keep_audio` off.
    - `fake-daemon.py`, the harnesses (library for the actions, desktop for
      the chip) and `smoke.sh` checks for each.
@@ -218,7 +318,7 @@ So `coders:` is empty.
    - under Privacy and data: what is kept, encrypted, for how long, never
      for local-only interviews, deleted on meeting delete and when turned
      off, about 230 MB per hour;
-   - under After a meeting: Transcribe again.
+   - under After the meeting (`README.md:183`): Transcribe again.
 
    → verify by reading and the diff review.
 
@@ -265,3 +365,13 @@ None yet.
 ## Review triage
 
 - codex r1: not obtained (Codex usage limit until 2026-12-10 23:52; agent-mcp backend_error "You've hit your usage limit")
+- codex r2: 9 findings (run after Codex came back, on the approved plan)
+- codex r2 F1 [blocker] partial audio after a resume could erase a complete transcript => fixed (spec and plan: append on resume, a completeness manifest, incomplete audio cannot be re-transcribed; tests)
+- codex r2 F2 [blocker] deletion depended on another frame arriving; Nix-forced off bypassed settings.set => fixed (plan: revoke and purge at the transition; start-up purge; paused tests)
+- codex r2 F3 [blocker] candidate and export-confirmation delete paths left audio behind => fixed (plan: all three paths, sweep removes orphans; audio.delete tested in the daemon)
+- codex r2 F4 [blocker] the batch APIs return text only, so no times for lines or bookmarks => fixed (spec and plan: stream chunks through BatchChunks; overlapping and late-bookmark tests)
+- codex r2 F5 notes failure semantics and the red run missed an in-transaction failure => fixed (spec and plan: notes failure keeps the new transcript and reports it; zero lines changes nothing; injected in-transaction failure)
+- codex r2 F6 no reservation while recognition runs => fixed (plan: g.retranscribing checked by resume, delete, audio.delete and a second run; tests)
+- codex r2 F7 the writer finished in stop_locked before the final frames => fixed (plan: finish after the drain in the common teardown; tests)
+- codex r2 F8 containment of meeting directories was unspecified => fixed (plan: UUID ids, O_NOFOLLOW directories inside the root; sibling-survival test)
+- codex r2 F9 missing checks and anchors (Settings rate, bookmark warning, items, progress payload, daemon-level sweep, line anchors) => fixed (plan)
