@@ -365,6 +365,10 @@ are written.
 - 3: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (pickers: 4 dialogs report their visibility; the eight pick checks as wanted)
 - 3: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0, 14 warnings, unchanged; `keys.sh` → keys ok
 - 3 red: `smoke.sh without the Composer's onPickerShown handler in Overlay.qml` → FAIL (desktop): pickLowered: want True
+- 3: 64c751e
+- 3: `nix develop .#shell -c bash shell/tests/smoke.sh` after 64c751e → smoke ok (libraryShown added); lint rc 0, 14 warnings
+- 3 red: `smoke.sh with Composer.qml's onVisibleChanged commented out` → FAIL (pickers): a dialog in Composer.qml does not report its visibility with root.pickerShown under a known name
+- 3 red: `smoke.sh with pickerSeen switching the Library off` → FAIL (desktop): pickLowered; FAIL (desktop): pickRestored
 - 3 red: `smoke.sh without Composer.qml's onVisibleChanged` → FAIL (pickers): a dialog in Composer.qml does not report its visibility under a known name
 
 ## Review triage
@@ -376,3 +380,7 @@ are written.
 - codex r1 F4 [blocker] the probe could pick a path from an inconclusive run => fixed (plan: five ordered markers, failed runs re-run, the quickshell used recorded)
 - codex r1 F5 [blocker] picker tests bypassed the child signals => fixed (plan: Composer and Library found and their signals emitted; static check names each dialog)
 - codex r1 F6 fallback and restoration lacked executable checks => fixed (plan: layer, focus and shown in compactDump; before/after state compared; recording waited for; focus per view)
+- codex-diff r1: 3 findings
+- codex-diff r1 F1 the recording case could pass when recording never started => fixed (64c751e: recordingSeen and the overlay client's recording required)
+- codex-diff r1 F2 the compared state did not include whether the Library is shown => fixed (64c751e: library in state(), libraryShown)
+- codex-diff r1 F3 the static check accepted a commented-out handler and either reporter => fixed (64c751e: comments stripped, the reporter per component, an active line required)
