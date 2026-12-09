@@ -218,7 +218,8 @@ fn continuation<'a>(open: &'a [ItemRecord], id: Option<&str>) -> Option<&'a Item
 /// Merge same-kind near-duplicates into one item, then finalize the meeting's items. The merge
 /// is a union: done beats open beats dropped, and a blank owner, due date or link is filled from
 /// the other. The earlier item survives, unless only the later one continues an earlier task:
-/// the "Earlier task?" callout names that one.
+/// the "Earlier task?" callout names that one. A filed item always survives, and two items filed
+/// to different links are never merged (#133).
 pub fn reconcile(connection: &Connection, meeting: &str) -> crate::db::Result<()> {
     let mut kept: Vec<(ItemRecord, Vec<String>)> = Vec::new();
     for item in items::list(connection, Scope::Meeting(meeting), None)? {
@@ -230,7 +231,13 @@ pub fn reconcile(connection: &Connection, meeting: &str) -> crate::db::Result<()
             kept.push((item, words));
             continue;
         };
-        let (keep, gone) = if k.origin_item.is_none() && item.origin_item.is_some() {
+        if k.filed.is_some() && item.filed.is_some() && k.filed != item.filed {
+            kept.push((item, words));
+            continue;
+        }
+        let later_wins = k.filed.is_none()
+            && (item.filed.is_some() || (k.origin_item.is_none() && item.origin_item.is_some()));
+        let (keep, gone) = if later_wins {
             (item, k.clone())
         } else {
             (k.clone(), item)
@@ -270,6 +277,7 @@ fn merge_into(
             (a, b) => a.or(b),
         },
         minor: keep.minor && gone.minor,
+        filed: keep.filed.clone().or_else(|| gone.filed.clone()),
         ..keep.clone()
     };
     let patch = items::ItemPatch {
@@ -279,6 +287,7 @@ fn merge_into(
         origin_item: merged.origin_item.clone(),
         source_line: merged.source_line,
         minor: Some(merged.minor),
+        filed: merged.filed.clone(),
         ..items::ItemPatch::default()
     };
     items::update(connection, &merged.id, &patch)?;
@@ -923,6 +932,7 @@ async fn chunk_pending(
                             due: due.as_deref(),
                             source_line: *line,
                             origin_item: earlier.as_ref().map(|(e, _)| e.id.as_str()),
+                            is_final: false,
                         },
                     )?;
                     if let Some((earlier, quote)) = earlier {
@@ -1753,6 +1763,7 @@ mod tests {
             minor: false,
             meeting_id: "m".into(),
             series_id: None,
+            filed: None,
         };
         (
             vec![
@@ -2029,6 +2040,56 @@ mod tests {
         assert!(continuation(&open, Some(&id)).is_some());
         assert!(continuation(&open, Some("nope")).is_none());
         assert!(continuation(&open, None).is_none());
+    }
+
+    #[test]
+    fn reconcile_keeps_filed_items_and_their_links() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = meetings::start(c, "M", "", "en", None, Default::default()).unwrap();
+        let add = |text: &str, is_final: bool| {
+            items::insert(
+                c,
+                &NewItem {
+                    meeting_id: &m,
+                    kind: "action",
+                    text,
+                    is_final,
+                    ..NewItem::default()
+                },
+            )
+            .unwrap()
+        };
+        let file = |id: &str, link: &str| {
+            let patch = items::ItemPatch {
+                filed: Some(link.into()),
+                ..items::ItemPatch::default()
+            };
+            items::update(c, id, &patch).unwrap();
+        };
+        // An extracted near-duplicate comes first; the agent's filed item comes later.
+        add("Send the budget to finance team", false);
+        let filed = add("Send the budget to finance", true);
+        file(&filed, "https://example.test/issues/1");
+        reconcile(c, &m).unwrap();
+        let left = items::list(c, Scope::Meeting(&m), None).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, filed);
+        assert_eq!(
+            left[0].filed.as_deref(),
+            Some("https://example.test/issues/1")
+        );
+
+        // Two near-duplicates filed to different links both stay.
+        let other = add("Send the budget to finance today", true);
+        file(&other, "https://example.test/issues/2");
+        reconcile(c, &m).unwrap();
+        let links: Vec<_> = items::list(c, Scope::Meeting(&m), None)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.filed)
+            .collect();
+        assert_eq!(links.len(), 2, "{links:?}");
     }
 
     #[test]

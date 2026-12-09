@@ -35,9 +35,12 @@ pub struct ItemRecord {
     pub line: Option<String>,
     #[serde(default)]
     pub minor: bool,
+    /// Where an agent filed the item: an https:// or obsidian:// link (#133).
+    #[serde(default)]
+    pub filed: Option<String>,
 }
 
-/// An item to store; it starts open and as a draft.
+/// An item to store; it starts open, and as a draft unless `is_final`.
 #[derive(Debug, Default)]
 pub struct NewItem<'a> {
     pub meeting_id: &'a str,
@@ -48,6 +51,8 @@ pub struct NewItem<'a> {
     pub due: Option<&'a str>,
     pub source_line: Option<i64>,
     pub origin_item: Option<&'a str>,
+    /// Stored final: the next extraction pass does not replace it (#133).
+    pub is_final: bool,
 }
 
 /// Fields to change; `None` leaves a field alone, and an empty owner or due clears it.
@@ -58,6 +63,8 @@ pub struct ItemPatch {
     pub owner: Option<String>,
     pub due: Option<String>,
     pub origin_item: Option<String>,
+    /// An https:// or obsidian:// link; empty clears it (#133). Check it with `filed_link_ok`.
+    pub filed: Option<String>,
     /// Set only by merges; clients cannot send it.
     #[serde(skip)]
     pub source_line: Option<i64>,
@@ -75,7 +82,7 @@ pub enum Scope<'a> {
 const COLUMNS: &str = "id, meeting_id, series_id, kind, text, owner, due, status, source_line, origin_item, draft, created_at,
     (SELECT start_time FROM meeting_lines WHERE meeting_lines.rowid = source_line) AS t0,
     (SELECT o.text FROM meeting_items o WHERE o.id = meeting_items.origin_item) AS origin_text,
-    (SELECT id FROM meeting_lines WHERE rowid = source_line) AS line, minor";
+    (SELECT id FROM meeting_lines WHERE rowid = source_line) AS line, minor, filed";
 
 pub fn series_create(connection: &Connection, name: &str) -> Result<String> {
     series_create_for(connection, name, None)
@@ -157,8 +164,8 @@ pub fn assign_series(
 pub fn insert(connection: &Connection, item: &NewItem) -> Result<String> {
     let id = Uuid::new_v4().to_string();
     connection.execute(
-        "INSERT INTO meeting_items (id, meeting_id, series_id, kind, text, owner, due, source_line, origin_item)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO meeting_items (id, meeting_id, series_id, kind, text, owner, due, source_line, origin_item, draft)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             item.meeting_id,
@@ -168,7 +175,8 @@ pub fn insert(connection: &Connection, item: &NewItem) -> Result<String> {
             item.owner,
             item.due,
             item.source_line,
-            item.origin_item
+            item.origin_item,
+            !item.is_final
         ],
     )?;
     Ok(id)
@@ -192,6 +200,7 @@ fn item_row(row: &rusqlite::Row) -> rusqlite::Result<ItemRecord> {
         origin_text: row.get(13)?,
         line: row.get(14)?,
         minor: row.get(15)?,
+        filed: row.get(16)?,
     })
 }
 
@@ -288,6 +297,7 @@ pub fn update(connection: &Connection, id: &str, patch: &ItemPatch) -> Result<bo
              origin_item = CASE WHEN ?6 IS NULL THEN origin_item ELSE NULLIF(?6, '') END,
              source_line = COALESCE(?7, source_line),
              minor = COALESCE(?8, minor),
+             filed = CASE WHEN ?9 IS NULL THEN filed ELSE NULLIF(?9, '') END,
              draft = 0
          WHERE id = ?1",
         params![
@@ -298,10 +308,20 @@ pub fn update(connection: &Connection, id: &str, patch: &ItemPatch) -> Result<bo
             patch.due,
             patch.origin_item,
             patch.source_line,
-            patch.minor
+            patch.minor,
+            patch.filed
         ],
     )?;
     Ok(changed > 0)
+}
+
+/// A filed link is empty (clears it) or an https:// or obsidian:// link of at most 2,000
+/// characters with no whitespace or control characters (#133).
+pub fn filed_link_ok(link: &str) -> bool {
+    link.is_empty()
+        || ((link.starts_with("https://") || link.starts_with("obsidian://"))
+            && link.chars().count() <= 2000
+            && !link.chars().any(|c| c.is_whitespace() || c.is_control()))
 }
 
 pub fn set_minor(connection: &Connection, id: &str, minor: bool) -> Result<bool> {

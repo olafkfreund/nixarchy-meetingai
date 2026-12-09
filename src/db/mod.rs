@@ -155,6 +155,7 @@ impl Database {
                 ("meeting_exports", "write_id", "TEXT"),
                 ("meeting_exports", "ownership", "TEXT"),
                 ("meeting_items", "minor", "INTEGER NOT NULL DEFAULT 0"),
+                ("meeting_items", "filed", "TEXT"),
                 ("meetings", "recurrence", "TEXT"),
                 ("series", "recurrence", "TEXT"),
                 ("meetings", "signal", "INTEGER"),
@@ -257,6 +258,43 @@ mod tests {
             Default::default(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn filed_column_is_added_to_an_old_database_and_items_keep_their_data() {
+        let dir = std::env::temp_dir().join(format!("nm-filed-old-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("h.db");
+        {
+            let db = Database::open(&path).unwrap();
+            let c = db.connection();
+            let m = meetings::start(c, "t", "", "en", None, Default::default()).unwrap();
+            crate::db::items::insert(
+                c,
+                &crate::db::items::NewItem {
+                    meeting_id: &m,
+                    kind: "action",
+                    text: "Keep me",
+                    owner: Some("Ann"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            c.execute_batch("ALTER TABLE meeting_items DROP COLUMN filed")
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let (text, owner, filed): (String, String, Option<String>) = db
+            .connection()
+            .query_row("SELECT text, owner, filed FROM meeting_items", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            (text.as_str(), owner.as_str(), filed),
+            ("Keep me", "Ann", None)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -384,12 +384,21 @@ database, ignored.
 
 ## Deviations
 
-None yet.
+- Step 2: `NewItem` gains `is_final: bool` (false by default) instead of `draft: bool` set to true by every caller. Same behaviour, and `..Default::default()` literals keep making drafts. Existing literals without `..Default` gain `is_final: false`, including `examples/glossary_eval.rs`, which is not in `files:`.
+- Step 2: the existing speaker test's mcp and agent expectation (planned for step 3) changed here, because step 2's allowlist change broke it.
+- Step 2: an agent's write to a meeting that does not exist gets "No such meeting." before the privacy check.
 
 ## Evidence
 
 - 1: `timeout 900 nix develop -c cargo test --lib -- settings mcp_may_send mcp_allow_write` → 32 passed (default off and load, Nix bool validity, state.get agent_writes for agent and mcp, settings.set of the key refused for both)
 - 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0
+- 2: `timeout 900 nix develop -c cargo test --lib -- agent_write agents_update filed reconcile rename` → 17 passed (switch off and on, refusals, owner compatibility, interview guard, lock, migration, export, merge, events)
+- 2: `timeout 1800 nix develop -c cargo test` → lib 745 passed, all integration suites ok
+- 2: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean
+- 2 red: `cargo test --lib -- agent_writes_are_refused_while_the_switch_is_off` without the switch check → FAILED, left: "No such item." right: the switch message
+- 2 red: `cargo test --lib -- agent_writes_refuse_private` without the privacy check → FAILED
+- 2 red: `cargo test --lib -- agent_writes_refuse_private` without the key check → FAILED
+- 2 red: `cargo test --lib -- reconcile_keeps_filed` without the merge rule → FAILED, the extracted item's id survived instead of the filed one
 
 ## Review triage
 

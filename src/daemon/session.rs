@@ -783,6 +783,10 @@ impl Levels {
     }
 }
 
+/// The refusal for an agent's write while the owner's switch is off (#133).
+const AGENT_WRITES_OFF: &str = "Changes by agents are disabled (setting mcp_allow_write)";
+const FILED_LINK: &str = "The filed link must be an https:// or obsidian:// link.";
+
 fn json_of<T: serde::Serialize>(result: crate::db::Result<T>) -> Result<Value, String> {
     result.map(|v| json!(v)).map_err(|e| e.to_string())
 }
@@ -5571,6 +5575,7 @@ impl Daemon {
                     due: i.due,
                     status: i.status,
                     minor: i.minor,
+                    filed: i.filed,
                 })
                 .collect();
             let names = meetings::speaker_names(c, &id).map_err(|e| e.to_string())?;
@@ -8418,7 +8423,9 @@ impl Daemon {
         Ok(json!({}))
     }
 
-    fn speakers_rename(&self, args: protocol::SpeakersRename) -> Result<Value, String> {
+    fn speakers_rename(&self, raw: Value, origin: &str) -> Result<Value, String> {
+        let agent = matches!(origin, "agent" | "mcp");
+        let args: protocol::SpeakersRename = parse(raw.clone())?;
         let key = args.key.trim();
         if key != "them" && key.parse::<u32>().map(|n| n.to_string()) != Ok(key.to_owned()) {
             return Err("Invalid speaker key.".into());
@@ -8426,6 +8433,18 @@ impl Daemon {
         let name: String = args.name.trim().chars().take(60).collect();
         let mut guard = self.inner.lock();
         let g = &mut *guard;
+        if agent {
+            if !g.settings.mcp_allow_write {
+                return Err(AGENT_WRITES_OFF.into());
+            }
+            // An agent names its meeting, never whatever happens to be open.
+            let meeting = args
+                .meeting
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .ok_or("Give the meeting.")?;
+            self.agent_write_gate(g, meeting, &raw, &["meeting", "key", "name"], &[])?;
+        }
         let current = g
             .meeting_id
             .clone()
@@ -8446,11 +8465,173 @@ impl Daemon {
             }
         }
         drop(guard);
+        if agent {
+            tracing::info!(
+                event = "agent_write",
+                cmd = "speakers.rename",
+                origin,
+                meeting
+            );
+        }
         self.emit(
             "speakers.renamed",
             json!({"meeting": meeting, "key": key, "name": name}),
         );
         Ok(json!({"meeting": meeting, "key": key, "name": name}))
+    }
+
+    /// What an agent's write must pass, under the caller's lock with the write itself (#133):
+    /// the meeting exists and is shareable, the request has only `allowed` keys, and in an
+    /// interview no text it writes assesses the candidate, unless the candidate said it there.
+    fn agent_write_gate(
+        &self,
+        g: &Inner,
+        meeting: &str,
+        raw: &Value,
+        allowed: &[&str],
+        texts: &[Option<&str>],
+    ) -> Result<(), String> {
+        let c = g.db.connection();
+        if meetings::get(c, meeting)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err("No such meeting.".into());
+        }
+        let hidden = candidates::local_only_ids(c).map_err(|e| e.to_string())?;
+        if !self.askable(g, &hidden, meeting) {
+            return Err("This meeting is local-only".into());
+        }
+        if let Some(key) = raw
+            .as_object()
+            .and_then(|m| m.keys().find(|k| !allowed.contains(&k.as_str())))
+        {
+            return Err(format!("Agents cannot set {key}."));
+        }
+        let interview = (g.meeting_id.as_deref() == Some(meeting) && g.candidate.is_some())
+            || candidates::for_meeting(c, meeting)
+                .map_err(|e| e.to_string())?
+                .is_some();
+        if interview {
+            let said = candidates::said(c, meeting);
+            if texts
+                .iter()
+                .flatten()
+                .any(|t| guard::assessment(t, &said).is_some())
+            {
+                return Err(guard::WITHHELD.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// `items.update` and `items.create`, for the owner and for agents (#133). An agent's
+    /// checks and the write happen under one lock, so the switch or the meeting's privacy
+    /// cannot change in between.
+    fn item_write(&self, cmd: &str, raw: Value, origin: &str) -> Result<Value, String> {
+        let agent = matches!(origin, "agent" | "mcp");
+        let limits = |text: Option<&str>, owner: Option<&str>, due: Option<&str>| {
+            if text.is_some_and(|t| t.trim().is_empty() || t.chars().count() > 500) {
+                return Err("The text must be 1 to 500 characters.".to_owned());
+            }
+            if [owner, due]
+                .into_iter()
+                .flatten()
+                .any(|v| v.chars().count() > 120)
+            {
+                return Err("The owner and due date must be at most 120 characters.".to_owned());
+            }
+            Ok(())
+        };
+        let item = {
+            let g = self.inner.lock();
+            if agent && !g.settings.mcp_allow_write {
+                return Err(AGENT_WRITES_OFF.into());
+            }
+            let c = g.db.connection();
+            if cmd == "items.update" {
+                let a: protocol::ItemsUpdate = parse(raw.clone())?;
+                let p = &a.patch;
+                if !p.filed.as_deref().is_none_or(items::filed_link_ok) {
+                    return Err(FILED_LINK.into());
+                }
+                if agent {
+                    let meeting = items::get(c, &a.id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("No such item.")?
+                        .meeting_id;
+                    self.agent_write_gate(
+                        &g,
+                        &meeting,
+                        &raw,
+                        &["id", "status", "owner", "due", "text", "filed"],
+                        &[p.text.as_deref(), p.owner.as_deref(), p.due.as_deref()],
+                    )?;
+                    if p.status
+                        .as_deref()
+                        .is_some_and(|s| s != "open" && s != "done")
+                    {
+                        return Err("The status must be open or done.".into());
+                    }
+                    limits(p.text.as_deref(), p.owner.as_deref(), p.due.as_deref())?;
+                }
+                if !items::update(c, &a.id, p).map_err(|e| e.to_string())? {
+                    return Err("No such item.".into());
+                }
+                items::get(c, &a.id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("No such item.")?
+            } else {
+                let a: protocol::ItemsCreate = parse(raw.clone())?;
+                if agent {
+                    self.agent_write_gate(
+                        &g,
+                        &a.meeting,
+                        &raw,
+                        &["meeting", "kind", "text", "owner", "due"],
+                        &[Some(&a.text), a.owner.as_deref(), a.due.as_deref()],
+                    )?;
+                } else if meetings::get(c, &a.meeting)
+                    .map_err(|e| e.to_string())?
+                    .is_none()
+                {
+                    return Err("No such meeting.".into());
+                }
+                if !matches!(a.kind.as_str(), "action" | "decision" | "question") {
+                    return Err("The kind must be action, decision or question.".into());
+                }
+                limits(Some(&a.text), a.owner.as_deref(), a.due.as_deref())?;
+                let series = items::meeting_series(c, &a.meeting).map_err(|e| e.to_string())?;
+                let id = items::insert(
+                    c,
+                    &items::NewItem {
+                        meeting_id: &a.meeting,
+                        series_id: series.as_deref(),
+                        kind: &a.kind,
+                        text: a.text.trim(),
+                        owner: a.owner.as_deref().filter(|s| !s.is_empty()),
+                        due: a.due.as_deref().filter(|s| !s.is_empty()),
+                        is_final: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                items::get(c, &id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("No such item.")?
+            }
+        };
+        if agent {
+            tracing::info!(
+                event = "agent_write",
+                cmd,
+                origin,
+                meeting = item.meeting_id,
+                item = item.id
+            );
+        }
+        self.emit("items.updated", json!({"meeting": item.meeting_id}));
+        Ok(json!(item))
     }
 
     /// Stored lines of a meeting (default: the current session), paged by rowid, or the window
@@ -8660,6 +8841,9 @@ impl Daemon {
                     | "now.get"
                     | "state.get"
                     | "presets.list"
+                    | "items.update"
+                    | "items.create"
+                    | "speakers.rename"
             )
         {
             return Err("not allowed for agents".into());
@@ -8685,6 +8869,9 @@ impl Daemon {
                     | "state.get"
                     | "transcript.get"
                     | "transcript.search"
+                    | "items.update"
+                    | "items.create"
+                    | "speakers.rename"
             ) || (cmd == "settings.set"
                 && !crate::mcp::MCP_SETTINGS.contains(&args["key"].as_str().unwrap_or_default()))
                 || (cmd == "chat.send"
@@ -8925,21 +9112,7 @@ impl Daemon {
                 let g = self.inner.lock();
                 json_of(items::list(g.db.connection(), scope, a.status.as_deref()))
             }
-            "items.update" => {
-                let a = parse::<protocol::ItemsUpdate>(args)?;
-                let item = {
-                    let g = self.inner.lock();
-                    let c = g.db.connection();
-                    if !items::update(c, &a.id, &a.patch).map_err(|e| e.to_string())? {
-                        return Err("No such item.".into());
-                    }
-                    items::get(c, &a.id).map_err(|e| e.to_string())?
-                };
-                if let Some(item) = &item {
-                    self.emit("items.updated", json!({"meeting": item.meeting_id}));
-                }
-                Ok(json!(item))
-            }
+            "items.update" | "items.create" => self.item_write(cmd, args, origin),
             "items.delete" => {
                 let id = parse::<protocol::IdArg>(args)?.id;
                 let item = {
@@ -9234,7 +9407,7 @@ impl Daemon {
             "bookmark.set" => self.bookmark_set(parse(args)?),
             "bookmarks.list" => self.bookmarks_list(&parse::<protocol::MeetingArg>(args)?.meeting),
             "transcript.search" => self.transcript_search(parse(args)?, false),
-            "speakers.rename" => self.speakers_rename(parse(args)?),
+            "speakers.rename" => self.speakers_rename(args, origin),
             "now.get" => Ok(self.now_get()),
             "notes.get" if origin == "agent" || origin == "mcp" => {
                 self.notes_get_gated(&parse::<protocol::MeetingArg>(args)?.meeting)
@@ -15096,6 +15269,7 @@ cat "$0.json"
                     due: None,
                     source_line: None,
                     origin_item: None,
+                    is_final: false,
                 };
                 items::insert(c, &item).unwrap();
             }
@@ -15728,7 +15902,8 @@ cat "$0.json"
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(err, "not allowed for agents", "{origin}");
+            // Agents may rename only with the owner's switch on (#133).
+            assert_eq!(err, AGENT_WRITES_OFF, "{origin}");
         }
         d.handle("record.start", json!({}), None).await.unwrap();
         let meeting = d.inner.lock().meeting_id.clone().unwrap();
@@ -17805,6 +17980,395 @@ cat "$0.json"
         d.handle("record.stop", json!({}), None).await.unwrap();
     }
 
+    /// A finished, shareable meeting in a series with one open action (#133).
+    fn write_meeting(d: &Arc<Daemon>, lines: &[&str]) -> (String, String) {
+        let series = items::series_create(d.inner.lock().db.connection(), "Orbit").unwrap();
+        let meeting = ask_meeting(
+            d,
+            "Orbit sync",
+            "2026-01-01 10:00:00",
+            "notes",
+            lines,
+            Some(&series),
+        );
+        let item = items::insert(
+            d.inner.lock().db.connection(),
+            &items::NewItem {
+                meeting_id: &meeting,
+                series_id: Some(&series),
+                kind: "action",
+                text: "Send the plan",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (meeting, item)
+    }
+
+    #[tokio::test]
+    async fn agent_writes_are_refused_while_the_switch_is_off() {
+        let d = daemon();
+        let (meeting, item) = write_meeting(&d, &[]);
+        for origin in ["agent", "mcp"] {
+            for (cmd, args) in [
+                ("items.update", json!({"id": "nope", "status": "done"})),
+                ("items.update", json!({"id": item, "status": "done"})),
+                (
+                    "items.create",
+                    json!({"meeting": meeting, "kind": "action", "text": "x"}),
+                ),
+                (
+                    "speakers.rename",
+                    json!({"meeting": meeting, "key": "0", "name": "Ada"}),
+                ),
+            ] {
+                let err = d.handle(cmd, args, Some(origin)).await.unwrap_err();
+                assert_eq!(err, AGENT_WRITES_OFF, "{origin} {cmd}");
+            }
+        }
+        // The owner's path is unchanged.
+        d.handle("items.update", json!({"id": item, "status": "done"}), None)
+            .await
+            .unwrap();
+        d.handle(
+            "items.create",
+            json!({"meeting": meeting, "kind": "decision", "text": "Go"}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            items::list(
+                d.inner.lock().db.connection(),
+                items::Scope::Meeting(&meeting),
+                None
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn agents_update_create_and_rename_with_the_switch_on() {
+        let d = daemon();
+        let (meeting, item) = write_meeting(&d, &[]);
+        d.inner.lock().settings.mcp_allow_write = true;
+        let mut events = d.subscribe();
+        let agent = |cmd: &'static str, args: Value| {
+            let d = d.clone();
+            async move { d.handle(cmd, args, Some("agent")).await }
+        };
+        let updated = agent(
+            "items.update",
+            json!({"id": item, "status": "done", "owner": "Ann", "due": "Friday",
+                   "text": "Send the final plan", "filed": "https://example.test/issues/7"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["status"], "done");
+        assert_eq!(updated["owner"], "Ann");
+        assert_eq!(updated["due"], "Friday");
+        assert_eq!(updated["text"], "Send the final plan");
+        assert_eq!(updated["filed"], "https://example.test/issues/7");
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({"event": "items.updated", "meeting": meeting})
+        );
+        let cleared = d
+            .handle(
+                "items.update",
+                json!({"id": item, "filed": ""}),
+                Some("mcp"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared["filed"], Value::Null);
+        let _ = events.recv().await.unwrap();
+
+        let created = agent(
+            "items.create",
+            json!({"meeting": meeting, "kind": "action", "text": "Book a room", "owner": "Bo"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({"event": "items.updated", "meeting": meeting})
+        );
+        let listed = d
+            .handle("items.list", json!({"meeting": meeting}), None)
+            .await
+            .unwrap();
+        let row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == created["id"])
+            .unwrap();
+        assert_eq!(row, &created);
+        assert_eq!(created["draft"], false);
+        assert!(created["series_id"].is_string());
+        assert_eq!(created["series_id"], listed[0]["series_id"]);
+        assert_eq!(created["source_line"], Value::Null);
+        assert_eq!(created["origin_item"], Value::Null);
+
+        for (cmd, args, want) in [
+            (
+                "items.create",
+                json!({"meeting": "nope", "kind": "action", "text": "x"}),
+                "No such meeting.",
+            ),
+            ("items.update", json!({"id": "nope"}), "No such item."),
+            (
+                "speakers.rename",
+                json!({"key": "0", "name": "Ada"}),
+                "Give the meeting.",
+            ),
+        ] {
+            assert_eq!(agent(cmd, args).await.unwrap_err(), want, "{cmd}");
+        }
+        let renamed = agent(
+            "speakers.rename",
+            json!({"meeting": meeting, "key": "0", "name": "Ada"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed["name"], "Ada");
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({"event": "speakers.renamed", "meeting": meeting, "key": "0", "name": "Ada"})
+        );
+        assert_eq!(
+            meetings::speaker_names(d.inner.lock().db.connection(), &meeting).unwrap()["0"],
+            "Ada"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_writes_refuse_private_meetings_extra_fields_and_bad_values() {
+        let d = daemon();
+        let (meeting, item) = write_meeting(&d, &[]);
+        let local = ask_meeting(&d, "Local", "2026-02-01 10:00:00", "n", &[], None);
+        let undecided = ask_meeting(&d, "Undecided", "2026-03-01 10:00:00", "n", &[], None);
+        let (local_item, undecided_item) = {
+            let mut g = d.inner.lock();
+            g.settings.mcp_allow_write = true;
+            let c = g.db.connection();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &local).unwrap();
+            candidates::set_local_only(c, &cand.id, true).unwrap();
+            let add = |m: &str| {
+                items::insert(
+                    c,
+                    &items::NewItem {
+                        meeting_id: m,
+                        kind: "action",
+                        text: "x",
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let ids = (add(&local), add(&undecided));
+            // The session expects another candidate for its active meeting: undecided.
+            g.meeting_id = Some(undecided.clone());
+            g.candidate = Some("someone-else".into());
+            ids
+        };
+        let local_only = "This meeting is local-only";
+        let refused = [
+            (
+                json!({"id": local_item, "status": "done"}),
+                "items.update",
+                local_only,
+            ),
+            (
+                json!({"id": undecided_item, "status": "done"}),
+                "items.update",
+                local_only,
+            ),
+            (
+                json!({"meeting": local, "kind": "action", "text": "x"}),
+                "items.create",
+                local_only,
+            ),
+            (
+                json!({"meeting": local, "key": "0", "name": "Ada"}),
+                "speakers.rename",
+                local_only,
+            ),
+            (
+                json!({"id": item, "origin_item": item}),
+                "items.update",
+                "Agents cannot set origin_item.",
+            ),
+            (
+                json!({"id": item, "status": "done", "extra": 1}),
+                "items.update",
+                "Agents cannot set extra.",
+            ),
+            (
+                json!({"meeting": meeting, "kind": "action", "text": "x", "series": "s"}),
+                "items.create",
+                "Agents cannot set series.",
+            ),
+            (
+                json!({"meeting": meeting, "key": "0", "name": "Ada", "x": 1}),
+                "speakers.rename",
+                "Agents cannot set x.",
+            ),
+            (
+                json!({"id": item, "status": "dropped"}),
+                "items.update",
+                "The status must be open or done.",
+            ),
+            (
+                json!({"meeting": meeting, "kind": "risk", "text": "x"}),
+                "items.create",
+                "The kind must be action, decision or question.",
+            ),
+            (
+                json!({"id": item, "text": "a".repeat(501)}),
+                "items.update",
+                "The text must be 1 to 500 characters.",
+            ),
+            (
+                json!({"id": item, "text": "  "}),
+                "items.update",
+                "The text must be 1 to 500 characters.",
+            ),
+            (
+                json!({"id": item, "owner": "a".repeat(121)}),
+                "items.update",
+                "The owner and due date must be at most 120 characters.",
+            ),
+            (
+                json!({"id": item, "filed": "http://x"}),
+                "items.update",
+                FILED_LINK,
+            ),
+            (
+                json!({"id": item, "filed": "javascript:x"}),
+                "items.update",
+                FILED_LINK,
+            ),
+            (
+                json!({"id": item, "filed": "https://a b"}),
+                "items.update",
+                FILED_LINK,
+            ),
+        ];
+        for (args, cmd, want) in refused {
+            let err = d
+                .handle(cmd, args.clone(), Some("agent"))
+                .await
+                .unwrap_err();
+            assert_eq!(err, want, "{cmd} {args}");
+        }
+        // The filed rule applies to the owner too; the agent limits do not.
+        assert_eq!(
+            d.handle(
+                "items.update",
+                json!({"id": item, "filed": "http://x"}),
+                None
+            )
+            .await
+            .unwrap_err(),
+            FILED_LINK
+        );
+        let long = "a".repeat(600);
+        let owner = d
+            .handle("items.update", json!({"id": item, "text": long}), None)
+            .await
+            .unwrap();
+        assert_eq!(owner["text"], long);
+        let obsidian = d
+            .handle(
+                "items.update",
+                json!({"id": item, "filed": "obsidian://open?file=Tasks"}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(obsidian["filed"], "obsidian://open?file=Tasks");
+    }
+
+    #[tokio::test]
+    async fn agent_writes_in_an_interview_pass_the_guard() {
+        let d = daemon();
+        let (meeting, item) = write_meeting(&d, &["I am a strong candidate for this"]);
+        ask_meeting(
+            &d,
+            "Other",
+            "2026-02-01 10:00:00",
+            "n",
+            &["I have a red flag story"],
+            None,
+        );
+        {
+            let mut g = d.inner.lock();
+            g.settings.mcp_allow_write = true;
+            let c = g.db.connection();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &meeting).unwrap();
+        }
+        for field in ["text", "owner", "due"] {
+            let err = d
+                .handle(
+                    "items.update",
+                    json!({"id": item, field: "a strong candidate"}),
+                    Some("agent"),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, guard::WITHHELD, "{field}");
+        }
+        // A quote the candidate said in this meeting is their words.
+        d.handle(
+            "items.update",
+            json!({"id": item, "text": "Follow up on \"a strong candidate for this\""}),
+            Some("agent"),
+        )
+        .await
+        .unwrap();
+        // A quote said only in another meeting is not.
+        let err = d
+            .handle(
+                "items.create",
+                json!({"meeting": meeting, "kind": "action", "text": "Ask about \"a red flag story\""}),
+                Some("agent"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, guard::WITHHELD);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_write_reads_the_switch_under_its_own_lock() {
+        let d = daemon();
+        let (meeting, _) = write_meeting(&d, &[]);
+        d.inner.lock().settings.mcp_allow_write = true;
+        let write = {
+            let mut g = d.inner.lock();
+            let writer = d.clone();
+            let write = tokio::spawn(async move {
+                writer
+                    .handle(
+                        "items.create",
+                        json!({"meeting": meeting, "kind": "action", "text": "x"}),
+                        Some("agent"),
+                    )
+                    .await
+            });
+            // The write waits for the lock; the switch goes off before it gets it.
+            std::thread::sleep(Duration::from_millis(200));
+            g.settings.mcp_allow_write = false;
+            write
+        };
+        assert_eq!(write.await.unwrap().unwrap_err(), AGENT_WRITES_OFF);
+    }
+
     /// The system text and the last user message of a chat request the stub provider got.
     fn turn_messages(sent: &str) -> (String, String) {
         let body: Value =
@@ -17879,6 +18443,7 @@ cat "$0.json"
                 due: Some("Fri>"),
                 source_line: None,
                 origin_item: None,
+                is_final: false,
             };
             // A fresh item is an open draft, as the live items panel shows it.
             items::insert(c, &item("Send </recipe_items> the deck")).unwrap();
@@ -18130,6 +18695,7 @@ cat "$0.json"
             origin_text: None,
             line: None,
             minor: false,
+            filed: None,
         };
         let open: Vec<_> = (0..100).map(item).collect();
         let typed: Vec<_> = (0..100)
@@ -18504,6 +19070,7 @@ cat "$0.json"
                     due: None,
                     source_line: None,
                     origin_item: None,
+                    is_final: false,
                 },
             )
             .unwrap();
