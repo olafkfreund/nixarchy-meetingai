@@ -385,9 +385,47 @@ data needs cleaning up.
 
 ## Deviations
 
-None yet.
+- Step 1: `cited` copies the code-skipping rules of `cited_sources`
+  instead of sharing a helper (the plan left this choice to the
+  implementer). The labels differ (`M2`, `M2.5` against `3`, `N2`), so a
+  shared helper would have meant changing `cited_sources` and its callers.
+- Step 1: the failures test cannot set up "local-only with no local
+  model". Ollama always counts as a usable local provider
+  (`provider_config`), so that state would make the test call a real
+  Ollama. The test checks instead that under local-only the ask goes to a
+  local provider (the stub) and reports `cloud: false`. The
+  `no_model(local)` branch is the `chat_config` `None` case, checked by
+  reading.
+- Step 1: the log line's "counts only" is checked by reading
+  (`session.rs`, `event = "meetings_ask"`). No tracing capture was added.
+- Step 1: an empty question returns the question box's own empty-question
+  error (`SendError::Empty`).
+- Step 2: the fake daemon's ask hooks (`test.ask_error`, `test.ask_slow`,
+  `test.ask_series`) run in grounded mode; the existing `test.*` branch
+  only runs in desktop mode. The slow reply waits 1.2 s, so the stale
+  reply lands between two harness phases. The grounded harness timeout
+  goes from 25 s to 45 s for phases 18–31.
+- Step 2: the provider shows in the same line as the count: "From N
+  meetings · answered by ‹provider› · cloud".
 
 ## Evidence
+
+- 1: 563ae2b
+- 1: `timeout 900 nix develop -c cargo test --lib meetings_ask` → 6 passed
+- 1: `timeout 900 nix develop -c cargo test --lib daemon::ask` → 5 passed
+- 1: `timeout 900 nix develop -c cargo test --test daemon_flow a_slow_meetings_ask` → 1 passed
+- 1: `timeout 1800 nix develop -c cargo test` → lib 731 passed, all integration suites ok
+- 1: `timeout 900 nix develop -c cargo clippy --all-targets -- -D warnings` → clean
+- 1 red: `askable admitting None (meeting_privacy != Some(true))` → meetings_ask_never_sends_local_only_or_undecided_meetings panicked: UNDECIDEDNOTES was sent
+- 1 red: `ask.rs without untag on title, notes and lines` → meetings_ask_ranks_caps_untags_and_cites failed on the single </meetings_excerpts> assertion
+- 1 red: `server.rs without "meetings.ask" in the slow list` → a_slow_meetings_ask_does_not_block_the_connection panicked: state.get waited behind the ask
+- 2: 4dac318
+- 2: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (grounded ask: 14 checks, askFrom, chips, 5 payloads)
+- 2: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0, 14 warnings, unchanged
+- 2: `nix develop .#shell -c bash shell/tests/keys.sh` → keys ok
+- 2 red: `smoke.sh with HEAD's Library.qml` → FAIL (grounded ask): askEnabled
+- 3: 4d99464
+- 3: `README.md` → the Ask across meetings paragraph after The Library
 
 ## Review triage
 
