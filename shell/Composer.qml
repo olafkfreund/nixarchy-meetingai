@@ -38,6 +38,7 @@ Item {
     property string seriesError: ""    // the last failed series change, shown under the picker
     signal seriesPicked(string id)         // "" = no series
     signal seriesCreated(string name)
+    signal pickerShown(string name, bool shown)   // a file picker opened or closed (#162)
     signal pick(int n)   // 1..3 typed into an empty composer: choose that suggestion
     // The "/" picker (#129): recipes, and Catch me up while recording.
     property var recipes: []         // recipes.list rows
@@ -270,6 +271,7 @@ Item {
 
     FileDialog {
         id: files
+        onVisibleChanged: root.pickerShown("attach", visible)
         onAccepted: {
             var p = decodeURIComponent(String(selectedFile).replace(/^file:\/\//, ""));
             root.addChip({ kind: "file", label: p.split("/").pop(), path: p });
