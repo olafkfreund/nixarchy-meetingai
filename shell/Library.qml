@@ -22,7 +22,7 @@ Item {
     readonly property var profiles: client.profiles
     property string selName: ""   // the profile being edited
     property var providers: []
-    readonly property var labelOverrides: ({ "mcp_allow_record": "Let AI agents start recording", "mcp_allow_write": "Let AI agents change items and speaker names" })   // the daemon derives labels from keys
+    readonly property var labelOverrides: ({ "mcp_allow_record": "Let AI agents start recording", "mcp_allow_write": "Let AI agents change items and speaker names", "capture_exclude_apps": "Leave out these apps' audio" })   // the daemon derives labels from keys
     property var found: []        // settings.search results: { key, label, value }
     property string promptMode: "general"
     property string notes: ""

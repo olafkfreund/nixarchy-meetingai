@@ -15586,6 +15586,10 @@ cat "$0.json"
                 "settings.set",
                 json!({"key": "mcp_allow_record", "value": true}),
             ),
+            (
+                "settings.set",
+                json!({"key": "capture_exclude_apps", "value": ""}),
+            ),
             ("attachment.preview", json!({"path": "/etc/hostname"})),
             ("record.tap", json!({})),
             ("candidate.local_only", json!({"id": "x", "on": false})),

@@ -90,6 +90,7 @@ ShellRoot {
                 overlay.showLibrary("settings");   // the session list loads on a tab change
             } else if (root.phase === 5) {
                 root.out.writeLabel = root.visibleText(card, "Let AI agents change items and speaker names") !== "";   // the override, not the daemon's label
+                root.out.excludeLabel = root.visibleText(card, "Leave out these apps' audio") !== "";   // #141
                 overlay.showLibrary("restore");
             } else if (root.phase === 7) {
                 Geo.dump(card, overlay.ctl, "library", overlay.winW, overlay.winH);   // before any search or selection

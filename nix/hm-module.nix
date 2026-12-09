@@ -57,6 +57,7 @@ let
     catch_up_minutes = catchUpMinutes;
     brief_minutes = briefMinutes;
     export_folder = exportFolder;
+    capture_exclude_apps = captureExcludeApps;
     calendar_enabled = calendarEnabled;
     speech_provider = speechProvider;
     speech_model = speechModel;
@@ -303,6 +304,7 @@ in
       catchUpMinutes = nullable (lib.types.ints.between 1 60) "Minutes of the meeting the catch-up key summarises (default 5).";
       briefMinutes = nullable (lib.types.ints.between 0 10) "Minutes before a calendar meeting with a call link that a brief is offered (default 5; 0 turns it off).";
       exportFolder = nullable str "Folder for exported meeting notes, screenshots and documents (plain files; readable by you only).";
+      captureExcludeApps = nullable str "Apps whose audio is left out of system capture, comma-separated (default: Nixi, the voice assistant); empty records all.";
       calendarEnabled = nullable bool "Name sessions from the calendar (read-only, through `gog`; off by default).";
       speechProvider = nullable str "Speech-to-text provider (`parakeet-local` (the default), `deepgram-stt`, or `openai-compatible-stt`).";
       speechModel = nullable str "Speech-to-text model.";

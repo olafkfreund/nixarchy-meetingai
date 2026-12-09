@@ -1172,6 +1172,27 @@ null
 
 
 
+## programs\.nixarchy-meetingai\.settings\.captureExcludeApps
+
+
+
+Apps whose audio is left out of system capture, comma-separated (default: Nixi, the voice assistant); empty records all\.
+
+
+
+*Type:*
+null or string
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
 ## programs\.nixarchy-meetingai\.settings\.catchUpMinutes
 
 

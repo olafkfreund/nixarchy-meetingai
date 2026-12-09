@@ -208,6 +208,7 @@ DATA = {
         {"key": "export_meetings", "label": "Export meetings", "value": True},
         {"key": "export_folder", "label": "Export folder", "value": ""},
         {"key": "mcp_allow_write", "label": "Mcp allow write", "value": False},   # the Library's label override names it (#133)
+        {"key": "capture_exclude_apps", "label": "Capture exclude apps", "value": "Nixi"},   # #141, named by the override too
     ],
     "series.list": [],
     "candidates.list": [],
