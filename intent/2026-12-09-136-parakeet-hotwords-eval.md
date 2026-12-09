@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 136
 author: olafkfreund
 ---
@@ -50,7 +50,4 @@ The daemon does not change in this task.
 
 ## Open questions
 
-- **Audio source:** generated speech (text-to-speech of invented names) is
-  safe for the public repo but may not sound like a real call. Is that
-  enough, or do you have a recording outside the repo you want it
-  measured on (only counts are written down)?
+- **Audio source (decided 2026-12-09):** generated speech of invented names only.
