@@ -3,12 +3,19 @@
 //! Prints one JSON line per configuration and a Markdown table.
 //! Usage: hotwords_eval --audio DIR --names FILE [--model-dir DIR] [--show N]
 //! DIR holds `<id>.wav` (16 kHz mono) with `<id>.txt` reference text (tools/hotwords/make_audio.sh).
+//!
+//! sherpa-onnx logs hotword encoding problems to stderr and still builds the recognizer, so a
+//! run only counts when its stderr has no "Cannot find ID" or "failed to encode" line.
 
 use nixarchy_meetingai::speech::stt::parakeet;
 use serde_json::json;
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+const RATE: usize = 16_000;
+/// Seconds of audio per piece for the live-sized timing, as the daemon decodes.
+const PIECE_SECONDS: usize = 30;
 
 /// One configuration of the recognizer.
 struct Setup {
@@ -52,15 +59,24 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn find(hay: &[String], needle: &[String]) -> Option<usize> {
-    (!needle.is_empty() && hay.len() >= needle.len())
-        .then(|| hay.windows(needle.len()).position(|w| w == needle))
-        .flatten()
+/// Start positions of every non-overlapping occurrence of `needle` in `hay`.
+fn occurrences(hay: &[String], needle: &[String]) -> Vec<usize> {
+    let mut at = Vec::new();
+    let mut i = 0;
+    while !needle.is_empty() && i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == *needle {
+            at.push(i);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    at
 }
 
-/// Substitutions and deletions of the reference words not marked as name words, after a
-/// minimum-edit alignment of the whole sentence. Insertions are not counted: a misheard name
-/// often splits into extra words, which says nothing about the other words.
+/// Word errors on the reference words that are not names, after a minimum-edit alignment of
+/// the whole sentence: substitutions and deletions of non-name words, and insertions unless they
+/// sit next to a name (a misheard name often splits into extra words).
 fn other_errors(r: &[String], h: &[String], is_name: &[bool]) -> usize {
     let (n, m) = (r.len(), h.len());
     let mut d = vec![vec![0usize; m + 1]; n + 1];
@@ -75,6 +91,7 @@ fn other_errors(r: &[String], h: &[String], is_name: &[bool]) -> usize {
                 .min(d[i][j - 1] + 1);
         }
     }
+    let near_name = |i: usize| (i > 0 && is_name[i - 1]) || (i < n && is_name[i]);
     let (mut i, mut j, mut errors) = (n, m, 0);
     while i > 0 || j > 0 {
         if i > 0 && j > 0 && d[i][j] == d[i - 1][j - 1] + usize::from(r[i - 1] != h[j - 1]) {
@@ -85,6 +102,7 @@ fn other_errors(r: &[String], h: &[String], is_name: &[bool]) -> usize {
             errors += usize::from(!is_name[i - 1]);
             i -= 1;
         } else {
+            errors += usize::from(!near_name(i));
             j -= 1;
         }
     }
@@ -100,21 +118,20 @@ struct Score {
     other_words: usize,
 }
 
-/// Name recall (all of a name's words in order), names heard but not said, and word errors on
-/// the words that are not names.
+/// Name mentions said and heard (all of a name's words in order, every occurrence), extra
+/// mentions heard, and word errors on the words that are not names.
 fn score(reference: &str, hypothesis: &str, names: &[Vec<String>]) -> Score {
     let (r, h) = (words(reference), words(hypothesis));
     let mut s = Score::default();
     let mut is_name = vec![false; r.len()];
     for name in names {
-        let said = find(&r, name);
-        let heard = find(&h, name);
-        if let Some(at) = said {
-            s.names_said += 1;
-            s.names_hit += usize::from(heard.is_some());
+        let said = occurrences(&r, name);
+        let heard = occurrences(&h, name).len();
+        s.names_said += said.len();
+        s.names_hit += said.len().min(heard);
+        s.false_names += heard.saturating_sub(said.len());
+        for at in said {
             is_name[at..at + name.len()].fill(true);
-        } else if heard.is_some() {
-            s.false_names += 1;
         }
     }
     s.other_errors = other_errors(&r, &h, &is_name);
@@ -122,30 +139,24 @@ fn score(reference: &str, hypothesis: &str, names: &[Vec<String>]) -> Score {
     s
 }
 
-/// Greedy longest-match pieces of `text` from the model's `tokens.txt` (SentencePiece, `▁` starts
-/// a word). Used for hotwords when sherpa-onnx cannot encode them itself (no `bpe.vocab`).
-fn pieces(text: &str, vocab: &std::collections::HashSet<String>) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for word in text.split_whitespace() {
-        let chars: Vec<char> = format!("▁{word}").chars().collect();
-        let mut at = 0;
-        while at < chars.len() {
-            let end = (at + 1..=chars.len())
-                .rev()
-                .find(|&e| vocab.contains(&chars[at..e].iter().collect::<String>()))?;
-            out.push(chars[at..end].iter().collect());
-            at = end;
-        }
-    }
-    Some(out)
+/// A `bpe.vocab` for sherpa-onnx's hotword encoder, made from the model's `tokens.txt`: every
+/// piece at the same score, so encoding prefers the fewest, longest pieces. The shipped model
+/// has no vocab of its own, and sherpa-onnx refuses phrase hotwords without one.
+fn bpe_vocab(tokens: &str) -> String {
+    tokens
+        .lines()
+        .filter_map(|l| l.rsplit_once(' ').map(|(t, _)| t))
+        .filter(|t| !(t.starts_with('<') && t.ends_with('>')))
+        .map(|t| format!("{t}\t-1\n"))
+        .collect()
 }
 
 fn recognizer(
     model: &Path,
     setup: &Setup,
     hotwords: &Path,
-    bpe: bool,
-) -> Result<OfflineRecognizer, String> {
+    vocab: &Path,
+) -> Option<OfflineRecognizer> {
     let path = |f: &str| Some(model.join(f).to_string_lossy().into_owned());
     let mut config = OfflineRecognizerConfig::default();
     config.model_config.transducer = OfflineTransducerModelConfig {
@@ -161,23 +172,50 @@ fn recognizer(
     if let Some(score) = setup.hotwords_score {
         config.hotwords_file = Some(hotwords.to_string_lossy().into_owned());
         config.hotwords_score = score;
-        if bpe {
-            config.model_config.modeling_unit = Some("bpe".into());
-        }
+        config.model_config.modeling_unit = Some("bpe".into());
+        config.model_config.bpe_vocab = Some(vocab.to_string_lossy().into_owned());
     }
-    OfflineRecognizer::create(&config).ok_or_else(|| "the recognizer could not be created".into())
+    OfflineRecognizer::create(&config)
+}
+
+fn decode(rec: &OfflineRecognizer, samples: &[f32]) -> String {
+    let stream = rec.create_stream();
+    stream.accept_waveform(RATE as i32, samples);
+    rec.decode(&stream);
+    stream.get_result().map(|r| r.text).unwrap_or_default()
 }
 
 fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
     let mut reader = hound::WavReader::open(path).map_err(|e| e.to_string())?;
     let spec = reader.spec();
-    if spec.sample_rate != 16_000 || spec.channels != 1 || spec.bits_per_sample != 16 {
+    if spec.sample_rate != RATE as u32 || spec.channels != 1 || spec.bits_per_sample != 16 {
         return Err(format!("{}: want 16 kHz mono 16-bit", path.display()));
     }
     reader
         .samples::<i16>()
         .map(|s| s.map(|v| f32::from(v) / 32768.0).map_err(|e| e.to_string()))
         .collect()
+}
+
+/// Clips joined with 0.3 s of silence into pieces of at most 30 s, to time decoding at the
+/// daemon's piece length.
+fn live_pieces(clips: &[(Vec<f32>, String)]) -> Vec<Vec<f32>> {
+    let gap = vec![0.0; RATE * 3 / 10];
+    let mut pieces: Vec<Vec<f32>> = vec![Vec::new()];
+    for (samples, _) in clips {
+        let full = pieces.last().is_some_and(|p| {
+            !p.is_empty() && p.len() + gap.len() + samples.len() > PIECE_SECONDS * RATE
+        });
+        if full {
+            pieces.push(Vec::new());
+        }
+        let last = pieces.last_mut().expect("one piece at least");
+        if !last.is_empty() {
+            last.extend_from_slice(&gap);
+        }
+        last.extend_from_slice(samples);
+    }
+    pieces
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -198,6 +236,8 @@ fn main() -> Result<(), String> {
         .map(PathBuf::from)
         .or_else(parakeet::model_dir)
         .ok_or("no model directory")?;
+    // --show N prints the first N transcripts per configuration, to check the scoring by eye.
+    let show: usize = arg("--show").and_then(|n| n.parse().ok()).unwrap_or(0);
     let name_lines: Vec<String> = std::fs::read_to_string(&names_file)
         .map_err(|e| e.to_string())?
         .lines()
@@ -206,11 +246,9 @@ fn main() -> Result<(), String> {
         .map(str::to_owned)
         .collect();
     let names: Vec<Vec<String>> = name_lines.iter().map(|n| words(n)).collect();
-    // --show N prints the first N transcripts per configuration, to check the scoring by eye.
-    let show: usize = arg("--show").and_then(|n| n.parse().ok()).unwrap_or(0);
-    // sherpa-onnx hotwords, two ways: phrases for its own BPE encoding (needs `bpe.vocab`), or
-    // phrases already split into the model's pieces.
-    let hotwords = std::env::temp_dir().join(format!("hotwords-{}.txt", std::process::id()));
+    let scratch = std::env::temp_dir().join(format!("hotwords-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    let hotwords = scratch.join("hotwords.txt");
     std::fs::write(
         &hotwords,
         name_lines
@@ -219,21 +257,9 @@ fn main() -> Result<(), String> {
             .collect::<String>(),
     )
     .map_err(|e| e.to_string())?;
-    let vocab: std::collections::HashSet<String> =
-        std::fs::read_to_string(model.join("tokens.txt"))
-            .map_err(|e| e.to_string())?
-            .lines()
-            .filter_map(|l| l.rsplit_once(' ').map(|(t, _)| t.to_owned()))
-            .collect();
-    let tokenized = std::env::temp_dir().join(format!("hotwords-tok-{}.txt", std::process::id()));
-    std::fs::write(
-        &tokenized,
-        name_lines
-            .iter()
-            .filter_map(|n| pieces(n, &vocab).map(|p| p.join(" ") + "\n"))
-            .collect::<String>(),
-    )
-    .map_err(|e| e.to_string())?;
+    let vocab = scratch.join("bpe.vocab");
+    let tokens = std::fs::read_to_string(model.join("tokens.txt")).map_err(|e| e.to_string())?;
+    std::fs::write(&vocab, bpe_vocab(&tokens)).map_err(|e| e.to_string())?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(&audio)
         .map_err(|e| e.to_string())?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -249,43 +275,26 @@ fn main() -> Result<(), String> {
             ))
         })
         .collect::<Result<_, String>>()?;
+    let pieces = live_pieces(&clips);
     println!(
-        "| Configuration | Accepted | Name recall | False names | WER (other words) | RTF median | RTF p95 |"
+        "| Configuration | Accepted | Name recall | False names | Other-word errors | Transcripts unlike beam 4 | RTF p95 (clips) | RTF p95 (30 s pieces) |"
     );
-    println!("|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|");
+    let mut beam: Option<Vec<String>> = None;
     for setup in &SETUPS {
-        let refused = || {
+        let Some(rec) = recognizer(&model, setup, &hotwords, &vocab) else {
             println!("{}", json!({"setup": setup.label, "accepted": false}));
-            println!("| {} | no | | | | | |", setup.label);
-        };
-        let (rec, encoding) = match recognizer(&model, setup, &hotwords, true) {
-            Ok(rec) => (rec, "bpe"),
-            Err(_) if setup.hotwords_score.is_some() => {
-                match recognizer(&model, setup, &tokenized, false) {
-                    Ok(rec) => (rec, "pieces"),
-                    Err(_) => {
-                        refused();
-                        continue;
-                    }
-                }
-            }
-            Err(_) => {
-                refused();
-                continue;
-            }
+            println!("| {} | no | | | | | | |", setup.label);
+            continue;
         };
         let mut total = Score::default();
         let mut rtfs = Vec::new();
-        let mut shown = 0;
+        let mut texts = Vec::new();
         for (samples, reference) in &clips {
             let start = Instant::now();
-            let stream = rec.create_stream();
-            stream.accept_waveform(16_000, samples);
-            rec.decode(&stream);
-            let text = stream.get_result().map(|r| r.text).unwrap_or_default();
-            rtfs.push(start.elapsed().as_secs_f64() / (samples.len() as f64 / 16_000.0));
-            if shown < show {
-                shown += 1;
+            let text = decode(&rec, samples);
+            rtfs.push(start.elapsed().as_secs_f64() / (samples.len() as f64 / RATE as f64));
+            if texts.len() < show {
                 eprintln!("{}: ref {:?} hyp {:?}", setup.label, reference.trim(), text);
             }
             let s = score(reference, &text, &names);
@@ -294,31 +303,48 @@ fn main() -> Result<(), String> {
             total.false_names += s.false_names;
             total.other_errors += s.other_errors;
             total.other_words += s.other_words;
+            texts.push(text);
         }
+        let mut piece_rtfs: Vec<f64> = pieces
+            .iter()
+            .map(|p| {
+                let start = Instant::now();
+                decode(&rec, p);
+                start.elapsed().as_secs_f64() / (p.len() as f64 / RATE as f64)
+            })
+            .collect();
         rtfs.sort_by(f64::total_cmp);
+        piece_rtfs.sort_by(f64::total_cmp);
+        let differ = beam
+            .as_ref()
+            .map(|b| b.iter().zip(&texts).filter(|(a, b)| a != b).count());
+        if setup.label == "beam 4" {
+            beam = Some(texts.clone());
+        }
         let recall = total.names_hit as f64 / total.names_said.max(1) as f64;
         let wer = total.other_errors as f64 / total.other_words.max(1) as f64;
-        let (median, p95) = (percentile(&rtfs, 0.5), percentile(&rtfs, 0.95));
+        let (p95, piece_p95) = (percentile(&rtfs, 0.95), percentile(&piece_rtfs, 0.95));
         println!(
             "{}",
-            json!({"setup": setup.label, "accepted": true, "hotword_encoding": encoding, "files": clips.len(), "names_said": total.names_said,
-                   "names_hit": total.names_hit, "false_names": total.false_names, "wer_other": wer,
-                   "rtf_median": median, "rtf_p95": p95})
+            json!({"setup": setup.label, "accepted": true, "files": clips.len(), "pieces": pieces.len(),
+                   "names_said": total.names_said, "names_hit": total.names_hit,
+                   "false_names": total.false_names, "other_word_error_rate": wer,
+                   "differ_from_beam": differ, "rtf_p95_clips": p95, "rtf_p95_pieces": piece_p95})
         );
         println!(
-            "| {} | yes | {}/{} ({:.0}%) | {} | {:.1}% | {:.3} | {:.3} |",
+            "| {} | yes | {}/{} ({:.0}%) | {} | {:.1}% | {} | {:.3} | {:.3} |",
             setup.label,
             total.names_hit,
             total.names_said,
             recall * 100.0,
             total.false_names,
             wer * 100.0,
-            median,
-            p95
+            differ.map_or("–".into(), |n| format!("{n}/{}", clips.len())),
+            p95,
+            piece_p95
         );
     }
-    let _ = std::fs::remove_file(&hotwords);
-    let _ = std::fs::remove_file(&tokenized);
+    let _ = std::fs::remove_dir_all(&scratch);
     Ok(())
 }
 
@@ -327,14 +353,17 @@ mod tests {
     use super::*;
 
     fn names() -> Vec<Vec<String>> {
-        ["Kiran Rao", "Quorvex"].iter().map(|n| words(n)).collect()
+        ["Kirrane Ovashti", "Quorvex"]
+            .iter()
+            .map(|n| words(n))
+            .collect()
     }
 
     #[test]
     fn an_exact_name_is_a_hit_and_other_words_score_zero_errors() {
         let s = score(
-            "Ask Kiran Rao about Quorvex.",
-            "ask kiran rao about quorvex",
+            "Ask Kirrane Ovashti about Quorvex.",
+            "ask kirrane ovashti about quorvex",
             &names(),
         );
         assert_eq!(
@@ -350,21 +379,17 @@ mod tests {
     }
 
     #[test]
-    fn names_split_into_the_longest_known_pieces() {
-        let vocab = ["▁K", "▁Ki", "ran", "r", "a", "n", "▁R", "ao"]
-            .map(String::from)
-            .into();
-        assert_eq!(
-            pieces("Kiran Rao", &vocab).unwrap(),
-            ["▁Ki", "ran", "▁R", "ao"]
-        );
-        assert!(pieces("Zed", &vocab).is_none());
+    fn a_partly_heard_name_is_a_miss() {
+        let s = score("Ask Kirrane Ovashti.", "Ask Karan Ovashti.", &names());
+        assert_eq!((s.names_said, s.names_hit), (1, 0));
     }
 
     #[test]
-    fn a_partly_heard_name_is_a_miss() {
-        let s = score("Ask Kiran Rao.", "Ask Karan Rao.", &names());
-        assert_eq!((s.names_said, s.names_hit), (1, 0));
+    fn every_mention_counts() {
+        let s = score("Quorvex and Quorvex again", "Quorvex and again", &names());
+        assert_eq!((s.names_said, s.names_hit, s.false_names), (2, 1, 0));
+        let extra = score("Quorvex now", "Quorvex Quorvex now", &names());
+        assert_eq!((extra.names_hit, extra.false_names), (1, 1));
     }
 
     #[test]
@@ -375,23 +400,37 @@ mod tests {
 
     #[test]
     fn a_misheard_name_does_not_count_against_the_other_words() {
-        let s = score("Can Kiran Rao send it", "Can Curan Ral send it", &names());
-        assert_eq!((s.names_hit, s.other_errors, s.other_words), (0, 0, 3));
-        let split = score(
-            "I spoke with Kiran Rao today",
-            "I spoke with Ki Ran Ra O today",
+        let s = score(
+            "Can Kirrane Ovashti send it",
+            "Can Curan Ova Shti send it",
             &names(),
         );
-        assert_eq!(split.other_errors, 0);
+        assert_eq!((s.names_hit, s.other_errors, s.other_words), (0, 0, 3));
     }
 
     #[test]
-    fn other_word_errors_are_counted_without_the_names() {
+    fn other_word_errors_count_insertions_away_from_names() {
+        let s = score("send the plan", "please send the plan", &names());
+        assert_eq!((s.other_errors, s.other_words), (1, 3));
         let s = score(
-            "Kiran Rao will send the plan",
-            "Kiran Rao will sent plan",
+            "Kirrane Ovashti will send the plan",
+            "Kirrane Ovashti will sent plan",
             &names(),
         );
         assert_eq!((s.other_errors, s.other_words), (2, 4));
+    }
+
+    #[test]
+    fn the_vocab_keeps_pieces_and_drops_special_tokens() {
+        let v = bpe_vocab("<unk> 0\n▁K 430\nira 7\n<|en|> 9\n");
+        assert_eq!(v, "▁K\t-1\nira\t-1\n");
+    }
+
+    #[test]
+    fn clips_join_into_pieces_of_at_most_thirty_seconds() {
+        let clip = (vec![0.0; RATE * 10], String::new());
+        let pieces = live_pieces(&[clip.clone(), clip.clone(), clip.clone(), clip]);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces.iter().all(|p| p.len() <= PIECE_SECONDS * RATE));
     }
 }

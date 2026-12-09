@@ -1,9 +1,14 @@
 # Parakeet hotwords (2026-12-09)
 
 Measurement for #136: can sherpa-onnx hotwords make the default local engine
-(Parakeet) hear the names in the meeting glossary? On p620, no: with the
-model and sherpa-onnx version we ship, hotwords have no effect. **Do not ship
-hotwords for Parakeet.**
+(Parakeet) hear the names in the meeting glossary? On p620, yes:
+
+- With a `bpe.vocab` built from the model's own token list, hotwords raise
+  name recall from 1% to 26% at score 1.5, and to 39% at 3.0.
+- The cost is a little accuracy on the other words and no meaningful
+  speed.
+- **Recommendation:** worth shipping, at a moderate score, as a follow-up
+  task with its own spec.
 
 ## Method
 
@@ -14,24 +19,36 @@ hotwords for Parakeet.**
 - **Audio:** generated, no recordings.
   - `tools/hotwords/make_audio.sh` renders 40 meeting-style sentences in two
     piper voices (`en_US-lessac-medium`, `en_GB-alan-medium`), for 80 files
-    of 16 kHz mono.
+    of 16 kHz mono, each 2.6–5.5 s.
   - The sentences use 15 invented people's names and 5 invented product
-    names (`tools/hotwords/names.txt`); 156 names are spoken in all.
-  - Each file is one sentence of a few seconds, so each decodes as a single
-    piece. The daemon's 30 s splitting does not come into play.
+    names (`tools/hotwords/names.txt`); 156 name mentions are spoken in
+    all.
 - **Configurations:**
   - greedy search (today);
   - `modified_beam_search` with 4 active paths;
   - the same with the 20 names as hotwords, at scores 1.5 and 3.0.
+- **Hotword encoding:**
+  - The model package has only `tokens.txt`. sherpa-onnx needs a
+    `bpe.vocab` to encode phrase hotwords and refuses them without one.
+  - The example writes a `bpe.vocab` from `tokens.txt` with every piece at
+    the same score, so the encoding prefers the fewest, longest pieces.
+  - sherpa-onnx logs any hotword it cannot encode and still builds the
+    recognizer. The reported run's stderr has no such line ("Cannot find
+    ID", "failed to encode"): all 20 names loaded.
 - **Measures:**
-  - **name recall:** a name counts only when all its words come out
-    exactly, in order;
-  - **false names:** a listed name heard where none was said;
-  - **WER on the other words:** substitutions and deletions of non-name
-    reference words after aligning the whole sentence. Insertions are left
-    out, because a misheard name often splits into extra words.
-  - **real-time factor (RTF):** decode time over audio length.
-- **The command,** run once on p620 (load average about 18, from other
+  - **name recall:** every mention counts, and a mention is a hit only when
+    all its words come out exactly, in order;
+  - **false names:** listed names heard beyond the mentions said;
+  - **other-word errors:** word errors on the non-name words after
+    aligning the whole sentence. Substitutions, deletions and insertions
+    are counted, except insertions next to a name, because a misheard name
+    often splits into extra words.
+  - **transcripts unlike beam 4:** how many of the 80 transcripts changed
+    when hotwords were added;
+  - **real-time factor (RTF):** decode time over audio length, on the clips
+    and on 12 pieces of up to 30 s made by joining clips (the daemon's piece
+    length).
+- **The command,** in the reported run (load average about 19, from other
   work):
 
   ```bash
@@ -42,44 +59,54 @@ hotwords for Parakeet.**
 
 ## Result
 
-| Configuration | Hotwords accepted | Name recall | False names | WER (other words) | RTF median | RTF p95 |
+| Configuration | Name recall | False names | Other-word errors | Transcripts unlike beam 4 | RTF p95 (clips) | RTF p95 (30 s pieces) |
 |---|---|---|---|---|---|---|
-| greedy (today) | – | 2/156 (1%) | 0 | 4.4% | 0.088 | 0.094 |
-| beam 4 | – | 2/156 (1%) | 0 | 4.4% | 0.096 | 0.101 |
-| beam 4 + hotwords 1.5 | as pieces only | 2/156 (1%) | 0 | 4.4% | 0.097 | 0.102 |
-| beam 4 + hotwords 3.0 | as pieces only | 2/156 (1%) | 0 | 4.4% | 0.097 | 0.103 |
+| greedy (today) | 2/156 (1%) | 0 | 4.4% | – | 0.089 | 0.086 |
+| beam 4 | 4/156 (3%) | 0 | 5.2% | – | 0.098 | 0.093 |
+| beam 4 + hotwords 1.5 | 41/156 (26%) | 0 | 5.5% | 67/80 | 0.099 | 0.093 |
+| beam 4 + hotwords 3.0 | 61/156 (39%) | 0 | 6.7% | 78/80 | 0.101 | 0.094 |
 
-- **Support:** sherpa-onnx refuses hotwords given as phrases for this model
-  ("bpe_vocab: '' does not exist"). The model package has only
-  `tokens.txt`, not the `bpe.vocab` that sherpa-onnx needs to encode
-  phrases.
-- **Token pieces:** given hotwords already split into the model's pieces
-  (greedy longest match against `tokens.txt`), sherpa-onnx accepts the
-  configuration. The transcripts are identical to plain beam search at both
-  scores, so the hotwords have no effect.
-- **Names:** invented names are very hard for the model either way (for
-  example, a two-word name came out as two different words). Recall is about
-  1% in every configuration. The other words are fine at 4.4%.
-- **Speed:** beam search costs about 9% more decoding time than greedy (p95
-  RTF 0.101 against 0.094), far under the 0.3 limit for live use. Speed is
-  not the obstacle.
+```mermaid
+xychart-beta
+title "Name recall by configuration (%)"
+x-axis ["greedy", "beam 4", "hot 1.5", "hot 3.0"]
+bar [1, 3, 26, 39]
+```
+
+- **Hotwords work** once encoded: recall rises steeply with the score, and
+  no listed name was heard where it was not said.
+- **The cost:**
+  - other-word errors rise from 4.4% (greedy) to 5.5% at score 1.5, and to
+    6.7% at 3.0;
+  - at 3.0, 78 of 80 transcripts change, including some ordinary words
+    (for example, a product name pulled into a nearby word).
+- **Speed is not an obstacle:** p95 RTF stays under 0.1 at the daemon's
+  30 s piece length, against the 0.3 limit for live use.
+- **Names are hard either way:** these names are invented and unusual.
+  Many still come out close but not exact.
 
 ## Recommendation
 
-- **Do not ship hotwords for Parakeet** with this model and sherpa-onnx
-  2.0.1: they are refused, or accepted without effect.
-- **Keep fixing names after recognition,** as today: the glossary corrects
-  names in the notes and items prompts (#123), and online engines take it
-  as a prompt.
-- **Possible follow-up, not started:** a `bpe.vocab` exported from the
-  model's original SentencePiece tokenizer (from the NeMo checkpoint) might
-  let sherpa-onnx encode hotwords properly. That would need its own
-  measurement.
+- **Ship hotwords for Parakeet as a follow-up task:**
+  - feed the meeting glossary (calendar attendees, the owner's
+    corrections, profile terms) as hotwords, with `modified_beam_search`;
+  - use a moderate score, around 1.5, so ordinary words suffer least;
+  - generate the `bpe.vocab` from `tokens.txt` as this example does.
+- **That task should measure** on the glossary's real shape (a few to a
+  few dozen names per meeting), and check the other-word cost on a longer
+  generated conversation, before turning it on by default.
 
 ## Limits of this measurement
 
 - **Generated speech is cleaner than a call,** and the names are invented
-  and unusual. Real names that the model already knows would score higher
-  in every configuration.
-- **One run,** to avoid loading p620. Decoding is deterministic, so the
-  recall and WER would repeat; the RTF varies with machine load.
+  and unusual. Real names the model already knows would score higher in
+  every configuration.
+- **The `bpe.vocab` is a stand-in,** with equal scores rather than the
+  tokenizer's real ones. A vocabulary from the model's original tokenizer
+  might encode some names differently.
+- **Runs:**
+  - Two earlier runs did not count: one had an error in the other-word
+    scoring, and in one the hotwords failed to encode.
+  - The table is from the third run, after both were fixed.
+  - Decoding is deterministic, so recall and error rates repeat; RTF varies
+    with machine load.

@@ -127,16 +127,27 @@ Revert the merge commit.
 
 ## Deviations
 
-- Step 2: the first scoring removed names from both sides before a plain word-level distance, so a misheard name's extra words counted as errors on the other words (63% WER on clean speech). The scoring now aligns the whole sentence and counts substitutions and deletions of non-name reference words only. A unit test covers a misheard and a split name.
-- Step 2: `--show N` prints the first N transcripts per configuration, which was used to find the scoring error above.
-- Step 3: `parakeet::split_points` is crate-private, so the example decodes each file whole. Every file is one sentence of a few seconds, so no splitting applies; the report says so.
+- Step 2, scoring: the first version removed names from both sides before a plain word distance, so a misheard name's extra words counted as errors on the other words (63% on clean speech). Scoring now aligns the whole sentence: it counts substitutions and deletions of non-name words, and insertions except next to a name. Every name mention is counted, not just the first. Unit tests cover each case.
+- Step 2, hotword encoding: the plan's fallback (hotwords pre-split into `tokens.txt` pieces) does not work. sherpa-onnx splits the pieces again and cannot find them ("Cannot find ID for token"). It logs this but still builds the recognizer, so the run looked accepted. The example now writes a `bpe.vocab` from `tokens.txt` (equal scores) and uses `modeling_unit = "bpe"`. The reported run's stderr has no encoding errors.
+- Step 2, live-size timing: `parakeet::split_points` is crate-private, and each clip is one short sentence. The example therefore also times 12 pieces of up to 30 s, made by joining clips with 0.3 s of silence.
+- Step 2, additions: `--show N` (prints transcripts) and a count of transcripts that differ from plain beam search.
+- Step 1: one invented name happened to be a real person's name. It is replaced with another invented name.
+- Step 3, outcome: the first report concluded "no effect, do not ship". That was wrong, because the hotwords never loaded. The corrected run shows recall going from 1% to 26–39%, so the report now recommends shipping as a follow-up.
 
 ## Evidence
 
 - 1: `nix shell nixpkgs#piper-tts nixpkgs#sox -c bash tools/hotwords/make_audio.sh $scratch/hotwords` → "80 files", 16 kHz mono (soxi)
-- 2: `timeout 900 nix develop -c cargo test --example hotwords_eval` → 6 passed
+- 2: `timeout 900 nix develop -c cargo test --example hotwords_eval` → 8 passed
 - 2: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean
-- 3: `cargo run --release --example hotwords_eval -- --audio $scratch/hotwords --names tools/hotwords/names.txt --model-dir <daemon's Parakeet dir>` → greedy recall 2/156, WER 4.4%, RTF p95 0.094; beam 4 the same recall, RTF p95 0.101; hotwords refused as phrases (bpe_vocab missing), accepted as pieces with identical results
+- 3: `cargo run --release --example hotwords_eval -- --audio $scratch/hotwords --names tools/hotwords/names.txt --model-dir <daemon's Parakeet dir>` → greedy recall 2/156; beam 4 4/156; hotwords 1.5 41/156; hotwords 3.0 61/156; other-word errors 4.4% / 5.2% / 5.5% / 6.7%; p95 RTF on 30 s pieces at most 0.094; 0 encoding errors in stderr
 - 3: docs/eval/2026-12-parakeet-hotwords.md
 
 ## Review triage
+- codex-diff r1: 7 findings
+- codex-diff r1 F1 [blocker] the hotwords never loaded: sherpa-onnx logged encoding errors for all 20 names and built the recognizer anyway, so "no effect" was unproven => fixed (a bpe.vocab from tokens.txt; the run checked for 0 encoding errors; the conclusion reversed)
+- codex-diff r1 F2 [blocker] insertions were never counted, so the rate was not a WER => fixed (insertions count except next to a name; tests)
+- codex-diff r1 F3 [blocker] one name in the public list was a real person's => fixed (replaced with an invented name)
+- codex-diff r1 F4 "identical transcripts" was claimed without comparing them => fixed (the example counts transcripts that differ from beam 4)
+- codex-diff r1 F5 speed was measured only on short clips => fixed (also 30 s pieces)
+- codex-diff r1 F6 only the first mention of a name was counted => fixed (every occurrence; tests)
+- codex-diff r1 F7 the report said one run without mentioning the earlier ones => fixed (the report names the runs)
