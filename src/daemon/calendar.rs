@@ -24,6 +24,8 @@ pub struct Event {
     pub event_id: String,
     /// Names for the glossary; never logged and not written to `calendar.json`.
     pub attendees: Vec<String>,
+    /// Addresses for a follow-up draft (#154); never logged and not written to `calendar.json`.
+    pub attendee_emails: Vec<String>,
     /// `recurringEventId`: shared by every occurrence of a recurring invite; empty for one-offs.
     pub recurring_id: String,
     /// Another linked event with a different id overlaps this one, so its recurrence is not trusted.
@@ -298,6 +300,7 @@ pub fn carry(held: Option<&Event>, next: &mut Event) -> bool {
                 && h.calendar_id == next.calendar_id =>
         {
             next.attendees.clone_from(&h.attendees);
+            next.attendee_emails.clone_from(&h.attendee_emails);
             false
         }
         _ => !next.event_id.is_empty() && !next.calendar_id.is_empty(),
@@ -379,6 +382,142 @@ pub fn attendees(raw_json: &str) -> Vec<String> {
     names
 }
 
+/// Recipient addresses from a raw event (#154): the same people as `attendees` (the user and
+/// rooms skipped), lower-cased, de-duplicated, at most 30, and only plain `local@domain` forms.
+pub fn attendee_emails(raw_json: &str) -> Vec<String> {
+    let Ok(root) = serde_json::from_str::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let mut emails: Vec<String> = Vec::new();
+    for a in root["attendees"].as_array().into_iter().flatten() {
+        if a["self"].as_bool() == Some(true) || a["resource"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(email) = a["email"].as_str().map(|e| e.trim().to_lowercase()) else {
+            continue;
+        };
+        let plain = email.matches('@').count() == 1
+            && !email.starts_with('@')
+            && !email.ends_with('@')
+            && email.len() <= 254
+            && !email.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | '<' | '>' | '"')
+            });
+        if plain && !emails.contains(&email) {
+            emails.push(email);
+        }
+        if emails.len() == 30 {
+            break;
+        }
+    }
+    emails
+}
+
+/// `gog auth list --check` (#154): whether an account with Gmail access is signed in, and every
+/// stored account's address (the owner's own, left out of draft recipients). None when `gog`
+/// cannot be run or answers nonsense.
+pub async fn gmail_accounts(program: &str) -> Option<(bool, Vec<String>)> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(program)
+            .args([
+                "--no-input",
+                "auth",
+                "list",
+                "--json",
+                "--check",
+                "--timeout",
+                "10s",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return Some((false, Vec::new()));
+    }
+    let root: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let accounts = root["accounts"].as_array()?;
+    let ready = accounts.iter().any(|a| {
+        a["valid"].as_bool() == Some(true)
+            && a["services"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|v| v.as_str() == Some("gmail")))
+    });
+    let emails = accounts
+        .iter()
+        .filter_map(|a| a["email"].as_str().map(|e| e.trim().to_lowercase()))
+        .filter(|e| !e.is_empty())
+        .collect();
+    Some((ready, emails))
+}
+
+/// Create a Gmail draft through `gog` (#154). Sending is blocked twice: `--gmail-no-send`, and
+/// only `gmail.drafts.create` is enabled. The body goes on stdin.
+pub async fn create_draft(
+    program: &str,
+    subject: &str,
+    to: &[String],
+    body: &str,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut args: Vec<String> = [
+        "--no-input",
+        "--gmail-no-send",
+        "--enable-commands-exact",
+        "gmail.drafts.create",
+        "gmail",
+        "drafts",
+        "create",
+        "--json",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    // `--flag=value`: a value starting with '-' (an invite address) is never read as an option.
+    args.push(format!("--subject={subject}"));
+    if !to.is_empty() {
+        args.push(format!("--to={}", to.join(",")));
+    }
+    args.extend(["--body-file".into(), "-".into()]);
+    let mut child = tokio::process::Command::new(program)
+        .args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "gog is not installed".to_owned())?;
+    let mut stdin = child.stdin.take().ok_or("gog is not installed")?;
+    let body = body.to_owned();
+    let write = async move {
+        let _ = stdin.write_all(body.as_bytes()).await;
+    };
+    let run = async {
+        write.await;
+        child.wait_with_output().await
+    };
+    let output = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .map_err(|_| "Gmail draft not saved: gog did not answer in time".to_owned())?
+        .map_err(|_| "gog is not installed".to_owned())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let first = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("gog failed")
+        .chars()
+        .take(200)
+        .collect::<String>();
+    Err(format!("Gmail draft not saved: {first}"))
+}
+
 /// `calendar.json` (0600) in the daemon's runtime directory, for meeting-mode to use as a confirmer.
 pub fn write(dir: &Path, event: Option<&Event>, now: i64) {
     use std::io::Write;
@@ -403,6 +542,51 @@ pub fn write(dir: &Path, event: Option<&Event>, now: i64) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn attendee_emails_skip_the_user_rooms_duplicates_and_odd_addresses() {
+        let mut list: Vec<serde_json::Value> = vec![
+            json!({"email": "Me@Example.test", "self": true}),
+            json!({"email": "room@example.test", "resource": true}),
+            json!({"email": "Ann.Lee@Example.test"}),
+            json!({"email": "ann.lee@example.test"}),
+            json!({"email": "two@@example.test"}),
+            json!({"email": "a b@example.test"}),
+            json!({"email": "x,y@example.test"}),
+            json!({"displayName": "No address"}),
+        ];
+        for n in 0..40 {
+            list.push(json!({"email": format!("p{n}@example.test")}));
+        }
+        let emails = attendee_emails(&json!({"attendees": list}).to_string());
+        assert_eq!(emails[0], "ann.lee@example.test");
+        assert_eq!(emails.len(), 30);
+        assert!(
+            !emails
+                .iter()
+                .any(|e| e.starts_with("me@") || e.starts_with("room@"))
+        );
+        assert!(attendee_emails("not json").is_empty());
+    }
+
+    #[test]
+    fn carry_copies_the_addresses_with_the_names() {
+        let held = Event {
+            calendar_id: "c".into(),
+            event_id: "e".into(),
+            attendees: vec!["Ann Lee".into()],
+            attendee_emails: vec!["ann@example.test".into()],
+            ..Default::default()
+        };
+        let mut next = Event {
+            calendar_id: "c".into(),
+            event_id: "e".into(),
+            ..Default::default()
+        };
+        assert!(!carry(Some(&held), &mut next));
+        assert_eq!(next.attendee_emails, ["ann@example.test"]);
+    }
+
     use super::*;
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/gog-events.json");

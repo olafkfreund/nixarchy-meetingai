@@ -61,6 +61,13 @@ Item {
     signal notesReady(var meeting, var local)   // a meeting's end-of-meeting notes saved; local may be undefined
     // Copy buttons and the notes-ready notification write the clipboard only here.
     function copy(text) { Quickshell.clipboardText = String(text); }
+    // Save the finished follow-up email of `turn` as a Gmail draft (#154); `done(ok, text)`.
+    function gmailDraft(turn, done) {
+        root.send("gmail.draft", { turn: turn }, function(r) {
+            if (!r.ok) done(false, String(r.error || "Gmail draft not saved"));
+            else done(true, r.data && r.data.to > 0 ? "Saved as a Gmail draft to " + r.data.to + " people" : "Saved as a Gmail draft with no recipients");
+        });
+    }
     signal notesProcessing(var meeting, bool processing)
     signal meetingError(string meeting, string message)
     signal exportDone(var meeting, string path)
@@ -293,7 +300,7 @@ Item {
             root.answering = live;
             root.suggestions = (n.suggestions || []).slice(0, 3).map(String);
             if (n.answer === "" && n.question === "") return;
-            root.now = { turn: live ? -2 : n.turn, question: String(n.question || ""), automatic: false, asker: "You", provider: String(n.provider || ""), model: String(n.model || ""), body: String(n.answer || ""), error: "", sources: JSON.stringify(n.sources || []), citeMax: Number(n.cite_max) || 0, citeNotes: Number(n.cite_notes) || 0 };
+            root.now = { turn: live ? -2 : n.turn, question: String(n.question || ""), automatic: false, asker: "You", provider: String(n.provider || ""), model: String(n.model || ""), body: String(n.answer || ""), error: "", sources: JSON.stringify(n.sources || []), citeMax: Number(n.cite_max) || 0, citeNotes: Number(n.cite_notes) || 0, draftable: !live && n.draftable === true };
         });
     }
 
@@ -414,7 +421,11 @@ Item {
             if (root.now.turn !== ev.turn) { root.archiveNow(); root.now = { turn: ev.turn, question: "", automatic: true, asker: root.lastSpeaker || "Them", provider: "", model: "", body: "" }; }
             root.now = Object.assign({}, root.now, { body: root.now.body + (ev.text || ""), provider: String(ev.provider || root.now.provider), model: String(ev.model || root.now.model) });
             break;
-        case "answer.done": root.answering = false; root.answerDone(); if (ev.provider) root.now = Object.assign({}, root.now, { provider: String(ev.provider), model: String(ev.model || root.now.model) }); break;
+        case "answer.done":
+            root.answering = false; root.answerDone();
+            if (ev.provider) root.now = Object.assign({}, root.now, { provider: String(ev.provider), model: String(ev.model || root.now.model) });
+            root.now = Object.assign({}, root.now, { draftable: ev.draftable === true });   // a finished follow-up email (#154)
+            break;
         case "answer.error": if (ev.turn === undefined || ev.turn === root.now.turn || root.now.turn === -2) root.answerFailed(String(ev.message || ev.error || "")); break;
         case "suggestion": if (ev.turn === root.now.turn) root.suggestions = root.suggestions.concat([String(ev.text)]).slice(0, 3); break;
         case "speakers.renamed": root.speakerRenamed(ev); root.speakerRenamedFor(ev.meeting); break;

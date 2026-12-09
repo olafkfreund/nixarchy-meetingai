@@ -352,6 +352,32 @@ pub fn attendees(c: &Connection, meeting: &str) -> Result<Vec<String>> {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default())
 }
+/// Recipient addresses from the calendar invite (#154), as a JSON array; empty clears it.
+pub fn set_attendee_emails(c: &Connection, meeting: &str, emails: &[String]) -> Result<()> {
+    let json = if emails.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(emails)
+                .map_err(|_| DbError::Storage("cannot encode attendee addresses"))?,
+        )
+    };
+    c.execute(
+        "UPDATE meetings SET attendee_emails=?2 WHERE id=?1",
+        params![meeting, json],
+    )?;
+    Ok(())
+}
+pub fn attendee_emails(c: &Connection, meeting: &str) -> Result<Vec<String>> {
+    let json: Option<String> = c.query_row(
+        "SELECT attendee_emails FROM meetings WHERE id=?1",
+        [meeting],
+        |r| r.get(0),
+    )?;
+    Ok(json
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
 pub fn add_line(
     c: &Connection,
     meeting_id: &str,

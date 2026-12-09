@@ -554,6 +554,14 @@ struct Inner {
     transcript: Vec<Entry>,
     cite: Vec<(String, Source)>,
     answer_sources: Vec<Source>,
+    /// The turn a builtin recipe runs: (turn, builtin, meeting) (#154).
+    recipe_turn: Option<(u64, String, String)>,
+    /// A finished follow-up email that can become a Gmail draft, fixed when it completed (#154).
+    draft_answer: Option<DraftAnswer>,
+    /// `gog` is signed in with Gmail access, and the owner's own account addresses (#154).
+    gmail_ready: bool,
+    gmail_accounts: Vec<String>,
+    gmail_probed: Option<Instant>,
     speaker_names: BTreeMap<String, String>,
     mic: bool,
     system: bool,
@@ -781,6 +789,84 @@ impl Levels {
         };
         Some(v)
     }
+}
+
+/// A finished follow-up email answer, with its meeting and the body as Copy would give it (#154).
+#[derive(Clone, Debug)]
+struct DraftAnswer {
+    turn: u64,
+    meeting: String,
+    body: String,
+}
+
+/// Citation marks removed as the shell's Copy does (`Client.stripCites`): `[3]` up to `max`
+/// and `[N2]` up to `notes`, with one space before them, never inside code or before `(`.
+fn strip_cites(text: &str, max: usize, notes: usize) -> String {
+    if max == 0 && notes == 0 {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    // Code spans and fenced blocks stay as they are.
+    while !rest.is_empty() {
+        let fence = rest.find("```");
+        let tick = rest.find('`');
+        let Some(start) = fence.into_iter().chain(tick).min() else {
+            out.push_str(&strip_plain(rest, max, notes));
+            break;
+        };
+        out.push_str(&strip_plain(&rest[..start], max, notes));
+        let code = &rest[start..];
+        let end = if let Some(inner) = code.strip_prefix("```") {
+            inner.find("```").map_or(code.len(), |e| e + 6)
+        } else {
+            code[1..]
+                .find(['`', '\n'])
+                .filter(|e| code[1 + e..].starts_with('`'))
+                .map_or(1, |e| e + 2)
+        };
+        out.push_str(&code[..end]);
+        rest = &code[end..];
+    }
+    out
+}
+
+fn strip_plain(text: &str, max: usize, notes: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let at = if chars[i] == ' ' && chars.get(i + 1) == Some(&'[') {
+            i + 1
+        } else {
+            i
+        };
+        if chars.get(at) == Some(&'[') {
+            let mut j = at + 1;
+            let n = chars.get(j) == Some(&'N');
+            if n {
+                j += 1;
+            }
+            let digits: String = chars[j..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let close = j + digits.len();
+            if (1..=2).contains(&digits.len())
+                && chars.get(close) == Some(&']')
+                && chars.get(close + 1) != Some(&'(')
+            {
+                let k: usize = digits.parse().unwrap_or(0);
+                if k >= 1 && k <= if n { notes } else { max } {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// The refusal for an agent's write while the owner's switch is off (#133).
@@ -1702,6 +1788,11 @@ impl Daemon {
                 transcript: Vec::new(),
                 cite: Vec::new(),
                 answer_sources: Vec::new(),
+                recipe_turn: None,
+                draft_answer: None,
+                gmail_ready: false,
+                gmail_accounts: Vec::new(),
+                gmail_probed: None,
                 speaker_names: BTreeMap::new(),
                 mic: true,
                 system: true,
@@ -1796,6 +1887,7 @@ impl Daemon {
             "system": g.system,
             "series": g.series,
             "candidate": g.candidate,
+            "gmail_drafts_ready": g.settings.gmail_drafts && g.gmail_ready,   // the Draft in Gmail button (#154)
             "agent_writes": g.settings.mcp_allow_write,   // agents cannot read settings (#133)
             "consent": g.consent,
             "finishing": g.finishing_meeting.is_some() || g.recording.as_ref().is_some_and(|r| r.stop.load(Ordering::Relaxed)),
@@ -1825,7 +1917,75 @@ impl Daemon {
 
     /// Look the calendar up (only when `calendar_enabled`; `idle_only` skips it while recording),
     /// keep the event in memory and in `calendar.json`, and tell the shells. Titles are not logged.
+    /// Whether `gog` can make Gmail drafts, and the owner's account addresses (#154).
+    async fn gmail_probe(self: &Arc<Self>) {
+        let found = super::calendar::gmail_accounts(&self.gog_program).await;
+        let mut g = self.inner.lock();
+        g.gmail_probed = Some(Instant::now());
+        let (ready, accounts) = found.unwrap_or_default();
+        let changed = g.gmail_ready != ready;
+        g.gmail_ready = ready;
+        g.gmail_accounts = accounts;
+        if changed {
+            self.emit_state(&g);
+        }
+    }
+
+    /// The follow-up email of `turn` as a Gmail draft, never sent (#154).
+    async fn gmail_draft(self: &Arc<Self>, turn: u64) -> Result<Value, String> {
+        let (subject, to, body) = {
+            let g = self.inner.lock();
+            if !g.settings.gmail_drafts {
+                return Err("Gmail drafts are off (setting gmail_drafts).".into());
+            }
+            // Not only the button: without a probe the owner's own addresses are unknown.
+            if !g.gmail_ready {
+                return Err("gog is not installed or not signed in.".into());
+            }
+            let draft = g
+                .draft_answer
+                .clone()
+                .filter(|d| d.turn == turn && d.turn == g.turn)
+                .ok_or("Only a finished follow-up email can be saved as a draft.")?;
+            let c = g.db.connection();
+            if candidates::for_meeting(c, &draft.meeting)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Err("Interview meetings are never drafted.".into());
+            }
+            let title = meetings::get(c, &draft.meeting)
+                .map_err(|e| e.to_string())?
+                .map(|m| m.title)
+                .unwrap_or_default();
+            let own = &g.gmail_accounts;
+            let to: Vec<String> = meetings::attendee_emails(c, &draft.meeting)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|e| !own.contains(e))
+                .collect();
+            (format!("Follow-up: {title}"), to, draft.body)
+        };
+        super::calendar::create_draft(&self.gog_program, &subject, &to, &body).await?;
+        let text = if to.is_empty() {
+            "Saved as a Gmail draft with no recipients".to_owned()
+        } else {
+            format!("Saved as a Gmail draft to {} people", to.len())
+        };
+        self.emit("notice", json!({"text": text}));
+        Ok(json!({"to": to.len()}))
+    }
+
     pub async fn calendar_refresh(self: &Arc<Self>, idle_only: bool) {
+        let due = {
+            let g = self.inner.lock();
+            g.settings.gmail_drafts
+                && g.gmail_probed
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(3600))
+        };
+        if due {
+            self.gmail_probe().await;
+        }
         let _serial = self.calendar_gate.lock().await;
         let now = now_ms();
         let (enabled, lookup) = {
@@ -1887,6 +2047,7 @@ impl Daemon {
                         .await
             {
                 next.attendees = super::calendar::attendees(&raw);
+                next.attendee_emails = super::calendar::attendee_emails(&raw);
             }
         }
         if !enabled {
@@ -1914,10 +2075,13 @@ impl Daemon {
                         .as_ref()
                         .filter(|e| same(e))
                         .or(g.brief.as_ref().filter(|e| same(e)))
-                        .map(|e| e.attendees.clone())
+                        .map(|e| (e.attendees.clone(), e.attendee_emails.clone()))
                 };
                 match known {
-                    Some(names) => n.attendees = names,
+                    Some((names, emails)) => {
+                        n.attendees = names;
+                        n.attendee_emails = emails;
+                    }
                     None if !n.calendar_id.is_empty() && !n.event_id.is_empty() => {
                         if let Some(raw) = super::calendar::fetch_raw(
                             &self.gog_program,
@@ -1927,6 +2091,7 @@ impl Daemon {
                         .await
                         {
                             n.attendees = super::calendar::attendees(&raw);
+                            n.attendee_emails = super::calendar::attendee_emails(&raw);
                         }
                     }
                     None => {}
@@ -2984,6 +3149,7 @@ impl Daemon {
 
     /// Cancel the request and follow-ups, keeping the visible partial answer.
     fn interrupt(&self, g: &mut Inner) {
+        g.draft_answer = None;
         g.cite.clear();
         g.answer_sources.clear();
         g.automatic_inflight = false;
@@ -3023,6 +3189,10 @@ impl Daemon {
             .as_ref()
             .map_or_else(|| self.send_epoch.load(Ordering::Relaxed), |(_, e)| *e);
         let cancelled = || Ok(json!({"turn": null, "cancelled": true}));
+        let recipe_meeting = args
+            .recipe
+            .clone()
+            .zip(args.bound.as_ref().map(|(m, _)| m.clone()));
         let mut question = args.text.trim().to_owned();
         let mut app_request = args.app_request;
         if question.chars().nth(256_000).is_some() {
@@ -3147,6 +3317,7 @@ impl Daemon {
             args.bound.as_ref().map(|(m, _)| m.as_str()),
             args.bound_resumed,
             args.context,
+            recipe_meeting,
         )? {
             Some(turn) => Ok(json!({"turn": turn})),
             None => cancelled(),
@@ -3168,6 +3339,7 @@ impl Daemon {
         meeting: Option<&str>,
         resumed: bool,
         extra: Option<String>,
+        recipe: Option<(String, String)>,
     ) -> Result<Option<u64>, String> {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
@@ -3327,6 +3499,8 @@ impl Daemon {
         };
         g.turn += 1;
         let turn = g.turn;
+        g.draft_answer = None;
+        g.recipe_turn = recipe.map(|(builtin, meeting)| (turn, builtin, meeting));
         g.effective = (config.id.clone(), config.model.clone());
         g.loading = loopback_ollama(&config);
         self.emit(
@@ -3468,6 +3642,22 @@ impl Daemon {
                         tracing::warn!(%err, "failed to save assistant sources");
                     }
                 }
+                g.draft_answer = g
+                    .recipe_turn
+                    .as_ref()
+                    .filter(|(t, builtin, _)| {
+                        *t == turn && builtin == "follow_up_email" && !text.trim().is_empty()
+                    })
+                    .map(|(_, _, meeting)| DraftAnswer {
+                        turn,
+                        meeting: meeting.clone(),
+                        body: strip_cites(
+                            &text,
+                            g.cite.iter().filter(|(l, _)| !l.starts_with('N')).count(),
+                            g.cite.iter().filter(|(l, _)| l.starts_with('N')).count(),
+                        ),
+                    });
+                let draftable = g.draft_answer.is_some();
                 if !text.is_empty() {
                     g.conversation.push(Message::assistant(text));
                 }
@@ -3477,7 +3667,8 @@ impl Daemon {
                 );
                 self.emit(
                     "answer.done",
-                    json!({"turn": turn, "provider": g.effective.0, "model": g.effective.1}),
+                    json!({"turn": turn, "provider": g.effective.0, "model": g.effective.1,
+                           "recipe": draftable.then_some("follow_up_email"), "draftable": draftable}),
                 );
                 if !automatic {
                     drop(guard);
@@ -3488,6 +3679,7 @@ impl Daemon {
             Err(message) => {
                 g.cite.clear();
                 g.answer_sources.clear();
+                g.draft_answer = None;
                 let text = g.chat.fail(Some(&g.db), &message);
                 if !text.is_empty() {
                     g.conversation.push(Message::assistant(text));
@@ -3729,7 +3921,7 @@ impl Daemon {
         };
         if let Some(question) = question
             && let Err(error) = self.begin_send(
-                question, None, true, false, None, None, false, false, None, false, None,
+                question, None, true, false, None, None, false, false, None, false, None, None,
             )
         {
             self.error(error);
@@ -4845,6 +5037,9 @@ impl Daemon {
                 let current = g.calendar.as_ref().filter(|e| e.current(now));
                 let cal = current.map(|e| e.title.clone());
                 let attendees = current.map(|e| e.attendees.clone()).unwrap_or_default();
+                let attendee_emails = current
+                    .map(|e| e.attendee_emails.clone())
+                    .unwrap_or_default();
                 // Only a team meeting on one unambiguous recurring event gets a recurrence.
                 // "" records that the event was ambiguous, so the meeting is never inferred later.
                 let stamp = current
@@ -4891,6 +5086,12 @@ impl Daemon {
                         && meetings::set_attendees(g.db.connection(), id, &attendees).is_err()
                     {
                         tracing::warn!("could not store the meeting attendees");
+                    }
+                    if !attendee_emails.is_empty()
+                        && meetings::set_attendee_emails(g.db.connection(), id, &attendee_emails)
+                            .is_err()
+                    {
+                        tracing::warn!("could not store the meeting attendee addresses");
                     }
                     if let Some(rec) = &stamp
                         && meetings::set_recurrence(g.db.connection(), id, rec).is_err()
@@ -6170,6 +6371,8 @@ impl Daemon {
 
     fn reset_session(&self, g: &mut Inner) {
         self.send_epoch.fetch_add(1, Ordering::Relaxed);
+        g.draft_answer = None;
+        g.recipe_turn = None;
         self.interrupt(g);
         g.cite.clear();
         g.answer_sources.clear();
@@ -6201,6 +6404,8 @@ impl Daemon {
 
     /// An agent's reset keeps the owner's waiting screenshot: it exists nowhere else.
     fn reset_session_keeping_capture(&self, g: &mut Inner, agent: bool) {
+        g.draft_answer = None;
+        g.recipe_turn = None;
         let kept = if agent {
             g.pending_capture.take()
         } else {
@@ -8396,7 +8601,7 @@ impl Daemon {
     /// Ask a recipe's prompt about the session's meeting (recording, else restored), with its
     /// record in that turn's context only.
     async fn recipes_run(self: &Arc<Self>, args: protocol::RecipeRun) -> Result<Value, String> {
-        let (prompt, context, bound) = {
+        let (prompt, context, bound, builtin) = {
             let g = self.inner.lock();
             let meeting = g
                 .meeting_id
@@ -8420,6 +8625,7 @@ impl Daemon {
                 recipe.prompt,
                 recipe_context(notes["text"].as_str().unwrap_or_default(), &open, &typed),
                 (meeting, epoch),
+                recipe.builtin,
             )
         };
         self.chat_send(
@@ -8428,6 +8634,7 @@ impl Daemon {
                 bound: Some(bound),
                 bound_resumed: true,
                 context,
+                recipe: builtin,
                 ..Default::default()
             },
             false,
@@ -8832,6 +9039,8 @@ impl Daemon {
         json!({"status": status, "question": g.last_question, "answer": g.chat.answer(),
                "provider": g.effective.0, "model": g.effective.1, "suggestions": g.suggestions,
                "turn": g.turn,
+               "recipe": g.draft_answer.as_ref().filter(|d| d.turn == g.turn).map(|_| "follow_up_email"),
+               "draftable": g.draft_answer.as_ref().is_some_and(|d| d.turn == g.turn),
                "cite_max": g.cite.iter().filter(|(label, _)| !label.starts_with('N')).count(),
                "cite_notes": g.cite.iter().filter(|(label, _)| label.starts_with('N')).count(),
                "sources": g.answer_sources})
@@ -8846,6 +9055,10 @@ impl Daemon {
         args: Value,
         origin: Option<&str>,
     ) -> Result<Value, String> {
+        // The only recipe path that writes outside the machine: the owner's CLI and shell only (#154).
+        if cmd == "gmail.draft" && !matches!(origin, None | Some("shell")) {
+            return Err("not allowed for agents".into());
+        }
         if !matches!(origin, Some("mcp" | "agent")) {
             return self
                 // Only known origins reach the logs; anything else is a client we don't name.
@@ -9408,11 +9621,20 @@ impl Daemon {
                 };
                 Ok(json!({"text": text}))
             }
+            "gmail.draft" => {
+                self.gmail_draft(parse::<protocol::GmailDraft>(args)?.turn)
+                    .await
+            }
             "settings.get" => Ok(Value::Object(self.settings_reply(&self.inner.lock())?)),
             "settings.set" => {
                 let args: protocol::SettingSet = parse(args)?;
                 let rearm = matches!(args.key.as_str(), "calendar_enabled" | "brief_minutes");
+                let gmail_on = args.key == "gmail_drafts" && args.value == json!(true);
                 let set = self.settings_set(args);
+                if set.is_ok() && gmail_on {
+                    let me = self.clone();
+                    tokio::spawn(async move { me.gmail_probe().await });
+                }
                 if set.is_ok() && rearm {
                     // A new lead time re-arms the pending brief; the calendar turned off drops it.
                     let pending = self.inner.lock().brief.clone();
@@ -14134,6 +14356,7 @@ cat "$0.json"
             calendar_id: String::new(),
             event_id: String::new(),
             attendees: vec!["Kiran Rao".into()],
+            attendee_emails: vec!["kr@example.test".into()],
             ..Default::default()
         };
         d.inner.lock().calendar = Some(ev(now + 60_000));
@@ -14142,6 +14365,11 @@ cat "$0.json"
             .unwrap();
         let m = d.inner.lock().meeting_id.clone().unwrap();
         assert_eq!(d.inner.lock().named_meeting.as_deref(), Some(m.as_str()));
+        // The production meeting-start write stores the addresses too (#154).
+        assert_eq!(
+            meetings::attendee_emails(d.inner.lock().db.connection(), &m).unwrap(),
+            ["kr@example.test"]
+        );
         assert_eq!(
             meetings::attendees(d.inner.lock().db.connection(), &m).unwrap(),
             ["Kiran Rao"]
@@ -15853,6 +16081,7 @@ cat "$0.json"
                 false,
                 None,
                 false,
+                None,
                 None,
             );
             assert_eq!(turn, Ok(None), "{cmd}");
@@ -18910,6 +19139,461 @@ cat "$0.json"
             .map(text)
             .unwrap();
         (system, user)
+    }
+
+    /// A fake `gog` (#154): `auth list` answers from `$0.auth`; `drafts create` records its
+    /// arguments (one per line) in `$0.args` and stdin in `$0.body`, prints `$0.err` to stderr
+    /// and exits with `$0.exit` (default 0). Each draft call adds a line to `$0.calls`.
+    fn fake_gog(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let gog = dir.join("fake-gog");
+        std::fs::write(
+            &gog,
+            r#"#!/bin/sh
+case " $* " in
+  *" auth list "*) cat "$0.auth"; exit 0 ;;
+esac
+echo call >> "$0.calls"
+for a in "$@"; do printf '%s\n' "$a"; done > "$0.args"
+cat > "$0.body"
+[ -f "$0.err" ] && cat "$0.err" >&2
+exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gog, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            dir.join("fake-gog.auth"),
+            json!({"accounts": [{"email": "Me@Example.test", "valid": true, "services": ["calendar", "gmail"]}]})
+                .to_string(),
+        )
+        .unwrap();
+        gog
+    }
+
+    fn draft_calls(gog: &Path) -> usize {
+        std::fs::read_to_string(gog.with_extension("calls")).map_or(0, |s| s.lines().count())
+    }
+
+    /// A recorded meeting with invitees, the setting on, `gog` probed, and a finished
+    /// follow-up email turn from the stub provider.
+    async fn drafted(reply: &'static str) -> (Arc<Daemon>, PathBuf, String, u64) {
+        let mut d = daemon();
+        let gog = fake_gog(d.db_path.parent().unwrap());
+        Arc::get_mut(&mut d).unwrap().gog_program = gog.to_str().unwrap().to_owned();
+        d.handle("record.start", json!({"title": "Roadmap sync"}), None)
+            .await
+            .unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        meetings::set_attendee_emails(
+            d.inner.lock().db.connection(),
+            &m,
+            &["ann@example.test".into(), "me@example.test".into()],
+        )
+        .unwrap();
+        d.inner.lock().settings.gmail_drafts = true;
+        d.gmail_probe().await;
+        let request = reply_test_provider(&d, "follow-up", reply, Duration::ZERO).await;
+        let follow_up = recipes::list(d.inner.lock().db.connection())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.builtin.as_deref() == Some("follow_up_email"))
+            .unwrap()
+            .id;
+        let mut events = d.subscribe();
+        let r = d
+            .handle("recipes.run", json!({"id": follow_up}), None)
+            .await
+            .unwrap();
+        let turn = r["turn"].as_u64().unwrap();
+        sent_request(request).await;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev["event"] == "answer.done" && ev["turn"] == turn {
+                break;
+            }
+        }
+        (d, gog, m, turn)
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_email_becomes_a_gmail_draft_without_the_owner() {
+        let (d, gog, _, turn) = drafted("Thanks all, here is the summary.").await;
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["gmail_drafts_ready"], true);
+        // A second client that connects after completion sees the action too.
+        let now = d.handle("now.get", json!({}), None).await.unwrap();
+        assert_eq!(
+            (now["draftable"].clone(), now["recipe"].clone()),
+            (json!(true), json!("follow_up_email"))
+        );
+        let mut events = d.subscribe();
+        let r = d
+            .handle("gmail.draft", json!({"turn": turn}), Some("shell"))
+            .await
+            .unwrap();
+        assert_eq!(r, json!({"to": 1}));
+        let args: Vec<String> = std::fs::read_to_string(gog.with_extension("args"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--no-input",
+                "--gmail-no-send",
+                "--enable-commands-exact",
+                "gmail.drafts.create",
+                "gmail",
+                "drafts",
+                "create",
+                "--json",
+                "--subject=Follow-up: Roadmap sync",
+                "--to=ann@example.test",
+                "--body-file",
+                "-",
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(gog.with_extension("body")).unwrap(),
+            "Thanks all, here is the summary."
+        );
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({"event": "notice", "text": "Saved as a Gmail draft to 1 people"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_draft_without_invitees_has_no_recipients() {
+        let (d, gog, m, turn) = drafted("Hello.").await;
+        meetings::set_attendee_emails(d.inner.lock().db.connection(), &m, &[]).unwrap();
+        let mut events = d.subscribe();
+        let r = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap();
+        assert_eq!(r, json!({"to": 0}));
+        let args = std::fs::read_to_string(gog.with_extension("args")).unwrap();
+        assert!(!args.lines().any(|l| l == "--to"), "{args}");
+        assert_eq!(
+            events.recv().await.unwrap(),
+            json!({"event": "notice", "text": "Saved as a Gmail draft with no recipients"})
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_drafts_are_refused_when_they_must_be() {
+        let (d, gog, m, turn) = drafted("Hello.").await;
+        for origin in ["agent", "mcp", "other"] {
+            let err = d
+                .handle("gmail.draft", json!({"turn": turn}), Some(origin))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "not allowed for agents", "{origin}");
+        }
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn + 1}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Only a finished follow-up email can be saved as a draft."
+        );
+        d.inner.lock().settings.gmail_drafts = false;
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Gmail drafts are off (setting gmail_drafts).");
+        d.inner.lock().settings.gmail_drafts = true;
+        // gog not ready: refused in the daemon, not only hidden in the shell.
+        d.inner.lock().gmail_ready = false;
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "gog is not installed or not signed in.");
+        d.inner.lock().gmail_ready = true;
+        {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let cand = candidates::create(c, "Avery Example").unwrap();
+            candidates::link_meeting(c, &cand.id, &m).unwrap();
+        }
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Interview meetings are never drafted.");
+        // A new session drops the finished answer.
+        {
+            let mut g = d.inner.lock();
+            d.reset_session(&mut g);
+        }
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Only a finished follow-up email can be saved as a draft."
+        );
+        assert_eq!(draft_calls(&gog), 0);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_or_failed_answer_is_never_draftable() {
+        let (d, gog, _, _) = drafted("Hello.").await;
+        // An ordinary question after the follow-up email: the newer turn is not a recipe.
+        let request = reply_test_provider(&d, "plain question", "Plain.", Duration::ZERO).await;
+        let r = d
+            .handle("chat.send", json!({"text": "plain question"}), None)
+            .await
+            .unwrap();
+        sent_request(request).await;
+        let plain = r["turn"].as_u64().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while d.inner.lock().chat.is_streaming() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            d.handle("now.get", json!({}), None).await.unwrap()["draftable"],
+            false
+        );
+        for turn in [plain, plain - 1] {
+            assert!(
+                d.handle("gmail.draft", json!({"turn": turn}), None)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(draft_calls(&gog), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_or_failed_follow_up_is_never_draftable() {
+        let (d, gog, _, _) = drafted("Hello.").await;
+        let follow_up = recipes::list(d.inner.lock().db.connection())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.builtin.as_deref() == Some("follow_up_email"))
+            .unwrap()
+            .id;
+        // Cancelled while it streams.
+        let _slow =
+            reply_test_provider(&d, "never-matches", "Partial.", Duration::from_secs(3)).await;
+        let r = d
+            .handle("recipes.run", json!({"id": follow_up}), None)
+            .await
+            .unwrap();
+        let cancelled = r["turn"].as_u64().unwrap();
+        d.handle("chat.cancel", json!({}), None).await.unwrap();
+        assert_eq!(
+            d.handle("now.get", json!({}), None).await.unwrap()["draftable"],
+            false
+        );
+        assert!(
+            d.handle("gmail.draft", json!({"turn": cancelled}), None)
+                .await
+                .is_err()
+        );
+        // A provider failure.
+        let (url, _request) = provider_server(500, r#"{"error":"boom"}"#);
+        let id = local_custom(&d, "openai", &url).await;
+        d.inner.lock().settings.chat_provider = id;
+        let r = d
+            .handle("recipes.run", json!({"id": follow_up}), None)
+            .await
+            .unwrap();
+        let failed = r["turn"].as_u64().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while d.inner.lock().chat.is_streaming() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            d.handle("now.get", json!({}), None).await.unwrap()["draftable"],
+            false
+        );
+        assert!(
+            d.handle("gmail.draft", json!({"turn": failed}), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(draft_calls(&gog), 0);
+    }
+
+    /// Run the recipe with `builtin` and wait for its turn to end; its turn number.
+    async fn run_recipe(d: &Arc<Daemon>, builtin: &str, marker: &'static str, reply: &str) -> u64 {
+        let id = recipes::list(d.inner.lock().db.connection())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.builtin.as_deref() == Some(builtin))
+            .unwrap()
+            .id;
+        let request = reply_test_provider(d, marker, reply, Duration::ZERO).await;
+        let r = d
+            .handle("recipes.run", json!({"id": id}), None)
+            .await
+            .unwrap();
+        sent_request(request).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while d.inner.lock().chat.is_streaming() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        r["turn"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_finished_follow_up_of_the_shown_meeting_is_draftable() {
+        let (d, gog, _, _) = drafted("Hello.").await;
+        // Another recipe's finished answer.
+        let other = run_recipe(&d, "status_update", "status", "Status.").await;
+        assert_eq!(
+            d.handle("now.get", json!({}), None).await.unwrap()["draftable"],
+            false
+        );
+        assert!(
+            d.handle("gmail.draft", json!({"turn": other}), None)
+                .await
+                .is_err()
+        );
+        // An empty follow-up email after an earlier one.
+        let empty = run_recipe(&d, "follow_up_email", "follow-up", "").await;
+        assert_eq!(
+            d.handle("now.get", json!({}), None).await.unwrap()["draftable"],
+            false
+        );
+        assert!(
+            d.handle("gmail.draft", json!({"turn": empty}), None)
+                .await
+                .is_err()
+        );
+        // Still streaming: not finished yet.
+        let id = recipes::list(d.inner.lock().db.connection())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.builtin.as_deref() == Some("follow_up_email"))
+            .unwrap()
+            .id;
+        let _slow =
+            reply_test_provider(&d, "never-matches", "Later.", Duration::from_secs(3)).await;
+        let r = d
+            .handle("recipes.run", json!({"id": id}), None)
+            .await
+            .unwrap();
+        let streaming = r["turn"].as_u64().unwrap();
+        assert!(
+            d.handle("gmail.draft", json!({"turn": streaming}), None)
+                .await
+                .is_err()
+        );
+        d.handle("chat.cancel", json!({}), None).await.unwrap();
+        assert_eq!(draft_calls(&gog), 0);
+    }
+
+    #[tokio::test]
+    async fn restoring_another_meeting_drops_the_finished_follow_up() {
+        let (d, gog, _, turn) = drafted("Hello.").await;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        let other = ask_meeting(&d, "Other", "2026-01-01 10:00:00", "n", &["a line"], None);
+        // The stopped recording drains its final words first; then the switch is allowed.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while d
+                .handle("session.restore", json!({"id": other}), None)
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Only a finished follow-up email can be saved as a draft."
+        );
+        assert_eq!(draft_calls(&gog), 0);
+    }
+
+    #[tokio::test]
+    async fn gog_failures_are_reported() {
+        let (d, gog, _, turn) = drafted("Hello.").await;
+        std::fs::write(gog.with_extension("exit"), "3").unwrap();
+        std::fs::write(
+            gog.with_extension("err"),
+            "\nauth expired: sign in again\nmore\n",
+        )
+        .unwrap();
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Gmail draft not saved: auth expired: sign in again");
+        assert_eq!(
+            super::super::calendar::create_draft("/nonexistent/gog", "s", &[], "b").await,
+            Err("gog is not installed".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_readiness_needs_a_valid_account_with_gmail() {
+        let mut d = daemon();
+        let dir = d.db_path.parent().unwrap().to_owned();
+        let gog = fake_gog(&dir);
+        Arc::get_mut(&mut d).unwrap().gog_program = gog.to_str().unwrap().to_owned();
+        d.inner.lock().settings.gmail_drafts = true;
+        let ready = |d: &Arc<Daemon>| d.state_value(&d.inner.lock())["gmail_drafts_ready"].clone();
+        d.gmail_probe().await;
+        assert_eq!(ready(&d), true);
+        assert_eq!(d.inner.lock().gmail_accounts, ["me@example.test"]);
+        for auth in [
+            json!({"accounts": [{"email": "a@example.test", "valid": false, "services": ["gmail"]}]}),
+            json!({"accounts": [{"email": "a@example.test", "valid": true, "services": ["calendar"]}]}),
+            json!({"accounts": []}),
+        ] {
+            std::fs::write(gog.with_extension("auth"), auth.to_string()).unwrap();
+            d.gmail_probe().await;
+            assert_eq!(ready(&d), false, "{auth}");
+        }
+        Arc::get_mut(&mut d).unwrap().gog_program = "/nonexistent/gog".into();
+        d.gmail_probe().await;
+        assert_eq!(ready(&d), false);
+    }
+
+    #[test]
+    fn cites_are_stripped_as_the_copy_button_does() {
+        assert_eq!(strip_cites("Ship it [1] now [N2].", 3, 2), "Ship it now.");
+        assert_eq!(
+            strip_cites("Out of range [4] and [N3].", 3, 2),
+            "Out of range [4] and [N3]."
+        );
+        assert_eq!(
+            strip_cites("Keep `a [1]` and [link](x) [2](y).", 3, 0),
+            "Keep `a [1]` and [link](x) [2](y)."
+        );
+        assert_eq!(
+            strip_cites("```\ncode [1]\n``` after [1]", 1, 0),
+            "```\ncode [1]\n``` after"
+        );
+        assert_eq!(strip_cites("No cites [1].", 0, 0), "No cites [1].");
     }
 
     fn recipe_id(d: &Arc<Daemon>, n: usize) -> i64 {
