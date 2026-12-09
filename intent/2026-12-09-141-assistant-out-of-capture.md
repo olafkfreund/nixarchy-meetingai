@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 141
 author: olafkfreund
 ---
@@ -51,9 +51,4 @@ The measurement (`docs/eval/2026-12-voice-assistant-capture.md`) found:
 
 ## Open questions
 
-- **Approach:** the issue recommends per-node capture (record the sink's
-  streams separately and leave out denied applications). This means
-  following streams as they appear and disappear during a call, which is
-  more moving parts than one `parec`. Is that the approach you want, or
-  should the spec first compare it with a PipeWire filter/loopback node
-  that MeetingAI creates itself (still no owner config)?
+- **Approach (decided 2026-12-09):** the spec compares per-node capture with a PipeWire filter or loopback node that MeetingAI creates itself (no owner config), and picks one.
