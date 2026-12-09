@@ -208,7 +208,7 @@ const NOTES_BUDGET: usize = 6_000;
 #[cfg(not(test))]
 const ASK_TIMEOUT: Duration = Duration::from_secs(90);
 #[cfg(test)]
-const ASK_TIMEOUT: Duration = Duration::from_secs(1);
+const ASK_TIMEOUT: Duration = Duration::from_secs(5); // room for a stub's reply on a loaded machine (#166)
 /// After the limit, how long a cancelled ask may take to clean up.
 const ASK_CLEANUP: Duration = Duration::from_secs(10);
 
@@ -10839,13 +10839,19 @@ mod command_tests {
         (url, handle)
     }
 
+    /// The stub's captured request; a request that never comes fails the test instead of hanging
+    /// it (#166). The stub thread stays blocked on `accept` until the process ends.
     async fn sent_request(request: std::thread::JoinHandle<Vec<u8>>) -> String {
-        String::from_utf8(
-            tokio::task::spawn_blocking(move || request.join().unwrap())
-                .await
-                .unwrap(),
-        )
-        .unwrap()
+        // Polled, not joined on the blocking pool: the runtime would wait for that join at shutdown.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !request.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the stub provider got no request with its marker within 30 s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        String::from_utf8(request.join().unwrap()).unwrap()
     }
 
     /// A finished meeting for the cross-meeting ask (#132), with its notes and lines.
@@ -11131,7 +11137,7 @@ mod command_tests {
         d.local_only.store(false, Ordering::Relaxed);
         // A stalled provider hits the time limit.
         let _stalled =
-            reply_test_provider(&d, "never-matches", "late", Duration::from_secs(3)).await;
+            reply_test_provider(&d, "never-matches", "late", Duration::from_secs(8)).await;
         let err = d
             .handle("meetings.ask", json!({"question": "quasar"}), None)
             .await
