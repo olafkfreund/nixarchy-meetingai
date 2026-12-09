@@ -189,6 +189,7 @@
                 smartFollowUps = false;
                 autoRecordOnCall = true;
                 calendarEnabled = true;
+                gmailDrafts = false;
                 briefMinutes = 3;
                 keepAudio = false;
                 audioKeepHours = 24;

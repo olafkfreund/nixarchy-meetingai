@@ -6,6 +6,7 @@
     "audio_keep_hours": "24",
     "brief_minutes": "3",
     "calendar_enabled": "true",
+    "gmail_drafts": "false",
     "chat_model": "opus",
     "chat_provider": "claude-sub",
     "deepgram_region": "eu",

@@ -60,6 +60,7 @@ let
     audio_keep_hours = audioKeepHours;
     export_folder = exportFolder;
     calendar_enabled = calendarEnabled;
+    gmail_drafts = gmailDrafts;
     speech_provider = speechProvider;
     speech_model = speechModel;
     speech_language = speechLanguage;
@@ -308,6 +309,7 @@ in
       audioKeepHours = nullable (lib.types.ints.between 1 168) "Hours kept meeting audio lives after its meeting (default 24).";
       exportFolder = nullable str "Folder for exported meeting notes, screenshots and documents (plain files; readable by you only).";
       calendarEnabled = nullable bool "Name sessions from the calendar (read-only, through `gog`; off by default).";
+      gmailDrafts = nullable bool "Offer to save a follow-up email as a Gmail draft through `gog`; never sent (off by default).";
       speechProvider = nullable str "Speech-to-text provider (`parakeet-local` (the default), `deepgram-stt`, or `openai-compatible-stt`).";
       speechModel = nullable str "Speech-to-text model.";
       speechLanguage = nullable str "Speech language code; empty detects it.";

@@ -142,6 +142,7 @@ impl Database {
             // Additive columns for databases made before these fields existed.
             for (table, column, decl) in [
                 ("meetings", "attendees", "TEXT"),
+                ("meetings", "attendee_emails", "TEXT"),
                 (
                     "meetings",
                     "capture_interrupted",
@@ -237,6 +238,31 @@ mod tests {
         assert!(!closed.capture_interrupted);
         assert_eq!(closed.ended_at.as_deref(), Some("2026-11-29 12:00:00"));
         assert_eq!(closed.duration_seconds, 30);
+    }
+
+    #[test]
+    fn attendee_emails_column_is_added_to_an_old_database() {
+        let dir = std::env::temp_dir().join(format!("nm-emails-old-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("h.db");
+        let id = {
+            let db = Database::open(&path).unwrap();
+            let c = db.connection();
+            let id = meetings::start(c, "Kept", "", "en", None, Default::default()).unwrap();
+            c.execute_batch("ALTER TABLE meetings DROP COLUMN attendee_emails")
+                .unwrap();
+            id
+        };
+        let db = Database::open(&path).unwrap();
+        let c = db.connection();
+        assert!(meetings::attendee_emails(c, &id).unwrap().is_empty());
+        meetings::set_attendee_emails(c, &id, &["a@example.test".into()]).unwrap();
+        assert_eq!(
+            meetings::attendee_emails(c, &id).unwrap(),
+            ["a@example.test"]
+        );
+        assert_eq!(meetings::get(c, &id).unwrap().unwrap().title, "Kept");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -55,6 +55,7 @@ fn valid(key: &str, value: &str) -> bool {
             | "auto_record_on_call"
             | "calendar_enabled"
             | "keep_audio"
+            | "gmail_drafts"
             | "reduce_motion"
             | "echo_gate"
             | "mcp_allow_record"
@@ -194,6 +195,12 @@ mod tests {
         assert!(!valid("keep_audio", "yes"));
         assert!(valid("audio_keep_hours", "1") && valid("audio_keep_hours", "168"));
         assert!(!valid("audio_keep_hours", "0") && !valid("audio_keep_hours", "169"));
+    }
+
+    #[test]
+    fn gmail_drafts_is_a_bool() {
+        assert!(valid("gmail_drafts", "true"));
+        assert!(!valid("gmail_drafts", "1"));
     }
 
     #[test]
