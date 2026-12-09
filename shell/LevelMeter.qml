@@ -25,6 +25,7 @@ Item {
     objectName: "meter_" + root.side
     opacity: root.off ? root.theme.dim : 1
     onStillChanged: if (root.still) root.history = []
+    onVisibleChanged: if (!root.visible) root.history = []   // back in compact later: no stale waveform
 
     Connections {
         target: root.daemon
@@ -52,7 +53,8 @@ Item {
                 required property int index
                 // Samples fill from the right; a slot with no sample yet sits on the floor.
                 readonly property int at: root.history.length - root.bars + index
-                readonly property real value: at >= 0 ? Number(root.history[at]) || 0 : 0
+                // Off (muted, paused) is flat at once: a pause sends no more samples to push zeros in.
+                readonly property real value: !root.off && at >= 0 ? Number(root.history[at]) || 0 : 0
                 objectName: "bar" + index
                 x: index * barArea.width / root.bars
                 width: Math.max(1, barArea.width / root.bars - 1)

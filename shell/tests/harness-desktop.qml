@@ -297,14 +297,25 @@ ShellRoot {
                     && root.bars(root.micMeter).length === 0 && !!lb && Math.abs(lb.width / area - 0.6) < 0.05;
                 root.overlayClient(overlay).setSetting("reduce_motion", false);
                 root.levels([[0.5, 0.5], [0.4, 0.4]]);
-            } else if (root.phase === 91) {   // stop while muted: both histories still clear
+            } else if (root.phase === 91) {   // a pause right after speech: flat with no further samples
                 root.out.refilled = root.micMeter.history.length === 2;
-                tc.send("test.cast", { event: { event: "state", mic: false } });
-                tc.send("test.recording", { on: false });
+                tc.send("test.cast", { event: { event: "state", paused: true } });
             } else if (root.phase === 92) {
+                root.out.pausedFlat = root.bars(root.micMeter).every(function(h) { return h === 2; })
+                    && root.bars(root.sysMeter).every(function(h) { return h === 2; }) && root.micMeter.history.length === 2;
+                tc.send("test.cast", { event: { event: "state", paused: false } });
+                overlay.setCompact(false);   // full view hides the meters: their history goes
+            } else if (root.phase === 93) {
+                overlay.setCompact(true);
+            } else if (root.phase === 94) {
+                root.out.reopenedClear = !!root.find(card, "compactMeters") && root.micMeter.history.length === 0 && root.sysMeter.history.length === 0;
+                root.levels([[0.5, 0.5]]);
+                tc.send("test.cast", { event: { event: "state", mic: false } });
+                tc.send("test.recording", { on: false });   // stop while muted: both histories still clear
+            } else if (root.phase === 95) {
                 root.out.stopped = !root.find(card, "compactMeters") && root.micMeter.history.length === 0 && root.sysMeter.history.length === 0;
                 overlay.setCompact(false);
-            } else if (root.phase === 93) {
+            } else if (root.phase === 96) {
                 root.out.fullAlpha = overlay.compactDump().cardAlpha === 1;
                 console.log("DESKTOP " + JSON.stringify(root.out));
                 Qt.quit();
