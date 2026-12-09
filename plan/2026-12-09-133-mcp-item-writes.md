@@ -387,6 +387,8 @@ database, ignored.
 - Step 2: `NewItem` gains `is_final: bool` (false by default) instead of `draft: bool` set to true by every caller. Same behaviour, and `..Default::default()` literals keep making drafts. Existing literals without `..Default` gain `is_final: false`, including `examples/glossary_eval.rs`, which is not in `files:`.
 - Step 2: the existing speaker test's mcp and agent expectation (planned for step 3) changed here, because step 2's allowlist change broke it.
 - Step 2: an agent's write to a meeting that does not exist gets "No such meeting." before the privacy check.
+- Step 4: the items panel's Filed check runs in the library harness: after the Library closes, the harness switches the client to team mode and gives it the filed item, so no desktop-harness change was needed. The Library also refetches its notes on a rename, since speaker names show there.
+- Step 4: `Client.qml`'s existing `speakerRenamed(ev)` function is kept; the new signal sits beside it.
 
 ## Evidence
 
@@ -402,6 +404,11 @@ database, ignored.
 - 3: `timeout 900 nix develop -c cargo test --test mcp_flow` → 1 passed (19 tools, the three annotations, each write refused with the switch off and working with it on, the id and filed link in the text, an unknown field rejected)
 - 3: `timeout 900 nix develop -c cargo test --lib -- mcp cli` → 41 passed (item_text and given unit test)
 - 3: skills/meetingai/SKILL.md and src/cli.rs read after the edit
+- 4: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (library: the Settings label, Filed in the Library and the items panel open the link through the stubbed opener, an items.updated for another meeting leaves the selection alone and one for the selected meeting refetches it)
+- 4: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0, 14 warnings (baseline 14)
+- 4: `nix develop .#shell -c bash shell/tests/keys.sh` → keys ok, 150 stops
+- 4 red: `nix develop .#shell -c bash shell/tests/smoke.sh` without Library's onItemsChangedFor → FAIL (library): selectedRefreshed: want True, got False
+- 5: README.md read after the edit; `nix build .#checks.x86_64-linux.docs-match` → rc 0
 
 ## Review triage
 

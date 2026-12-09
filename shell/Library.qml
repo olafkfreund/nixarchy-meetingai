@@ -528,6 +528,8 @@ Item {
         target: root.client
         function onLibraryError(message) { root.error = message; }
         function onNotesTyped(meeting) { if (String(meeting) === root.selectedId) root.fetchNotes(meeting); }
+        function onItemsChangedFor(meeting) { if (String(meeting) === root.selectedId) root.fetchMeetingView(meeting); }   // an agent's edit (#133)
+        function onSpeakerRenamedFor(meeting) { if (String(meeting) === root.selectedId) { root.fetchNotes(meeting); root.fetchMeetingView(meeting); } }
         function onNotesUpdated(meeting) {
             root.load();
             if (String(meeting) === root.selectedId) { root.fetchNotes(meeting); root.fetchMeetingView(meeting); }   // in place: no "Loading", the menu stays
@@ -1257,7 +1259,16 @@ Item {
                                 width: notesText.width
                                 spacing: Style.spacing.xs
                                 Link { objectName: "itemLink" + irow.index; visible: irow.modelData.t0 !== null && irow.modelData.t0 !== undefined; meeting: root.selectedId; line: String(irow.modelData.line || ""); at: Number(irow.modelData.t0) || 0 }
-                                UiText { width: parent.width - x - Style.spacing.xs; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: [irow.modelData.text, irow.modelData.owner, irow.modelData.due].filter(function(x) { return x; }).join(" \u00b7 "); color: Commons.Color.popups.text; font.pixelSize: root.theme.body }
+                                Column {
+                                    width: parent.width - x - Style.spacing.xs
+                                    UiText { width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: [irow.modelData.text, irow.modelData.owner, irow.modelData.due].filter(function(x) { return x; }).join(" \u00b7 "); color: Commons.Color.popups.text; font.pixelSize: root.theme.body }
+                                    IconButton {   // where an agent filed the item (#133), on its own line so the text keeps its width
+                                        objectName: "filed" + irow.index
+                                        visible: !!irow.modelData.filed
+                                        ts: root.theme.ts; text: "Filed \u2197"; tooltipText: String(irow.modelData.filed || "")
+                                        onClicked: root.client.openLink(irow.modelData.filed)
+                                    }
+                                }
                             }
                         }
                         Repeater { model: (root.notesPhase === "ready" || root.notesPhase === "empty") ? root.meetingItems.filter(function(i) { return !i.minor; }) : []; delegate: itemCmp }
