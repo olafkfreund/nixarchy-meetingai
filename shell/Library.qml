@@ -45,6 +45,8 @@ Item {
     property bool notesEdited: false      // notes.get edited: the owner changed the final notes (#151)
     property bool notesCanRevert: false   // notes.get can_restore_generated
     property bool notesCanUndo: false     // notes.get can_undo: a regenerate replaced an edit
+    property var notesAudio: ({ kept: false })   // notes.get audio: kept audio for Transcribe again (#131)
+    property string retranscribeStatus: ""   // progress or the result of Transcribe again, for the shown meeting
     property string editingMeeting: ""    // the meeting whose notes are being edited; a draft belongs to it
     property string editOriginal: ""      // the text the edit started from, to tell a changed draft
     property bool notesSaving: false      // a Save is on its way; the editor waits for its reply
@@ -200,6 +202,27 @@ Item {
             if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
         });
     }
+    // What Transcribe again costs, named before it runs (#131).
+    function retranscribeWarning() {
+        var engine = String(root.notesAudio.engine || "the speech engine");
+        return "Transcribe this meeting again with " + engine + "? Your transcript edits are lost, bookmarks move to the nearest new line, and the notes are written again."
+            + (root.notesAudio.engine_local === true ? "" : " The audio is sent to " + engine + ".");
+    }
+    function retranscribe(meeting) {
+        root.error = "";
+        root.client.send("meetings.retranscribe", { meeting: meeting }, function(r) {
+            if (root.selectedId !== meeting) return;
+            if (r.ok) { root.retranscribeStatus = "Transcribing again…"; root.fetchNotes(meeting); }
+            else root.error = String(r.error || "request failed");
+        });
+    }
+    function deleteAudio(meeting) {
+        root.error = "";
+        root.client.send("audio.delete", { meeting: meeting }, function(r) {
+            if (root.selectedId !== meeting) return;
+            if (r.ok) { root.retranscribeStatus = ""; root.fetchNotes(meeting); } else root.error = String(r.error || "request failed");
+        });
+    }
     function regenerate(replaceEdits, meeting) {
         root.error = "";
         root.client.send("notes.regenerate", replaceEdits ? { meeting: meeting, replace_edits: true } : { meeting: meeting }, function(r) {
@@ -207,6 +230,7 @@ Item {
         });
     }
     function select(s) {
+        if (String(s.id) !== root.selectedId) root.retranscribeStatus = "";
         if (root.editingMeeting !== "" && String(s.id) !== root.editingMeeting) {
             if (root.notesDirty()) {
                 root.confirmRequested("Discard your changes to the notes?", "Discard", function() { root.stopEdit(); root.select(s); }, null);
@@ -301,6 +325,7 @@ Item {
             root.notesEdited = r.ok && !!r.data && r.data.edited === true;
             root.notesCanRevert = r.ok && !!r.data && r.data.can_restore_generated === true;
             root.notesCanUndo = r.ok && !!r.data && r.data.can_undo === true;
+            root.notesAudio = r.ok && r.data && r.data.audio ? r.data.audio : ({ kept: false });
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
         });
     }
@@ -580,6 +605,12 @@ Item {
         target: root.client
         function onLibraryError(message) { root.error = message; }
         function onNotesTyped(meeting) { if (String(meeting) === root.selectedId) root.fetchNotes(meeting); }
+        function onRetranscribeProgress(meeting, done, total) { if (String(meeting) === root.selectedId) root.retranscribeStatus = "Transcribing again: " + done + " of " + total + " minutes"; }
+        function onRetranscribeDone(meeting, error, notice) {
+            if (String(meeting) !== root.selectedId) return;
+            root.retranscribeStatus = error !== "" ? "Not transcribed again: " + root.client.plainError(error) : (notice !== "" ? notice : "Transcribed again");
+            root.fetchNotes(meeting);
+        }
         function onItemsChangedFor(meeting) { if (String(meeting) === root.selectedId) root.fetchMeetingView(meeting); }   // an agent's edit (#133)
         function onSpeakerRenamedFor(meeting) { if (String(meeting) === root.selectedId) { root.fetchNotes(meeting); root.fetchMeetingView(meeting); } }
         function onNotesUpdated(meeting) {
@@ -1192,7 +1223,7 @@ Item {
                         }
                         Flow {
                             // Also for ready notes: Edit, Revert and Undo sit here (#151).
-                            visible: root.notesBannerText !== "" || root.recapStatus === "failed" || root.recapStatus === "interrupted" || (root.notesPhase === "ready" && root.recapStatus === "ready")
+                            visible: root.notesBannerText !== "" || root.recapStatus === "failed" || root.recapStatus === "interrupted" || (root.notesPhase === "ready" && root.recapStatus === "ready") || root.notesAudio.kept === true || root.retranscribeStatus !== ""
                             width: parent.width
                             spacing: Style.spacing.xs
                             UiText {
@@ -1260,6 +1291,42 @@ Item {
                                 bordered: true
                                 tooltipText: "Delete this empty interrupted meeting"
                                 onClicked: { if (root.selectedSession) root.deleteSession(root.selectedSession); }
+                            }
+                            IconButton {
+                                objectName: "retranscribe"
+                                visible: root.editingMeeting === "" && root.notesAudio.kept === true && root.notesAudio.complete === true
+                                ts: root.theme.ts
+                                text: "Transcribe again…"
+                                bordered: true
+                                enabled: !root.notesProcessing && root.notesAudio.retranscribing !== true
+                                opacity: enabled ? 1 : 0.5
+                                tooltipText: "Transcribe the kept audio again with " + String(root.notesAudio.engine || "the speech engine")
+                                onClicked: { var meeting = root.selectedId; root.confirmRequested(root.retranscribeWarning(), "Transcribe again", function() { root.retranscribe(meeting); }, null); }
+                            }
+                            IconButton {
+                                objectName: "deleteAudio"
+                                visible: root.editingMeeting === "" && root.notesAudio.kept === true
+                                ts: root.theme.ts
+                                text: "Delete audio"
+                                bordered: true
+                                enabled: root.notesAudio.retranscribing !== true
+                                opacity: enabled ? 1 : 0.5
+                                tooltipText: root.notesAudio.expires_at ? "Kept until " + new Date(Number(root.notesAudio.expires_at) * 1000).toLocaleString() + "; delete it now" : "Delete this meeting's kept audio now"
+                                onClicked: { var meeting = root.selectedId; root.confirmRequested("Delete this meeting's kept audio? It cannot be transcribed again afterwards.", "Delete audio", function() { root.deleteAudio(meeting); }, null); }
+                            }
+                            UiText {
+                                objectName: "audioNote"
+                                visible: root.retranscribeStatus !== "" || (root.notesAudio.kept === true && root.notesAudio.complete !== true)
+                                width: Math.min(implicitWidth, parent.width)
+                                height: Math.max(root.theme.ctl, implicitHeight)
+                                verticalAlignment: Text.AlignVCenter
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
+                                text: root.retranscribeStatus !== "" ? root.retranscribeStatus : "Audio was not kept for the whole meeting"
+                                color: Commons.Color.popups.text
+                                opacity: root.theme.dim
+                                font.italic: true
+                                font.pixelSize: root.theme.caption
                             }
                         }
                         UiText {
@@ -2099,7 +2166,7 @@ Item {
                     Layout.preferredHeight: root.theme.ctl
                     Layout.alignment: Qt.AlignVCenter
                     Check {
-                        objectName: srow.modelData.key === "export_meetings" ? "exportMeetingsToggle" : "settingToggle"
+                        objectName: srow.modelData.key === "export_meetings" ? "exportMeetingsToggle" : srow.modelData.key === "keep_audio" ? "keepAudioToggle" : "settingToggle"
                         ts: root.theme.ts
                         accessibleName: String(srow.modelData.label || srow.modelData.key)
                         enabled: !root.client.isLocked(srow.modelData.key)
@@ -2107,7 +2174,15 @@ Item {
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         checked: srow.modelData.value === true
-                        onToggled: { root.client.setSetting(srow.modelData.key, !srow.modelData.value); root.search(); }
+                        onToggled: {
+                            var key = srow.modelData.key;
+                            // Turning keeping off deletes every meeting's kept audio (#131).
+                            if (key === "keep_audio" && srow.modelData.value === true) {
+                                root.confirmRequested("Stop keeping meeting audio and delete all audio kept so far?", "Delete audio", function() { root.client.setSetting(key, false); root.search(); }, null);
+                                return;
+                            }
+                            root.client.setSetting(key, !srow.modelData.value); root.search();
+                        }
                     }
                     RowLayout {
                         visible: srow.modelData.key === "export_folder"

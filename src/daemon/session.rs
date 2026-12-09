@@ -8710,8 +8710,15 @@ impl Daemon {
             .flatten()
             .flatten()
             .map(|end| end + hours * 3600);
+        // The engine "Transcribe again" would use, and whether the audio stays on this computer.
+        let id = resolve_speech(&g.settings).id;
+        let engine = SttProvider::by_id(&id).map_or(id.clone(), |p| p.name.to_owned());
+        let local = self
+            .speech_config(&g.settings, false)
+            .is_some_and(|c| stays_local(&c));
         json!({"kept": true, "complete": store.complete(meeting), "expires_at": expires_at,
-            "retranscribing": g.retranscribing.contains(meeting)})
+            "retranscribing": g.retranscribing.contains(meeting),
+            "engine": engine, "engine_local": local})
     }
 
     fn bookmark_set(&self, args: protocol::BookmarkSet) -> Result<Value, String> {

@@ -1309,6 +1309,22 @@ class Handler(socketserver.StreamRequestHandler):
             if lines_mode and cmd == "test.recap_interrupted":
                 LINE_NOTES.update(status="interrupted", error=None, capture_interrupted=True)
                 cast({"event": "notes.updated", "meeting": req.get("args", {}).get("meeting", "1")})
+            if lines_mode and cmd in ("meetings.retranscribe", "audio.delete", "test.audio", "test.retranscribe_done", "test.audio_chip"):   # #131
+                a = req.get("args", {})
+                m = a.get("meeting", "3")
+                log(f"payload {cmd} " + json.dumps(a, sort_keys=True))
+                self.send({"id": req["id"], "ok": True, "data": {"total": 2} if cmd == "meetings.retranscribe" else {}})
+                if cmd == "meetings.retranscribe":
+                    cast({"event": "retranscribe.progress", "meeting": m, "done": 1, "total": 2})
+                elif cmd == "test.retranscribe_done":
+                    cast({"event": "retranscribe.done", "meeting": m, "notice": "Transcribed again; the notes could not be regenerated"})
+                elif cmd == "test.audio_chip":
+                    state.update(recording=bool(a.get("on")), audio_kept=bool(a.get("on")))
+                    cast({"event": "state", **state})
+                else:
+                    LINE_NOTES["audio"] = a.get("audio", {"kept": False})
+                    cast({"event": "notes.updated", "meeting": m})
+                continue
             if lines_mode and cmd == "test.recap_ready":   # a fresh recap: nothing stale, no Retry
                 m = req.get("args", {}).get("meeting", "1")
                 LINE_NOTES.update(status="ready", stale=False, error=None, capture_interrupted=False)

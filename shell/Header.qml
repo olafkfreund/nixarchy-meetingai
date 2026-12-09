@@ -101,6 +101,8 @@ Item {
         }
         // Brightness follows the live level; a struck-out glyph means muted.
         IconButton { objectName: "mic"; ts: root.theme.ts; visible: root.live; iconText: root.daemon.state.mic !== false ? root.iMic : root.iMicOff; opacity: root.daemon.state.mic !== false ? 0.4 + 0.6 * root.daemon.micLevel : 0.5; tooltipText: root.daemon.state.mic !== false ? "Mute microphone" : "Unmute microphone"; onClicked: root.daemon.send("record.toggle_mic", {}) }
+        // This recording's audio is kept, encrypted, to transcribe again (#131).
+        IconButton { objectName: "audioKept"; ts: root.theme.ts; visible: root.live && root.daemon.state.audio_kept === true; text: "Audio kept"; tooltipText: "This meeting's audio is kept, encrypted, for " + Number(root.daemon.settings.audio_keep_hours || 24) + " hours so it can be transcribed again"; onClicked: root.settingsClicked() }
         IconButton { objectName: "system"; ts: root.theme.ts; visible: root.live; iconText: root.daemon.state.system !== false ? root.iVolume : root.iVolumeOff; opacity: root.daemon.state.system !== false ? 0.4 + 0.6 * root.daemon.systemLevel : 0.5; tooltipText: root.daemon.state.system !== false ? "Mute system audio" : "Unmute system audio"; onClicked: root.daemon.send("record.toggle_system", {}) }
     }
     RowLayout {   // profile name (gives way first), mode picker, settings

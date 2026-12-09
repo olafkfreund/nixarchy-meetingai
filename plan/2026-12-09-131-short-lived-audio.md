@@ -370,6 +370,9 @@ settings keys stay, ignored.
 - 4: When the re-transcribed meeting is the session's current meeting, it is restored again afterwards so the overlay shows the new lines.
 - 4: `notes.get` gains `audio: {kept, complete, expires_at, retranscribing}`. The plan placed it under "What the shell sees"; it lands with this step.
 - 4: Tests use a per-daemon recogniser hook instead of the process-global fake Parakeet decoder, so holding the engine open cannot race the decoder tests.
+- 5: "Transcribe again…" opens the one confirmation dialog and uses the configured speech engine and language; it has no engine and language pickers. The dialog names the engine and says whether the audio leaves the computer (`notes.get` `audio.engine` and `audio.engine_local`). To use another engine, change it in Settings first. The command still accepts `engine` and `language`.
+- 5: The checks are in `harness-lines.qml`, the harness #151's notes actions use, not `harness-library.qml` and `harness-desktop.qml`. That includes the Header chip: it is in the overlay, which the desktop harness does not show. The chip is a labelled button that opens Settings.
+- 5: The `keep_audio` toggle has its own objectName (`keepAudioToggle`) for its check.
 
 ## Evidence
 
@@ -384,6 +387,9 @@ settings keys stay, ignored.
 - 4: `timeout 900 nix develop -c cargo test --lib -- retranscribe a_failing_engine a_notes_failure while_it_runs replace_lines keep_audio_ audio_delete` → 9 passed (real times and channels with overlapping speech, two recording sessions, a late bookmark moved to the nearest line, edits cleared, notes from the new lines and items.updated, progress 1/2 and 2/2; a failing engine and no speech change nothing; a notes failure keeps the new lines and says so; while running: a second run, audio.delete, delete and resume refused; refusals for agents, mcp, no audio, incomplete audio, an interview and a recording; notes.get audio info)
 - 4 red: `cargo test --lib -- a_failure_inside_replace_lines` with `replace_lines` run outside a transaction → FAILED (the lines were gone after the injected failure)
 - 4: `timeout 1800 nix develop -c cargo test` → lib 779 passed; the known load flakes `database_daemon_lock_is_exclusive_until_released` and `refresh_failure_preserves_the_saved_row` failed at load 52 and passed alone; integration suites ok; clippy clean
+- 5: `timeout 1700 nix develop .#shell -c bash shell/tests/smoke.sh` → rc 0 (new lines checks: retranscribeShown, retranscribeWarns, progressShown, doneShown, deleteAudioAsks, audioDeleted, incompleteNote, audioChip, keepAudioOn, keepOffAsks, cancelKeepsOn, confirmTurnsOff)
+- 5 red: the lines smoke with the Transcribe again button hidden → FAIL retranscribeShown, retranscribeWarns, progressShown; without the keep_audio off confirmation → FAIL keepOffAsks, cancelKeepsOn, confirmTurnsOff
+- 5: `lint.sh` → rc 0 at the 14-warning baseline; `keys.sh` → keys ok (150 stops)
 
 ## Review triage
 
