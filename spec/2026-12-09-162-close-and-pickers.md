@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 162
 intent: intent/2026-12-09-162-close-and-pickers.md
 ---
@@ -38,20 +38,30 @@ There are four dialogs:
 
 | Dialog | Where |
 | --- | --- |
-| Attach (FileDialog) | `Composer.qml:271` |
-| Candidate CV (FileDialog) | `Library.qml:1317` |
-| Library export folder (FolderDialog) | `Library.qml:1885` |
-| Export prompt "Choose folder…" (FolderDialog) | `Overlay.qml:531` |
+| Attach in the question box (FileDialog) | `Composer.qml` `files` |
+| A profile's **Attach** (FileDialog, `profiles.attach`) | `Library.qml` `attachDialog` |
+| Library export folder (FolderDialog), from Settings and from an export | `Library.qml` `exportFolderDialog` |
+| Export prompt "Choose folder…" (FolderDialog) | `Overlay.qml` `exportPromptDialog` |
 
-- **Overlay state:** `property int pickers: 0` counts the dialogs that are
-  open now, and `readonly property bool picking: pickers > 0`.
-- **Each dialog** reports when it opens and closes, through its `visible`
-  change:
-  - the two in `Composer` and `Library` emit a new
-    `signal pickerShown(bool shown)`, which the overlay connects to;
+The intent listed the fourth as the candidate's **Attach CV…**. That
+button opens a typed path field (`CandidateTab.qml:232`), not a picker,
+so it is not affected. The profile's **Attach** is the fourth picker.
+
+- **Overlay state:** `property var pickers: ({})` names the dialogs that
+  are open now (`{"attach": true}`), and `readonly property bool picking`
+  is true while any is open. A set rather than a count, so a late close
+  only clears its own name and never another dialog's.
+- **Each dialog** reports, under its own name, when it opens and closes,
+  through its `visible` change:
+  - the dialogs in `Composer` and `Library` emit a new
+    `signal pickerShown(string name, bool shown)`, which the overlay
+    connects to;
   - the one in `Overlay` calls the overlay's own function.
-  - Opening adds 1 to `pickers`; closing, by accepting or cancelling,
-    takes 1 off, never below 0.
+  - Opening sets its name; closing, by accepting or cancelling, removes it.
+- **A reopen clears the set:** `open()` on a closed overlay empties it, so a
+  picker whose close was never reported cannot leave the overlay lowered.
+  `open()` on an overlay that is already open (a summon, the compact key)
+  keeps it, so a live picker stays on top.
 - **While `picking`**, the overlay's surface (`Overlay.qml:362`–`363`)
   changes:
   - `WlrLayershell.layer` is `WlrLayer.Bottom` instead of
@@ -101,7 +111,7 @@ There are four dialogs:
   first plan step settles which path runs.
 - **A dialog whose `visible` never turns false** (a portal that crashes)
   would leave the overlay lowered. It can still be closed and reopened
-  (`SUPER + ALT + M`), and `open()` resets `pickers` to 0.
+  (`SUPER + ALT + M`), and reopening it clears the set.
 - **Hosts:** p620 only; nixos_config gets the lock bump.
 
 ## Verification
@@ -120,12 +130,16 @@ There are four dialogs:
     - the view, the Library tab and the question box text are unchanged;
     - two overlapping pickers keep it lowered until both close;
     - the same holds while recording and in compact;
-    - `open()` resets a stuck count.
+    - a reopen clears a stuck picker; a summon while open keeps a live
+      one;
+    - a late close of one picker does not raise the overlay over another.
 - **Static check:** all four dialogs are wired; one without the hook fails
   the smoke run.
 - **Suites:** `smoke.sh`, `lint.sh` and `keys.sh` pass.
 - **After deploy on p620**, the owner checks:
   - Escape and × close the overlay with no RangeError in the journal;
   - Attach shows the picker on top, then choosing a file or cancelling
-    brings the overlay back as it was;
-  - the same for Attach CV and Choose folder.
+    brings the overlay back as it was, and typing in the question box
+    works again;
+  - the same for a profile's Attach, Settings' export folder and the export
+    prompt's Choose folder.
