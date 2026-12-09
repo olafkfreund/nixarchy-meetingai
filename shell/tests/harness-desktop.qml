@@ -109,8 +109,9 @@ ShellRoot {
     property var draftInput: null
     property var before: null
     property int waits: 0
+    property bool recordingSeen: false
     function lowered(d) { return d.layer === 1 && d.focus === "none" && d.shown === true; }
-    function state() { var d = overlay.compactDump(); return { geom: JSON.stringify(d.geom), tab: root.libObj.tab, selected: root.libObj.selectedId, draft: String(root.draftInput.text) }; }
+    function state() { var d = overlay.compactDump(); return { geom: JSON.stringify(d.geom), library: d.library, tab: root.libObj.tab, selected: root.libObj.selectedId, draft: String(root.draftInput.text) }; }
     Client { id: tc }
     Service { id: svc; shell: shellStub }
     Overlay { id: overlay; shell: shellStub; Component.onCompleted: overlay.open("{}") }
@@ -370,6 +371,7 @@ ShellRoot {
                 root.libObj.selectById("1");
             } else if (root.phase === 102) {
                 root.before = root.state();
+                root.out.libraryShown = root.before.library === true;   // the state compared below includes it
                 root.comp.pickerShown("attach", true);   // through the Composer's signal, as its dialog does
             } else if (root.phase === 103) {
                 var d1 = overlay.compactDump();
@@ -389,9 +391,12 @@ ShellRoot {
             } else if (root.phase === 106) {   // wait until the overlay sees the recording
                 var oc = root.overlayClient(overlay);
                 if (!(oc && oc.recording) && root.waits++ < 5) { root.phase--; return; }
+                root.recordingSeen = !!oc && oc.recording;   // never started: the recording check below fails
                 overlay.pickerSeen("exportPrompt", true);   // the overlay's own dialog reports here
             } else if (root.phase === 107) {
-                root.out.pickCompactRecording = root.lowered(overlay.compactDump());
+                var oc2 = root.overlayClient(overlay);
+                root.out.pickCompactRecording = root.recordingSeen && !!oc2 && oc2.recording && overlay.compactDump().compact
+                    && root.lowered(overlay.compactDump());
                 overlay.pickerSeen("exportPrompt", false);
                 var d3 = overlay.compactDump();
                 root.out.compactFocusBack = d3.focus === "none" && d3.layer === 3;   // compact's own rule

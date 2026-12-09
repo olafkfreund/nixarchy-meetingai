@@ -14,7 +14,8 @@ import glob, re, sys
 names = {"attach", "profileAttach", "exportFolder", "exportPrompt"}
 blocks = []
 for path in sorted(glob.glob(sys.argv[1] + "/*.qml")):
-    text = open(path).read()
+    # comments do not count: a commented-out handler must fail
+    text = re.sub(r"//[^\n]*", "", open(path).read())
     for m in re.finditer(r"\b(FileDialog|FolderDialog) \{", text):
         depth, i = 0, m.end() - 1
         while True:
@@ -25,9 +26,11 @@ for path in sorted(glob.glob(sys.argv[1] + "/*.qml")):
         blocks.append((path.rsplit("/", 1)[-1], text[m.start():i + 1]))
 seen = []
 for where, body in blocks:
-    m = re.search(r'onVisibleChanged:\s*root\.picker(?:Shown|Seen)\("(\w+)",\s*visible\)', body)
+    # Overlay.qml's own dialog calls the overlay; the others emit their component's signal.
+    reporter = "pickerSeen" if where == "Overlay.qml" else "pickerShown"
+    m = re.search(r'(?m)^\s*onVisibleChanged:\s*root\.' + reporter + r'\("(\w+)",\s*visible\)', body)
     if not m or m.group(1) not in names:
-        sys.exit(f"FAIL (pickers): a dialog in {where} does not report its visibility under a known name")
+        sys.exit(f"FAIL (pickers): a dialog in {where} does not report its visibility with root.{reporter} under a known name")
     seen.append(m.group(1))
 if len(blocks) != 4 or set(seen) != names:
     sys.exit(f"FAIL (pickers): want the 4 named pickers once each, got {seen}")
@@ -347,7 +350,7 @@ want.update({
     "muted": True, "still": True, "refilled": True, "pausedFlat": True, "reopenedClear": True, "stopped": True, "fullAlpha": True,
     "closedOnce": True, "shellHide": True, "reopened": True,
     "pickLowered": True, "pickStillLow": True, "pickRestored": True, "pickCompactRecording": True, "compactFocusBack": True,
-    "summonKeeps": True, "reopenClears": True, "lateCloseKeepsOther": True,
+    "summonKeeps": True, "reopenClears": True, "lateCloseKeepsOther": True, "libraryShown": True,
 })
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:
