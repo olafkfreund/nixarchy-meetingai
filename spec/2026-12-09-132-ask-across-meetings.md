@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 132
 intent: intent/2026-12-09-132-ask-across-meetings.md
 ---
