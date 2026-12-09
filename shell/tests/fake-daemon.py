@@ -207,6 +207,8 @@ DATA = {
         {"key": "reduce_motion", "label": "Reduce motion", "value": False},
         {"key": "export_meetings", "label": "Export meetings", "value": True},
         {"key": "export_folder", "label": "Export folder", "value": ""},
+        {"key": "keep_audio", "label": "Keep audio", "value": False},   # the Library's label override names it (#131)
+        {"key": "audio_keep_hours", "label": "Audio keep hours", "value": 24},
         {"key": "mcp_allow_write", "label": "Mcp allow write", "value": False},   # the Library's label override names it (#133)
     ],
     "series.list": [],

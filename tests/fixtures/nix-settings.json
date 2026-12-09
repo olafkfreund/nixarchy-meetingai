@@ -3,6 +3,7 @@
   "values": {
     "auto_record_on_call": "true",
     "auto_response": "pauses",
+    "audio_keep_hours": "24",
     "brief_minutes": "3",
     "calendar_enabled": "true",
     "chat_model": "opus",
@@ -10,6 +11,7 @@
     "deepgram_region": "eu",
     "live_model": "haiku",
     "live_provider": "claude-sub",
+    "keep_audio": "false",
     "mcp_allow_record": "false",
     "mcp_allow_write": "false",
     "meeting_mode": "interviewer",

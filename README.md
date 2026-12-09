@@ -1096,6 +1096,27 @@ true
 
 
 
+## programs\.nixarchy-meetingai\.settings\.audioKeepHours
+
+
+
+Hours kept meeting audio lives after its meeting (default 24)\.
+
+
+
+*Type:*
+null or integer between 1 and 168 (both inclusive)
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
 ## programs\.nixarchy-meetingai\.settings\.autoRecordOnCall
 
 
@@ -1332,6 +1353,27 @@ Stop notes after this many minutes with no sound (0 is off)\.
 
 *Type:*
 null or integer between 0 and 240 (both inclusive)
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
+## programs\.nixarchy-meetingai\.settings\.keepAudio
+
+
+
+Keep meeting audio, encrypted, for a short time to transcribe again (off by default; about 230 MB per hour)\.
+
+
+
+*Type:*
+null or boolean
 
 
 

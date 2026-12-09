@@ -56,6 +56,8 @@ let
     inactivity_stop_minutes = inactivityStopMinutes;
     catch_up_minutes = catchUpMinutes;
     brief_minutes = briefMinutes;
+    keep_audio = keepAudio;
+    audio_keep_hours = audioKeepHours;
     export_folder = exportFolder;
     calendar_enabled = calendarEnabled;
     speech_provider = speechProvider;
@@ -302,6 +304,8 @@ in
       inactivityStopMinutes = nullable (lib.types.ints.between 0 240) "Stop notes after this many minutes with no sound (0 is off).";
       catchUpMinutes = nullable (lib.types.ints.between 1 60) "Minutes of the meeting the catch-up key summarises (default 5).";
       briefMinutes = nullable (lib.types.ints.between 0 10) "Minutes before a calendar meeting with a call link that a brief is offered (default 5; 0 turns it off).";
+      keepAudio = nullable bool "Keep meeting audio, encrypted, for a short time to transcribe again (off by default; about 230 MB per hour).";
+      audioKeepHours = nullable (lib.types.ints.between 1 168) "Hours kept meeting audio lives after its meeting (default 24).";
       exportFolder = nullable str "Folder for exported meeting notes, screenshots and documents (plain files; readable by you only).";
       calendarEnabled = nullable bool "Name sessions from the calendar (read-only, through `gog`; off by default).";
       speechProvider = nullable str "Speech-to-text provider (`parakeet-local` (the default), `deepgram-stt`, or `openai-compatible-stt`).";

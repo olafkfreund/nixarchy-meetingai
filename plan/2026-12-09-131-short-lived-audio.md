@@ -362,6 +362,9 @@ None yet.
 
 ## Evidence
 
+- 1: `timeout 900 nix develop -c cargo test --lib -- settings kept_audio` → 33 passed (keep_audio off and audio_keep_hours 24 by default, hours clamped to 1–168, Nix validity for both)
+- 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0; clippy clean
+
 ## Review triage
 
 - codex r1: not obtained (Codex usage limit until 2026-12-10 23:52; agent-mcp backend_error "You've hit your usage limit")

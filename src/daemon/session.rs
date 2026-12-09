@@ -144,8 +144,9 @@ const MANAGED_SETTINGS: [&str; 13] = [
     "meeting_context",
 ];
 /// Settings the shell shows as numbers rather than strings.
-const NUMERIC_SETTINGS: [&str; 13] = [
+const NUMERIC_SETTINGS: [&str; 14] = [
     "inactivity_stop_minutes",
+    "audio_keep_hours",
     "catch_up_minutes",
     "brief_minutes",
     "capture_delay_seconds",
