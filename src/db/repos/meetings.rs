@@ -14,6 +14,12 @@ pub struct Recap {
     pub updated_at: String,
     /// Input cutoff for the saved content, or None when coverage is unknown.
     pub read_at: Option<String>,
+    /// The last generated text while the owner's edit replaces it (#151).
+    pub generated: Option<String>,
+    /// When the owner last saved an edit; None while `content` is generated.
+    pub edited_at: Option<String>,
+    /// The edit a later generation replaced, kept for Undo.
+    pub replaced_edit: Option<String>,
 }
 impl Recap {
     pub fn has_content(&self) -> bool {
@@ -22,7 +28,8 @@ impl Recap {
 }
 pub fn recap(c: &Connection, id: &str) -> Result<Option<Recap>> {
     Ok(c.query_row(
-        "SELECT content,status,error,updated_at,read_at FROM meeting_recaps WHERE meeting_id=?1",
+        "SELECT content,status,error,updated_at,read_at,generated,edited_at,replaced_edit
+         FROM meeting_recaps WHERE meeting_id=?1",
         [id],
         |r| {
             Ok(Recap {
@@ -31,6 +38,9 @@ pub fn recap(c: &Connection, id: &str) -> Result<Option<Recap>> {
                 error: r.get(2)?,
                 updated_at: r.get(3)?,
                 read_at: r.get(4)?,
+                generated: r.get(5)?,
+                edited_at: r.get(6)?,
+                replaced_edit: r.get(7)?,
             })
         },
     )
@@ -70,16 +80,94 @@ pub fn finish_recap(
         }
     };
     let tx = c.unchecked_transaction()?;
+    // An owner's edit is never lost to generated notes: it moves aside for Undo (#151).
     let changed = tx.execute(
-        "UPDATE meeting_recaps SET content=?2,read_at=?3,status='ready',error='',updated_at=datetime('now') WHERE meeting_id=?1",
+        "UPDATE meeting_recaps SET
+           replaced_edit = CASE WHEN edited_at IS NOT NULL THEN content ELSE replaced_edit END,
+           generated = NULL, edited_at = NULL,
+           content=?2,read_at=?3,status='ready',error='',updated_at=datetime('now')
+         WHERE meeting_id=?1",
         params![id, body, read_at],
     )?;
     if changed != 0 {
-        tx.execute("DELETE FROM notes_fts WHERE meeting_id=?1", [id])?;
-        tx.execute(
-            "INSERT INTO notes_fts(meeting_id,body) VALUES(?1,?2)",
-            params![id, body],
+        reindex_notes(&tx, id, body)?;
+    }
+    tx.commit()?;
+    Ok(changed != 0)
+}
+
+fn reindex_notes(c: &Connection, id: &str, body: &str) -> Result<()> {
+    c.execute("DELETE FROM notes_fts WHERE meeting_id=?1", [id])?;
+    c.execute(
+        "INSERT INTO notes_fts(meeting_id,body) VALUES(?1,?2)",
+        params![id, body],
+    )?;
+    Ok(())
+}
+
+/// The owner's edit of final notes (#151): the first edit keeps the generated text in
+/// `generated`; a fresh edit also drops an older Undo. False when there are no ready notes.
+pub fn edit_recap(c: &Connection, id: &str, text: &str) -> Result<bool> {
+    let tx = c.unchecked_transaction()?;
+    // Saving the stored text unchanged changes nothing, so it never drops an Undo.
+    let same: Option<bool> = tx
+        .query_row(
+            "SELECT content=?2 FROM meeting_recaps
+             WHERE meeting_id=?1 AND status='ready' AND trim(content) != ''",
+            params![id, text],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if same == Some(true) {
+        return Ok(true);
+    }
+    let changed = tx.execute(
+        "UPDATE meeting_recaps SET
+           generated = CASE WHEN edited_at IS NULL THEN content ELSE generated END,
+           content=?2, edited_at=datetime('now'), replaced_edit=NULL
+         WHERE meeting_id=?1 AND status='ready' AND trim(content) != ''",
+        params![id, text],
+    )?;
+    if changed != 0 {
+        reindex_notes(&tx, id, text)?;
+    }
+    tx.commit()?;
+    Ok(changed != 0)
+}
+
+/// What `restore_recap` brings back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RestoreTo {
+    /// The generated text an edit replaced.
+    Generated,
+    /// The edit a later generation replaced (Undo).
+    Edit,
+}
+
+/// Revert to generated, or Undo a generation over an edit (#151). Undo keeps the newest
+/// generated text in `generated`, so Revert still works afterwards. False when there is
+/// nothing to restore.
+pub fn restore_recap(c: &Connection, id: &str, to: RestoreTo) -> Result<bool> {
+    let tx = c.unchecked_transaction()?;
+    let sql = match to {
+        RestoreTo::Generated => {
+            "UPDATE meeting_recaps SET content=generated, generated=NULL, edited_at=NULL
+             WHERE meeting_id=?1 AND generated IS NOT NULL AND edited_at IS NOT NULL"
+        }
+        RestoreTo::Edit => {
+            "UPDATE meeting_recaps SET generated=content, content=replaced_edit,
+               edited_at=datetime('now'), replaced_edit=NULL
+             WHERE meeting_id=?1 AND replaced_edit IS NOT NULL"
+        }
+    };
+    let changed = tx.execute(sql, [id])?;
+    if changed != 0 {
+        let content: String = tx.query_row(
+            "SELECT content FROM meeting_recaps WHERE meeting_id=?1",
+            [id],
+            |r| r.get(0),
         )?;
+        reindex_notes(&tx, id, &content)?;
     }
     tx.commit()?;
     Ok(changed != 0)
@@ -1270,6 +1358,121 @@ mod tests {
         assert_eq!(eligible.len(), 1);
         assert_eq!(eligible[0].0, ready);
         assert_eq!(eligible[0].1, "You: first\nThem: second\n");
+    }
+
+    /// A meeting with ready notes "alpha generated" (#151).
+    fn edited_meeting(c: &Connection) -> String {
+        let id = start(c, "Edit me", "", "en", None, Default::default()).unwrap();
+        let cutoff = begin_recap(c, &id).unwrap();
+        finish_recap(c, &id, Ok(("alpha generated", &cutoff))).unwrap();
+        id
+    }
+
+    fn found(c: &Connection, word: &str) -> bool {
+        !search(c, word, 10).unwrap().is_empty()
+    }
+
+    #[test]
+    fn an_edit_replaces_the_notes_and_their_search_and_keeps_the_generated_text() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = edited_meeting(c);
+        assert!(edit_recap(c, &id, "bravo edited").unwrap());
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(r.content, "bravo edited");
+        assert_eq!(r.generated.as_deref(), Some("alpha generated"));
+        assert!(r.edited_at.is_some());
+        assert!(found(c, "bravo") && !found(c, "alpha"));
+        // A second edit keeps the first generated text.
+        edit_recap(c, &id, "charlie edited").unwrap();
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(r.generated.as_deref(), Some("alpha generated"));
+        // Revert to generated.
+        assert!(restore_recap(c, &id, RestoreTo::Generated).unwrap());
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(
+            (r.content.as_str(), r.generated, r.edited_at),
+            ("alpha generated", None, None)
+        );
+        assert!(found(c, "alpha") && !found(c, "charlie"));
+        assert!(!restore_recap(c, &id, RestoreTo::Generated).unwrap());
+        assert!(!restore_recap(c, &id, RestoreTo::Edit).unwrap());
+    }
+
+    #[test]
+    fn generated_notes_over_an_edit_keep_it_for_undo_and_revert_still_works() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = edited_meeting(c);
+        edit_recap(c, &id, "bravo edited").unwrap();
+        let cutoff = begin_recap(c, &id).unwrap();
+        // A failed generation keeps the edit untouched.
+        finish_recap(c, &id, Err("provider failed")).unwrap();
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(
+            (r.content.as_str(), r.replaced_edit.as_deref()),
+            ("bravo edited", None)
+        );
+        assert!(r.edited_at.is_some());
+        finish_recap(c, &id, Ok(("delta generated", &cutoff))).unwrap();
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(r.content, "delta generated");
+        assert_eq!(r.replaced_edit.as_deref(), Some("bravo edited"));
+        assert_eq!((r.generated, r.edited_at), (None, None));
+        assert!(found(c, "delta"));
+        // Undo brings the edit back and keeps the newest generated text for Revert.
+        assert!(restore_recap(c, &id, RestoreTo::Edit).unwrap());
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(r.content, "bravo edited");
+        assert_eq!(r.generated.as_deref(), Some("delta generated"));
+        assert!(r.edited_at.is_some() && r.replaced_edit.is_none());
+        assert!(found(c, "bravo") && !found(c, "delta"));
+        assert!(restore_recap(c, &id, RestoreTo::Generated).unwrap());
+        assert_eq!(recap(c, &id).unwrap().unwrap().content, "delta generated");
+    }
+
+    #[test]
+    fn a_fresh_edit_drops_an_older_undo() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = edited_meeting(c);
+        edit_recap(c, &id, "bravo edited").unwrap();
+        let cutoff = begin_recap(c, &id).unwrap();
+        finish_recap(c, &id, Ok(("delta generated", &cutoff))).unwrap();
+        edit_recap(c, &id, "echo edited").unwrap();
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(r.replaced_edit, None);
+        assert_eq!(r.generated.as_deref(), Some("delta generated"));
+        assert!(!restore_recap(c, &id, RestoreTo::Edit).unwrap());
+        assert_eq!(recap(c, &id).unwrap().unwrap().content, "echo edited");
+    }
+
+    #[test]
+    fn saving_the_regenerated_text_unchanged_keeps_undo() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = edited_meeting(c);
+        edit_recap(c, &id, "bravo edited").unwrap();
+        let cutoff = begin_recap(c, &id).unwrap();
+        finish_recap(c, &id, Ok(("delta generated", &cutoff))).unwrap();
+        assert!(edit_recap(c, &id, "delta generated").unwrap());
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(
+            (r.replaced_edit.as_deref(), r.edited_at),
+            (Some("bravo edited"), None)
+        );
+        assert!(restore_recap(c, &id, RestoreTo::Edit).unwrap());
+        assert_eq!(recap(c, &id).unwrap().unwrap().content, "bravo edited");
+    }
+
+    #[test]
+    fn only_ready_notes_can_be_edited() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = start(c, "No notes", "", "en", None, Default::default()).unwrap();
+        assert!(!edit_recap(c, &id, "x").unwrap());
+        begin_recap(c, &id).unwrap();
+        assert!(!edit_recap(c, &id, "x").unwrap());
     }
 
     #[test]
