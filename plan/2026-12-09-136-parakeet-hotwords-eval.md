@@ -127,8 +127,16 @@ Revert the merge commit.
 
 ## Deviations
 
-None yet.
+- Step 2: the first scoring removed names from both sides before a plain word-level distance, so a misheard name's extra words counted as errors on the other words (63% WER on clean speech). The scoring now aligns the whole sentence and counts substitutions and deletions of non-name reference words only. A unit test covers a misheard and a split name.
+- Step 2: `--show N` prints the first N transcripts per configuration, which was used to find the scoring error above.
+- Step 3: `parakeet::split_points` is crate-private, so the example decodes each file whole. Every file is one sentence of a few seconds, so no splitting applies; the report says so.
 
 ## Evidence
+
+- 1: `nix shell nixpkgs#piper-tts nixpkgs#sox -c bash tools/hotwords/make_audio.sh $scratch/hotwords` → "80 files", 16 kHz mono (soxi)
+- 2: `timeout 900 nix develop -c cargo test --example hotwords_eval` → 6 passed
+- 2: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean
+- 3: `cargo run --release --example hotwords_eval -- --audio $scratch/hotwords --names tools/hotwords/names.txt --model-dir <daemon's Parakeet dir>` → greedy recall 2/156, WER 4.4%, RTF p95 0.094; beam 4 the same recall, RTF p95 0.101; hotwords refused as phrases (bpe_vocab missing), accepted as pieces with identical results
+- 3: docs/eval/2026-12-parakeet-hotwords.md
 
 ## Review triage

@@ -1,7 +1,7 @@
 //! Measures sherpa-onnx hotwords for the Parakeet model (#136): greedy decoding (today),
 //! `modified_beam_search` without hotwords, and with the name list as hotwords at two scores.
 //! Prints one JSON line per configuration and a Markdown table.
-//! Usage: hotwords_eval --audio DIR --names FILE [--model-dir DIR]
+//! Usage: hotwords_eval --audio DIR --names FILE [--model-dir DIR] [--show N]
 //! DIR holds `<id>.wav` (16 kHz mono) with `<id>.txt` reference text (tools/hotwords/make_audio.sh).
 
 use nixarchy_meetingai::speech::stt::parakeet;
@@ -58,20 +58,37 @@ fn find(hay: &[String], needle: &[String]) -> Option<usize> {
         .flatten()
 }
 
-fn levenshtein(a: &[String], b: &[String]) -> usize {
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.iter().enumerate() {
-        let mut cur = vec![i + 1];
-        for (j, y) in b.iter().enumerate() {
-            cur.push(
-                (prev[j] + usize::from(x != y))
-                    .min(prev[j + 1] + 1)
-                    .min(cur[j] + 1),
-            );
-        }
-        prev = cur;
+/// Substitutions and deletions of the reference words not marked as name words, after a
+/// minimum-edit alignment of the whole sentence. Insertions are not counted: a misheard name
+/// often splits into extra words, which says nothing about the other words.
+fn other_errors(r: &[String], h: &[String], is_name: &[bool]) -> usize {
+    let (n, m) = (r.len(), h.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
     }
-    prev[b.len()]
+    d[0] = (0..=m).collect();
+    for i in 1..=n {
+        for j in 1..=m {
+            d[i][j] = (d[i - 1][j - 1] + usize::from(r[i - 1] != h[j - 1]))
+                .min(d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1);
+        }
+    }
+    let (mut i, mut j, mut errors) = (n, m, 0);
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && d[i][j] == d[i - 1][j - 1] + usize::from(r[i - 1] != h[j - 1]) {
+            errors += usize::from(r[i - 1] != h[j - 1] && !is_name[i - 1]);
+            i -= 1;
+            j -= 1;
+        } else if i > 0 && d[i][j] == d[i - 1][j] + 1 {
+            errors += usize::from(!is_name[i - 1]);
+            i -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    errors
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -86,30 +103,49 @@ struct Score {
 /// Name recall (all of a name's words in order), names heard but not said, and word errors on
 /// the words that are not names.
 fn score(reference: &str, hypothesis: &str, names: &[Vec<String>]) -> Score {
-    let (mut r, mut h) = (words(reference), words(hypothesis));
+    let (r, h) = (words(reference), words(hypothesis));
     let mut s = Score::default();
+    let mut is_name = vec![false; r.len()];
     for name in names {
         let said = find(&r, name);
         let heard = find(&h, name);
-        if said.is_some() {
+        if let Some(at) = said {
             s.names_said += 1;
             s.names_hit += usize::from(heard.is_some());
+            is_name[at..at + name.len()].fill(true);
         } else if heard.is_some() {
             s.false_names += 1;
         }
-        // Names leave both sides before the error rate, so it counts only the other words.
-        for side in [&mut r, &mut h] {
-            while let Some(at) = find(side, name) {
-                side.drain(at..at + name.len());
-            }
-        }
     }
-    s.other_errors = levenshtein(&r, &h);
-    s.other_words = r.len();
+    s.other_errors = other_errors(&r, &h, &is_name);
+    s.other_words = is_name.iter().filter(|n| !**n).count();
     s
 }
 
-fn recognizer(model: &Path, setup: &Setup, hotwords: &Path) -> Result<OfflineRecognizer, String> {
+/// Greedy longest-match pieces of `text` from the model's `tokens.txt` (SentencePiece, `▁` starts
+/// a word). Used for hotwords when sherpa-onnx cannot encode them itself (no `bpe.vocab`).
+fn pieces(text: &str, vocab: &std::collections::HashSet<String>) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for word in text.split_whitespace() {
+        let chars: Vec<char> = format!("▁{word}").chars().collect();
+        let mut at = 0;
+        while at < chars.len() {
+            let end = (at + 1..=chars.len())
+                .rev()
+                .find(|&e| vocab.contains(&chars[at..e].iter().collect::<String>()))?;
+            out.push(chars[at..end].iter().collect());
+            at = end;
+        }
+    }
+    Some(out)
+}
+
+fn recognizer(
+    model: &Path,
+    setup: &Setup,
+    hotwords: &Path,
+    bpe: bool,
+) -> Result<OfflineRecognizer, String> {
     let path = |f: &str| Some(model.join(f).to_string_lossy().into_owned());
     let mut config = OfflineRecognizerConfig::default();
     config.model_config.transducer = OfflineTransducerModelConfig {
@@ -125,7 +161,9 @@ fn recognizer(model: &Path, setup: &Setup, hotwords: &Path) -> Result<OfflineRec
     if let Some(score) = setup.hotwords_score {
         config.hotwords_file = Some(hotwords.to_string_lossy().into_owned());
         config.hotwords_score = score;
-        config.model_config.modeling_unit = Some("bpe".into());
+        if bpe {
+            config.model_config.modeling_unit = Some("bpe".into());
+        }
     }
     OfflineRecognizer::create(&config).ok_or_else(|| "the recognizer could not be created".into())
 }
@@ -168,13 +206,31 @@ fn main() -> Result<(), String> {
         .map(str::to_owned)
         .collect();
     let names: Vec<Vec<String>> = name_lines.iter().map(|n| words(n)).collect();
-    // sherpa-onnx hotwords: one phrase per line, upper case for BPE models.
+    // --show N prints the first N transcripts per configuration, to check the scoring by eye.
+    let show: usize = arg("--show").and_then(|n| n.parse().ok()).unwrap_or(0);
+    // sherpa-onnx hotwords, two ways: phrases for its own BPE encoding (needs `bpe.vocab`), or
+    // phrases already split into the model's pieces.
     let hotwords = std::env::temp_dir().join(format!("hotwords-{}.txt", std::process::id()));
     std::fs::write(
         &hotwords,
         name_lines
             .iter()
-            .map(|n| n.to_uppercase() + "\n")
+            .map(|n| n.clone() + "\n")
+            .collect::<String>(),
+    )
+    .map_err(|e| e.to_string())?;
+    let vocab: std::collections::HashSet<String> =
+        std::fs::read_to_string(model.join("tokens.txt"))
+            .map_err(|e| e.to_string())?
+            .lines()
+            .filter_map(|l| l.rsplit_once(' ').map(|(t, _)| t.to_owned()))
+            .collect();
+    let tokenized = std::env::temp_dir().join(format!("hotwords-tok-{}.txt", std::process::id()));
+    std::fs::write(
+        &tokenized,
+        name_lines
+            .iter()
+            .filter_map(|n| pieces(n, &vocab).map(|p| p.join(" ") + "\n"))
             .collect::<String>(),
     )
     .map_err(|e| e.to_string())?;
@@ -198,13 +254,29 @@ fn main() -> Result<(), String> {
     );
     println!("|---|---|---|---|---|---|---|");
     for setup in &SETUPS {
-        let Ok(rec) = recognizer(&model, setup, &hotwords) else {
+        let refused = || {
             println!("{}", json!({"setup": setup.label, "accepted": false}));
             println!("| {} | no | | | | | |", setup.label);
-            continue;
+        };
+        let (rec, encoding) = match recognizer(&model, setup, &hotwords, true) {
+            Ok(rec) => (rec, "bpe"),
+            Err(_) if setup.hotwords_score.is_some() => {
+                match recognizer(&model, setup, &tokenized, false) {
+                    Ok(rec) => (rec, "pieces"),
+                    Err(_) => {
+                        refused();
+                        continue;
+                    }
+                }
+            }
+            Err(_) => {
+                refused();
+                continue;
+            }
         };
         let mut total = Score::default();
         let mut rtfs = Vec::new();
+        let mut shown = 0;
         for (samples, reference) in &clips {
             let start = Instant::now();
             let stream = rec.create_stream();
@@ -212,6 +284,10 @@ fn main() -> Result<(), String> {
             rec.decode(&stream);
             let text = stream.get_result().map(|r| r.text).unwrap_or_default();
             rtfs.push(start.elapsed().as_secs_f64() / (samples.len() as f64 / 16_000.0));
+            if shown < show {
+                shown += 1;
+                eprintln!("{}: ref {:?} hyp {:?}", setup.label, reference.trim(), text);
+            }
             let s = score(reference, &text, &names);
             total.names_said += s.names_said;
             total.names_hit += s.names_hit;
@@ -225,7 +301,7 @@ fn main() -> Result<(), String> {
         let (median, p95) = (percentile(&rtfs, 0.5), percentile(&rtfs, 0.95));
         println!(
             "{}",
-            json!({"setup": setup.label, "accepted": true, "files": clips.len(), "names_said": total.names_said,
+            json!({"setup": setup.label, "accepted": true, "hotword_encoding": encoding, "files": clips.len(), "names_said": total.names_said,
                    "names_hit": total.names_hit, "false_names": total.false_names, "wer_other": wer,
                    "rtf_median": median, "rtf_p95": p95})
         );
@@ -242,6 +318,7 @@ fn main() -> Result<(), String> {
         );
     }
     let _ = std::fs::remove_file(&hotwords);
+    let _ = std::fs::remove_file(&tokenized);
     Ok(())
 }
 
@@ -273,6 +350,18 @@ mod tests {
     }
 
     #[test]
+    fn names_split_into_the_longest_known_pieces() {
+        let vocab = ["▁K", "▁Ki", "ran", "r", "a", "n", "▁R", "ao"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            pieces("Kiran Rao", &vocab).unwrap(),
+            ["▁Ki", "ran", "▁R", "ao"]
+        );
+        assert!(pieces("Zed", &vocab).is_none());
+    }
+
+    #[test]
     fn a_partly_heard_name_is_a_miss() {
         let s = score("Ask Kiran Rao.", "Ask Karan Rao.", &names());
         assert_eq!((s.names_said, s.names_hit), (1, 0));
@@ -282,6 +371,18 @@ mod tests {
     fn a_name_heard_but_not_said_is_false() {
         let s = score("Ask the team.", "Ask Quorvex team.", &names());
         assert_eq!((s.names_said, s.false_names), (0, 1));
+    }
+
+    #[test]
+    fn a_misheard_name_does_not_count_against_the_other_words() {
+        let s = score("Can Kiran Rao send it", "Can Curan Ral send it", &names());
+        assert_eq!((s.names_hit, s.other_errors, s.other_words), (0, 0, 3));
+        let split = score(
+            "I spoke with Kiran Rao today",
+            "I spoke with Ki Ran Ra O today",
+            &names(),
+        );
+        assert_eq!(split.other_errors, 0);
     }
 
     #[test]
