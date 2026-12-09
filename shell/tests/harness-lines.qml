@@ -111,6 +111,13 @@ ShellRoot {
         };
         return root.press(walk(nb, 0));
     }
+    function libOf(it, depth) {   // the Library item (#151)
+        if (!it || (depth || 0) > 60) return null;
+        if (typeof it.startEdit === "function") return it;
+        var kids = it.children || [];
+        for (var i = 0; i < kids.length; i++) { var f = root.libOf(kids[i], (depth || 0) + 1); if (f) return f; }
+        return null;
+    }
     function findRow(c, id) {
         for (var i = 0; c && i < c.transcript.count; i++) if (c.transcript.get(i).lineId === id) return c.transcript.get(i);
         return null;
@@ -440,6 +447,52 @@ ShellRoot {
                 if (c) c.askCommand("recipes.run", { id: 1, meeting: "cancel" }, "Follow-up email");   // cancelled before it starts
             } else if (root.phase === 48) {
                 root.out.cancelStopsWaiting = !!c && !c.answering && !c.awaitingStart;
+                if (c) c.send("test.recap_ready", { meeting: "3" });   // earlier phases left the notes failed
+                overlay.showMeeting("3");   // #151: edit a finished meeting's notes
+            } else if (root.phase === 50) {
+                var lib151 = root.libOf(card);
+                root.press(root.find(card, "editNotes"));
+                var ed = root.find(card, "notesEditor");
+                root.out.editorShowsMarkdown = !!ed && !!lib151 && ed.text === lib151.notes && ed.text.indexOf("## ") === 0;
+                root.press(root.find(card, "cancelNotes"));   // unchanged: closes without asking
+                root.out.cleanCancelNoAsk = !root.find(card, "confirmOk") && !root.find(card, "notesEditor");
+            } else if (root.phase === 51) {
+                root.press(root.find(card, "editNotes"));
+                var ed2 = root.find(card, "notesEditor");
+                if (ed2) ed2.text = ed2.text + "\nOwner fix";
+                if (ed2) { ed2.forceActiveFocus(); ed2.Keys.escapePressed(null); }   // the editor's own Escape binding asks too
+                root.out.escapeAsks = !!root.find(card, "confirmOk");
+                root.press(root.find(card, "confirmCancel"));
+                root.press(root.find(card, "cancelNotes"));
+                root.out.dirtyCancelAsks = !!root.find(card, "confirmOk");
+                root.press(root.find(card, "confirmCancel"));   // decline: the draft stays
+            } else if (root.phase === 52) {
+                var ed3 = root.find(card, "notesEditor");
+                root.out.declineKeepsDraft = !!ed3 && ed3.text.indexOf("Owner fix") >= 0;
+                var lib2 = root.libOf(card);
+                if (lib2) lib2.selectById("1");   // switching meetings with a changed draft asks
+                root.out.switchAsks = !!root.find(card, "confirmOk") && !!lib2 && lib2.editingMeeting === "3" && lib2.selectedId === "3";
+                root.press(root.find(card, "confirmCancel"));
+            } else if (root.phase === 53) {
+                root.press(root.find(card, "saveNotes"));
+            } else if (root.phase === 55) {
+                root.out.editedMarkShown = !!root.find(card, "notesEditedMark") && !root.find(card, "notesEditor");
+                root.out.regenerateShownWhenEdited = !!root.find(card, "regenerateNotes");
+                root.out.revertShown = !!root.find(card, "revertNotes");
+                root.press(root.find(card, "regenerateNotes"));
+                root.out.regenerateAsks = !!root.find(card, "confirmOk");
+                root.press(root.find(card, "confirmCancel"));   // declined: nothing is sent
+            } else if (root.phase === 56) {
+                root.press(root.find(card, "regenerateNotes"));
+                var lib56 = root.libOf(card);
+                if (lib56) lib56.selectedId = "1";   // the selection moves while the dialog is open
+                root.press(root.find(card, "confirmOk"));
+                if (lib56) lib56.selectedId = "3";
+            } else if (root.phase === 58) {
+                root.out.undoShown = !!root.find(card, "undoNotes");
+                root.press(root.find(card, "undoNotes"));
+            } else if (root.phase === 60) {
+                root.out.undoRestored = root.visibleText(card, "Owner fix") !== "" && !!root.find(card, "notesEditedMark");
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }

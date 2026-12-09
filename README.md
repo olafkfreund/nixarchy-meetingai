@@ -193,8 +193,16 @@ When you stop:
   deleted unless you choose Discard; the Library shows the same offer on
   the notes. Interviews are never offered. A session with fewer than 3
   lines keeps its "Session · HH:MM" name instead of getting an AI title.
+- **Fix the notes.** If the notes got something wrong, edit them in the
+  Library (see **Correct the notes** below).
 
 **The Library.** **Meetings** on the bar's dot, or `SUPER + ALT + SHIFT + L`, opens past meetings. A meeting's page shows its notes, **My notes**, items and bookmarks, with **Regenerate** when something changed and **Open transcript** to bring the meeting back.
+
+**Correct the notes.** **Edit** on a meeting's final notes opens them as Markdown; **Save**
+keeps your version, marked **Edited**. Search, "last time", Ask across meetings, the chat,
+agents and the next export all use it. **Revert to generated** brings the generated notes
+back. **Regenerate** on edited notes asks first, and **Undo** then restores your edit.
+Agents cannot edit notes.
 
 **Ask across meetings.** Type a question in the Library's search field and
 press **Ask** (`Enter` still searches). It finds meetings that contain the
