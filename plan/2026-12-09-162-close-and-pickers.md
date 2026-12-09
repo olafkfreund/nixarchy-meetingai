@@ -5,7 +5,7 @@ spec: spec/2026-12-09-162-close-and-pickers.md
 tiers:
   1: "light — a read-only probe of Quickshell's layer change under headless sway; no repository file changes except the plan's Evidence"
   2: "standard — the close() guard and a harness shell stub that calls back, with a RangeError check in the smoke"
-  3: "standard — the picker count, the layer and focus switch, four dialogs wired, harness checks and a static check"
+  3: "standard — the set of open pickers, the layer and focus switch, four dialogs wired, harness checks through the real signals, a static check"
 reviewers:
   - codex      # plan reviewer (manager is Claude): read-only second-opinion on this draft
   - codex-diff # diff reviewer: Claude implements every step; a fresh Codex review gets only the plan, the diff and the contract
@@ -28,197 +28,285 @@ builds on step 2's harness stub, and step 1 picks step 3's path. So
 ## Approved decisions (from the spec)
 
 - Shell only; no daemon, protocol or Nix change.
-- **`close()`** (`Overlay.qml:248`) returns at once when `!root.opened`.
-  Otherwise it sets `opened = false` and then calls `shell.hide(pluginId)`
-  as today. The call to `hide` stays.
-- **Pickers:**
-  - `property int pickers: 0` and `readonly property bool picking:
-    pickers > 0` on the overlay;
-  - each of the four dialogs reports its `visible` change:
-    - Attach (`Composer.qml:271`);
-    - Candidate CV (`Library.qml:1317`);
-    - the Library export folder (`Library.qml:1885`);
-    - the export prompt's Choose folder (`Overlay.qml:531`);
-  - `Composer` and `Library` get `signal pickerShown(bool shown)`, which the
-    overlay connects to; the overlay's own dialog calls the overlay function
-    directly;
-  - open adds 1 and close takes 1, never below 0;
-  - `open()` resets `pickers` to 0.
+- **`close()`** returns at once when `!root.opened`. Otherwise it sets
+  `opened = false` and calls `shell.hide(pluginId)` as today. The call to
+  `hide` stays.
+- **The four pickers**, each with a name:
+
+  | Name | Dialog | Opened by |
+  | --- | --- | --- |
+  | `attach` | `Composer.qml` `FileDialog { id: files }` | the question box's Attach |
+  | `profileAttach` | `Library.qml` `FileDialog { id: attachDialog }` | a profile's **Attach** (`profiles.attach`) |
+  | `exportFolder` | `Library.qml` `FolderDialog { id: exportFolderDialog }` | Settings' export folder **Change…**, and an export with no folder |
+  | `exportPrompt` | `Overlay.qml` `FolderDialog { id: exportPromptDialog }` | the export prompt's **Choose folder…** |
+
+  The candidate's **Attach CV…** opens a typed path field, not a picker,
+  and is not affected.
+- **The overlay's state:**
+  - `property var pickers: ({})`, the names of the open pickers;
+  - `readonly property bool picking`, true while any name is set;
+  - `function pickerSeen(name, shown)` sets or removes `name`;
+  - `Composer` and `Library` get `signal pickerShown(string name, bool
+    shown)`, connected to `pickerSeen`;
+  - `Overlay`'s own dialog calls `pickerSeen` directly.
+- **A reopen clears the set:** `open()` clears `pickers` only when the
+  overlay was closed (`!wasOpen`). A summon while open keeps it. A late
+  close only removes its own name.
 - **While picking:**
-  - `WlrLayershell.layer` is `WlrLayer.Bottom` (otherwise
-    `WlrLayer.Overlay`);
-  - `WlrLayershell.keyboardFocus` is `WlrKeyboardFocus.None` (otherwise
-    today's rule: `None` in compact, `OnDemand` in full).
-  - Nothing else changes: the view, the tab, the text, the geometry and the
-    open state.
-  - The same while recording.
-- **Fallback:** if Quickshell does not apply a layer change to a surface
-  that is already mapped, the window is hidden while picking instead
-  (`visible: root.opened && !root.picking`, or the existing visibility
-  binding plus `!root.picking`).
+  - `WlrLayershell.layer` is `WlrLayer.Bottom` (otherwise `Overlay`);
+  - `WlrLayershell.keyboardFocus` is `None`. Otherwise the rule is today's:
+    `None` in compact, `OnDemand` in full.
+  - Nothing else changes: the view, the tab, the selection, the text and
+    the geometry. The same applies while recording.
+- **Fallback:** if Quickshell cannot change the layer of a mapped surface,
+  the window is hidden while picking instead. `opened` does not change.
 - **Tests:**
-  - the harness shell stub gets a `hide` that calls `overlay.close()` back;
+  - a harness shell stub whose `hide` calls `overlay.close()` back;
   - `qml_bad` adds `RangeError`;
-  - a static check that every `FileDialog {` and `FolderDialog {` is wired.
+  - a static check that every picker is wired.
 
 ## Plan-level decisions (the review should check them)
 
-- **The spike settles the path before any code changes.** Step 1 runs a
-  throwaway QML file (in the scratchpad, not in the repository) under the
-  same headless sway `headless.sh` starts, with `WAYLAND_DEBUG=1`. It maps
-  a `PanelWindow` on `WlrLayer.Overlay`, then switches it to `Bottom`, and
-  greps the protocol log:
-  - `zwlr_layer_surface_v1#…set_layer(1)` after the switch means the
-    layer path works (Bottom is 1, Overlay is 3);
-  - a destroy and re-create of the layer surface also works, but means a
-    remap, so the plan checks that `opened` and the window size are kept;
-  - neither means the fallback is used.
+- **Step 1 decides the path, and a failed run decides nothing.** The probe
+  must show five things, in order, in the `WAYLAND_DEBUG` log and the
+  probe's own `console.log` markers:
+  1. the surface created and first committed on layer 3 (Overlay);
+  2. a `MAPPED` marker, logged from `onVisibleChanged` or after the first
+     frame;
+  3. a `SWITCH` marker logged by the timer;
+  4. then either `zwlr_layer_surface_v1…set_layer(1)` followed by a
+     `wl_surface…commit`, or a new `get_layer_surface(…, 1, …)` for the
+     same window followed by a commit (a remap);
+  5. a `BACK` marker and the same for layer 3.
 
-  Sway and Hyprland both implement `set_layer` (layer-shell v2 and later),
-  so a request sent under sway also works on p620's Hyprland. The result
-  is recorded in Evidence, and the path chosen in Deviations.
-- **Where the overlay window's layer lives:** the `PanelWindow` at
-  `Overlay.qml:~352`–`363`. The layer binding becomes `root.picking ?
-  WlrLayer.Bottom : WlrLayer.Overlay`. The focus binding becomes
-  `root.compact || root.picking ? WlrKeyboardFocus.None :
-  WlrKeyboardFocus.OnDemand`.
-- **Wiring each dialog:** each one gets `onVisibleChanged: <reporter>(visible)`.
-  The reporter is `root.pickerShown(visible)` in Composer and Library, and
-  `root.pickerSeen(visible)` in Overlay. The overlay has `function
-  pickerSeen(shown) { root.pickers = Math.max(0, root.pickers + (shown ? 1
-  : -1)); }`, and `Connections` on `composer` and `lib` route their
-  `pickerShown` signals to it. The static check greps each `FileDialog {`
-  or `FolderDialog {` block (up to its closing brace at the same indent)
-  for `onVisibleChanged`.
-- **Harness wiring:** `harness-desktop.qml`'s `Overlay` gets `shell:
-  shellStub`. `shellStub.hide(id)` counts its calls and calls
-  `overlay.close()`, as the real shell's `invokeIfLoaded(id, "close")`
-  does. The other harnesses keep their stubs. The desktop one is where
-  closing is exercised, and the stub is the only change it needs.
-- **Testing pickers without opening a real dialog:** a real `FileDialog`
-  would start a portal on the private test bus, which has no services.
-  The harness calls `overlay.pickerSeen(true/false)` and
-  `composer`/`lib.pickerShown(…)` (through the overlay's `addChip`-style
-  pass-through, or by finding the Library object). The static check covers
-  the wiring of the real dialogs.
+  - Points 1–5 present: the layer path is used.
+  - The remap form also logs the window's size before and after, which
+    must match.
+  - The quickshell or sway launch failing, or any marker missing: the
+    probe failed. It is fixed and run again, never read as "use the
+    fallback".
+  - `set_layer` absent while every marker is present: the fallback is used.
+
+  Rules for the probe:
+  - it uses the dev shell's `quickshell` (`command -v quickshell`,
+    recorded in Evidence);
+  - `MEETINGAI_ON_DESKTOP` is unset;
+  - it runs only through `headless.sh`'s private bus and headless sway.
+
+  Whether pickers then stack above the overlay on Hyprland is the owner's
+  check on p620. Sway only shows what the client sends.
+- **The layer and focus bindings** in the `PanelWindow` (`Overlay.qml`,
+  the `WlrLayershell.layer` and `keyboardFocus` lines):
+  - the layer becomes `root.picking ? WlrLayer.Bottom : WlrLayer.Overlay`;
+  - the focus becomes `root.compact || root.picking ?
+    WlrKeyboardFocus.None : WlrKeyboardFocus.OnDemand`;
+  - on the fallback, the window's `visible` binding gains `&&
+    !root.picking`.
+
+  `compactDump()` gains three fields:
+  - `layer`, as an int: 3 for Overlay, 1 for Bottom;
+  - `focus`: `"none"` or `"onDemand"`;
+  - `shown`: the window's `visible`.
+
+  The harness compares plain values, so it does not import
+  `Quickshell.Wayland`.
+- **Counting hides honestly.** The stub's `hide(id)` adds 1 to its own
+  `hides` property and calls `overlay.close()`.
+  - **Escape** on an open overlay: `close()` sets `opened` false and calls
+    `hide` (1 call). The `close()` inside it returns at once. So `hides`
+    goes up by exactly 1.
+  - **The shell's own hide**, where the stub's `hide` is called first:
+    `hide` (1), then `close()`, which calls `hide` (2), then `close()`,
+    which returns. So `hides` goes up by exactly 2, and `opened` goes
+    from true to false once.
+
+  Each phase takes its baseline (`root.base = shellStub.hides`) right
+  before its action, because the earlier phase 54 already closes the
+  overlay.
+- **Picker tests go through the real signals.** Phase 101 finds and keeps
+  both objects before the Library hides the conversation:
+  - the Composer, by the `keyed()` predicate from `harness-lines.qml:38`
+    (`typeof it.fieldKey === "function"`);
+  - the Library, by the predicate from `harness-library.qml:26`
+    (`typeof it.capHeadings === "function"`).
+
+  The harness then emits `composer.pickerShown("attach", true)` and
+  `lib.pickerShown("profileAttach", true)`, so removing either
+  `Connections` fails a check. The overlay's own dialog is driven through
+  `overlay.pickerSeen("exportPrompt", …)`, the function its
+  `onVisibleChanged` calls. The static check then confirms that each of
+  the four dialog blocks calls its reporter with its own name.
+- **The static check** (Python, in `smoke.sh`) finds every `FileDialog {`
+  and `FolderDialog {` block in `shell/*.qml` by brace depth. It fails
+  unless:
+  - there are exactly four blocks;
+  - each contains `onVisibleChanged`, the reporter
+    (`root.pickerShown(` or `root.pickerSeen(`), and one of the four names
+    as a string;
+  - the four names are distinct.
 
 ## Steps
 
 1. Spike: the layer change under headless sway.
-   - In the scratchpad, write `layer-probe/shell.qml`: a `ShellRoot` with a
-     `PanelWindow` (anchors top/left, 200×100, `WlrLayershell.layer:
-     root.low ? WlrLayer.Bottom : WlrLayer.Overlay`), and a `Timer` that
-     sets `low = true` after 1 s, logs, and quits after 2 s.
-   - Run it inside a copy of `headless.sh`'s setup (private bus and
-     headless sway): `WAYLAND_DEBUG=1 timeout 10 quickshell -p
-     <dir> 2> probe.log`.
-   - `grep -E 'zwlr_layer_surface_v1.*set_layer|zwlr_layer_shell_v1.*get_layer_surface|zwlr_layer_surface_v1.*destroy' probe.log`.
+   - In the scratchpad: `layer-probe/shell.qml`, a `ShellRoot` with a
+     `PanelWindow`:
+     - anchors top and left, 200×100;
+     - `WlrLayershell.layer: root.low ? WlrLayer.Bottom :
+       WlrLayer.Overlay`;
+     - logs `MAPPED w h` once visible;
+     - a timer logs `SWITCH` and sets `low = true` at 1 s, logs `BACK` and
+       sets `low = false` at 2 s, logs `SIZE w h` and quits at 3 s.
+   - A runner script in the scratchpad sets `work`, sources the repo's
+     `shell/tests/headless.sh`, and runs
+     `WAYLAND_DEBUG=1 timeout 10 quickshell -p <probe dir>` with stdout
+     and stderr in `probe.log`.
+   - A checker (Python, scratchpad) reads `probe.log` and applies the rules
+     in "Step 1 decides the path".
 
-   → verify by that grep. The result decides the path for step 3 and goes
-   in Evidence and Deviations.
+   → verify by the checker's verdict: `layer`, `remap` (with sizes equal),
+   `fallback`, or `failed`. On `failed`, fix the probe and run again. The
+   verdict and the quickshell path go in Evidence; the path chosen goes in
+   Deviations.
 
    Traps:
-   - never run quickshell against the real session: `headless.sh` unsets
-     `HYPRLAND_INSTANCE_SIGNATURE` and points `WAYLAND_DISPLAY` at the
-     private sway;
+   - never against the real session;
    - no `/tmp/nm.*` wildcards;
-   - no files left in the repository.
+   - nothing left in the repository.
 
 2. Close once.
-   - `shell/Overlay.qml:248`: the guard, `if (!root.opened) return;`, as
-     the first line of `close()`, with a one-line comment naming #162.
+   - `shell/Overlay.qml`, `close()`: `if (!root.opened) return;   // the
+     shell's hide() calls close() back (#162)` as its first line.
    - `shell/tests/harness-desktop.qml`:
      - `shellStub` gets `property int hides: 0` and `function hide(id) {
-       root.hides++; overlay.close(); return true; }` (it is inside
-       `ShellRoot`, so it reaches `overlay`);
+       shellStub.hides++; overlay.close(); return true; }`;
      - the `Overlay` gets `shell: shellStub`;
-     - new phases after the last (#159's phase 96 dumps and quits; the
-       dump moves to the new last phase):
-       - **97:** `overlay.open("{}")`; set `root.hidesBefore =
-         root.hides`; call `overlay.escapePressed()` until it reaches
-         `close()` (clear the Library and the last-time drawer first:
-         `overlay.library = false`, `overlay.lastOpen = false`);
-       - **98:** record `out.closedOnce`: `!overlay.opened && root.hides
-         === root.hidesBefore + 1`. Then `overlay.open("{}")` and
-         `shellStub.hide("x")`, the shell's own hide;
-       - **99:** record `out.shellHide`: `!overlay.opened`, and `hides`
-         went up by exactly 1 (the stub's call; the `close()` it makes
-         returns at once). Then `overlay.open("{}")`;
-       - **100:** record `out.reopened`: `overlay.opened`.
+     - `property int base: 0` on the root;
+     - new phases after phase 96 (its dump and `Qt.quit()` move to the new
+       last phase; its other checks stay in 96):
+       - **97:** `overlay.open("{}")`; `overlay.library = false`;
+         `overlay.lastOpen = false`; `overlay.previewText = ""`;
+       - **98:** `root.base = shellStub.hides`; `overlay.escapePressed()`;
+         record `out.closedOnce`: `!overlay.opened && shellStub.hides ===
+         root.base + 1`;
+       - **99:** `overlay.open("{}")`; `root.base = shellStub.hides`;
+         `shellStub.hide("nixarchy.meetingai")`; record `out.shellHide`:
+         `!overlay.opened && shellStub.hides === root.base + 2`;
+       - **100:** `overlay.open("{}")`; record `out.reopened`:
+         `overlay.opened`.
    - `shell/tests/smoke.sh`:
      - `qml_bad` gains `|RangeError`;
      - the desktop `want` gains `closedOnce`, `shellHide`, `reopened`.
 
    → verify by `nix develop .#shell -c bash shell/tests/smoke.sh`, then
    `lint.sh`, then `keys.sh`. Red run: the smoke with HEAD's `Overlay.qml`
-   fails on `RangeError` (now in `qml_bad`) or `closedOnce`.
+   (copied aside and restored) fails on `RangeError` or `closedOnce`.
 
    Traps:
-   - the existing phases already call `overlay.close()` indirectly (for
-     example Escape in the brief phases). Once the stub calls back, any
-     earlier close also runs `hide` once. Check the earlier desktop
-     expectations still hold, and if one counted closes, note it under
-     Deviations;
-   - `git stash` is denied: red runs copy the file aside and restore it.
+   - with the stub calling back, phase 54's `overlay.close()` now also
+     runs `hide` once. Check that every earlier desktop expectation still
+     holds; any that changes goes in Deviations;
+   - `git stash` is denied.
 
 3. Pickers on top.
    - `shell/Overlay.qml`:
-     - `property int pickers: 0`, `readonly property bool picking:
-       root.pickers > 0`, and `function pickerSeen(shown)`;
-     - `open()` (`:154`) sets `root.pickers = 0` first;
-     - the window: layer and focus bindings as above, or the fallback
-       `visible` term if step 1 says so;
-     - `FolderDialog { id: exportPromptDialog … onVisibleChanged:
-       root.pickerSeen(visible) }` (`:531`);
-     - `Connections { target: composer; function onPickerShown(shown) {
-       root.pickerSeen(shown); } }` and the same for `lib`;
-     - `compactDump()` gains `layer: win.WlrLayershell.layer` and
-       `picking: root.picking` (the dump already has `noFocus`).
-   - `shell/Composer.qml`: `signal pickerShown(bool shown)` beside the
-     other signals (`:24`–`:41`); `FileDialog { id: files …
-     onVisibleChanged: root.pickerShown(visible) }` (`:271`).
-   - `shell/Library.qml`: `signal pickerShown(bool shown)`; both dialogs
-     (`attachDialog` `:1317`, `exportFolderDialog` `:1885`) get
-     `onVisibleChanged: root.pickerShown(visible)`.
+     - `property var pickers: ({})`;
+     - `readonly property bool picking: Object.keys(root.pickers).length
+       > 0`;
+     - `function pickerSeen(name, shown)`: copy the object, set or delete
+       `name`, assign it back;
+     - `open()`: `if (!wasOpen) root.pickers = ({});` after `wasOpen` is
+       read;
+     - the window's layer, focus (and, on the fallback, `visible`)
+       bindings as decided;
+     - `exportPromptDialog`: `onVisibleChanged:
+       root.pickerSeen("exportPrompt", visible)`;
+     - `Connections { target: composer; function onPickerShown(name,
+       shown) { root.pickerSeen(name, shown); } }`, and the same for `lib`;
+     - `compactDump()` gains `layer`, `focus` and `shown`.
+   - `shell/Composer.qml`:
+     - `signal pickerShown(string name, bool shown)` beside the other
+       signals;
+     - `files`: `onVisibleChanged: root.pickerShown("attach", visible)`.
+   - `shell/Library.qml`:
+     - the same signal;
+     - `attachDialog`: `onVisibleChanged: root.pickerShown("profileAttach",
+       visible)`;
+     - `exportFolderDialog`: `onVisibleChanged:
+       root.pickerShown("exportFolder", visible)`.
    - `shell/tests/harness-desktop.qml`, phases after step 2's:
-     - **101:** full view, Library on the restore tab, `"draft"` typed in
-       the question box (through `overlay.addChip`-style access, or the
-       composer found by objectName). Then `overlay.pickerSeen(true)`;
-     - **102:** record `out.pickLowered`: `compactDump().layer ===
-       WlrLayer.Bottom` (or, on the fallback, `!win.visible`),
-       `compactDump().noFocus`, still `opened`, and the Library tab and
-       draft unchanged. Then `overlay.pickerSeen(true)` again (a second
-       picker) and `overlay.pickerSeen(false)`;
-     - **103:** record `out.pickStillLow`: still lowered with one picker
-       left. Then `overlay.pickerSeen(false)`;
-     - **104:** record `out.pickRestored`: layer `Overlay`, focus
-       `OnDemand` (not `noFocus`), the view and draft unchanged. Then
-       compact plus recording (`test.recording {on:true}`) and
-       `overlay.pickerSeen(true)`;
-     - **105:** record `out.pickCompactRecording`: lowered while recording
-       in compact. Then `overlay.pickerSeen(false)`, stop recording, and
-       `overlay.pickerSeen(true)` with no matching close, then
-       `overlay.close()` and `overlay.open("{}")`;
-     - **106:** record `out.pickReset`: `picking` false after `open()`,
-       layer `Overlay`. Then the dump and `Qt.quit()`.
-   - `shell/tests/smoke.sh`:
-     - the desktop `want` gains the five `pick*` keys;
-     - a static check (Python, beside the other checks) that reads
-       `shell/*.qml`, finds each `FileDialog {` and `FolderDialog {` block
-       by brace depth, and fails unless the block contains
-       `onVisibleChanged` and `picker`. It also fails unless exactly four
-       such blocks exist, so a new dialog makes the author look here.
+     - **101:** in full view, before the Library opens:
+       - keep `root.comp = root.keyed(card)` and `root.libObj =
+         root.libraryOf(card)` (helpers copied from `harness-lines.qml`
+         and `harness-library.qml`);
+       - type `"draft text"` into `composerInput`;
+       - `overlay.showLibrary("restore")`; select the first meeting;
+       - capture `root.before`: `{ geom, tab: libObj.tab, selected:
+         libObj.selectedId, draft: comp text }`;
+       - `root.comp.pickerShown("attach", true)`.
+     - **102:** record `out.pickLowered`:
+       - `layer === 1` on the layer path, or `shown === false` on the
+         fallback;
+       - `focus === "none"`;
+       - `opened`;
+       - the tab, selection and draft as before.
 
-   → verify by `smoke.sh`, `lint.sh` and `keys.sh` (one after another).
-   Red run: the smoke with HEAD's `Composer.qml` fails the static check.
+       Then `root.libObj.pickerShown("profileAttach", true)` and
+       `root.comp.pickerShown("attach", false)`.
+     - **103:** record `out.pickStillLow`: still lowered, with
+       `profileAttach` left. Then `root.libObj.pickerShown("profileAttach",
+       false)`.
+     - **104:** record `out.pickRestored`:
+       - `layer === 3` and `shown === true`;
+       - `focus === "onDemand"`;
+       - geometry, tab, selection and draft equal `root.before`.
+
+       Then `overlay.setCompact(true)` and `test.recording {on:true}`.
+     - **105:** wait: proceed only when the overlay's client reports
+       `recording` (retry this phase up to 5 times). Then
+       `overlay.pickerSeen("exportPrompt", true)`.
+     - **106:** record `out.pickCompactRecording`: lowered and `focus ===
+       "none"`. Then `overlay.pickerSeen("exportPrompt", false)`; record
+       `out.compactFocusBack`: `focus === "none"` (compact's own rule) and
+       `layer === 3`. Then `test.recording {on:false}` and
+       `overlay.setCompact(false)`.
+     - **107:** a live picker survives a summon, and a stale one does not
+       survive a reopen:
+       - `root.comp.pickerShown("attach", true)`;
+       - `overlay.open("{}")` while open;
+       - record `out.summonKeeps`: still lowered;
+       - `root.comp.pickerShown("attach", false)`;
+       - `root.libObj.pickerShown("exportFolder", true)` (never reported
+         closed);
+       - `overlay.close()`; `overlay.open("{}")`;
+       - record `out.reopenClears`: `layer === 3`.
+
+       Then a late `root.libObj.pickerShown("exportFolder", false)` with
+       `attach` open again (`root.comp.pickerShown("attach", true)`
+       first). Record `out.lateCloseKeepsOther`: still lowered.
+
+       Then `root.comp.pickerShown("attach", false)`, the dump and
+       `Qt.quit()`.
+   - `shell/tests/smoke.sh`:
+     - the desktop `want` gains `pickLowered`, `pickStillLow`,
+       `pickRestored`, `pickCompactRecording`, `compactFocusBack`,
+       `summonKeeps`, `reopenClears` and `lateCloseKeepsOther`;
+     - the static check as decided.
+
+   → verify by `smoke.sh`, `lint.sh` and `keys.sh`, one after another.
+   Red runs:
+   - the smoke without the `Connections` on `composer` fails
+     `pickLowered`;
+   - with `Composer.qml`'s `onVisibleChanged` removed, it fails the static
+     check.
 
    Traps:
-   - the harness `find()` skips hidden items: read the window through
-     `compactDump()`, not by finding it;
-   - no real file dialog is opened in tests (the private bus has no
-     portal);
-   - on the fallback, hiding the window must not change `opened`, or
-     `BarState.overlayOpen` would flicker.
+   - `find()` skips hidden items: keep the objects found in phase 101, and
+     read the window only through `compactDump()`;
+   - no real file dialog is opened (the private bus has no portal);
+   - on the fallback, hiding the window must not change `opened`;
+   - the desktop timeout (50 s at `smoke.sh`): phases run to about 107 ×
+     0.4 s ≈ 43 s plus the retries. If needed, raise it to 60 s and note
+     that under Deviations.
 
 ## Post-merge
 
@@ -232,10 +320,12 @@ builds on step 2's harness stub, and step 1 picks step 3's path. So
    - restart the shell only when nothing is recording. The daemon is
      unchanged.
 3. On p620, the owner checks:
-   - Escape and × close the overlay, and no `RangeError` appears in the
-     journal;
-   - Attach, Attach CV and Choose folder show their picker on top; choosing
-     or cancelling brings the overlay back as it was.
+   - Escape and × close the overlay, with no `RangeError` in the journal;
+   - these show their picker on top: the question box's Attach, a
+     profile's Attach, Settings' export folder **Change…**, and the export
+     prompt's Choose folder;
+   - choosing or cancelling brings the overlay back as it was, and typing
+     in the question box works.
 
 ## Tests
 
@@ -255,3 +345,11 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 6 findings
+- codex r1 F1 [blocker] the fourth picker is a profile's Attach, not the candidate's Attach CV (an inline path field) => fixed (spec and plan revised: named pickers table)
+- codex r1 F2 [blocker] a shell-initiated hide calls the stub twice; the counter's owner and baselines were wrong => fixed (plan: Escape +1, shell hide +2, baselines per phase on shellStub.hides)
+- codex r1 F3 [blocker] open() resetting a count loses a live picker on a summon; a late close could raise the overlay over another picker => fixed (spec: a set of named pickers, cleared only by a reopen from closed; phase 107)
+- codex r1 F4 [blocker] the probe could pick a path from an inconclusive run => fixed (plan: five ordered markers, failed runs re-run, the quickshell used recorded)
+- codex r1 F5 [blocker] picker tests bypassed the child signals => fixed (plan: Composer and Library found and their signals emitted; static check names each dialog)
+- codex r1 F6 fallback and restoration lacked executable checks => fixed (plan: layer, focus and shown in compactDump; before/after state compared; recording waited for; focus per view)
