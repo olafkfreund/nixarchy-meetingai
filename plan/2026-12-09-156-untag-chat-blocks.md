@@ -132,9 +132,16 @@ Revert the merge commit and bump nixos_config. Nothing is stored.
 
 ## Deviations
 
-None yet.
+- Red run, recording case: the first send's assertion stops the test, so the second (no-context) send is not reached while the fix is out. The first send shows 3 as planned. With the fix in, both sends pass.
 
 ## Evidence
+
+- 1: `timeout 900 nix develop -c cargo test --lib -- cannot_close` → 2 passed
+- 1: `timeout 1800 nix develop -c cargo test` → lib 737 passed, all integration suites ok (the known flaky `database_daemon_lock_is_exclusive_until_released` failed once in a first run and passed alone and in the rerun)
+- 1: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean
+- 1: `rg -n 'meeting_transcript>|question_bank>' --glob '*.rs'` → only system_prompt's lines (2912, 2914, 2923, 2926) and the new tests
+- 1 red: `timeout 900 nix develop -c cargo test --lib -- cannot_close` without the transcript fix → both FAILED, unit left: 2 right: 1, recording left: 3 right: 1
+- 1 red: `timeout 900 nix develop -c cargo test --lib -- cannot_close` without the bank fix → unit FAILED left: 2 right: 1 (question_bank), recording ok
 
 ## Review triage
 
