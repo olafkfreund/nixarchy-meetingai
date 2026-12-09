@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 162
 spec: spec/2026-12-09-162-close-and-pickers.md
 tiers:
