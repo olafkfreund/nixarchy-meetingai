@@ -655,7 +655,6 @@ pub fn edit_line(c: &Connection, id: &str, text: &str) -> Result<Option<EditedLi
     )
     .optional()?)
 }
-/// Bookmark or unbookmark a line; false when the line does not exist.
 /// A recognised line for [`replace_lines`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewLine {
@@ -711,6 +710,7 @@ pub fn replace_lines(c: &Connection, meeting: &str, lines: &[NewLine]) -> Result
     Ok(())
 }
 
+/// Bookmark or unbookmark a line; false when the line does not exist.
 pub fn set_bookmark(c: &Connection, line: &str, on: bool) -> Result<bool> {
     let found = if on {
         c.execute(

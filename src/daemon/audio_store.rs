@@ -238,22 +238,28 @@ impl AudioStore {
         }
     }
 
-    /// Delete every meeting's audio.
+    /// Delete every meeting's audio. One meeting that cannot be deleted does not stop the
+    /// others; the first error is returned after the rest are done.
     pub fn delete_all(&self) -> io::Result<()> {
+        let mut first = Ok(());
         for meeting in self.meetings()? {
-            self.delete(&meeting)?;
+            if let Err(e) = self.delete(&meeting) {
+                first = first.and(Err(e));
+            }
         }
-        Ok(())
+        first
     }
 
-    /// The meeting ids that have a kept-audio folder.
+    /// The meeting ids that have a kept-audio folder, sorted.
     pub fn meetings(&self) -> io::Result<Vec<String>> {
         private_dir(&self.root)?;
-        Ok(fs::read_dir(&self.root)?
+        let mut ids: Vec<String> = fs::read_dir(&self.root)?
             .filter_map(Result::ok)
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|name| uuid::Uuid::parse_str(name).is_ok())
-            .collect())
+            .collect();
+        ids.sort();
+        Ok(ids)
     }
 
     /// Delete audio older than `keep`, counted from the meeting's end, or from its last chunk
@@ -268,6 +274,7 @@ impl AudioStore {
         end_of: impl Fn(&str) -> Option<Option<SystemTime>>,
     ) -> io::Result<Vec<String>> {
         let mut deleted = Vec::new();
+        let mut first = Ok(());
         for meeting in self.meetings()? {
             if live.contains(&meeting) {
                 continue;
@@ -280,11 +287,14 @@ impl AudioStore {
                 }
             };
             if expired {
-                self.delete(&meeting)?;
-                deleted.push(meeting);
+                // One that cannot be deleted does not stop the others.
+                match self.delete(&meeting) {
+                    Ok(()) => deleted.push(meeting),
+                    Err(e) => first = first.and(Err(e)),
+                }
             }
         }
-        Ok(deleted)
+        first.map(|()| deleted)
     }
 
     fn last_written(&self, meeting: &str) -> Option<SystemTime> {
@@ -442,7 +452,25 @@ mod tests {
         assert!(store.writer(&m, 0.0).is_err());
         assert!(store.chunks(&m).is_err());
         assert!(store.delete(&m).is_err());
-        let _ = store.delete_all();
+        // A real meeting after a bad entry is still deleted, by both delete_all and the sweep.
+        let first = "00000000-0000-4000-8000-000000000000";
+        std::os::unix::fs::symlink(&outside, dir.join("audio").join(first)).unwrap();
+        let real = meeting();
+        let mut w = store.writer(&real, 0.0).unwrap();
+        w.push(&[0.0; 3200]).unwrap();
+        w.finish().unwrap();
+        assert!(store.has(&real));
+        assert!(store.delete_all().is_err());
+        assert!(!store.has(&real));
+        let mut w = store.writer(&real, 0.0).unwrap();
+        w.push(&[0.0; 3200]).unwrap();
+        w.finish().unwrap();
+        assert!(
+            store
+                .sweep(SystemTime::now(), Duration::ZERO, &HashSet::new(), |_| None)
+                .is_err()
+        );
+        assert!(!store.has(&real));
         assert_eq!(
             fs::read_to_string(outside.join("keep.txt")).unwrap(),
             "kept"

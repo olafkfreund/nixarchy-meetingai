@@ -5493,9 +5493,9 @@ impl Daemon {
                 return Err("The meeting's notes are still processing. Try again shortly.".into());
             }
             let c = g.db.connection();
-            if meetings::get(c, &m).map_err(|e| e.to_string())?.is_none() {
-                return Err("This session no longer exists.".into());
-            }
+            let record = meetings::get(c, &m)
+                .map_err(|e| e.to_string())?
+                .ok_or("This session no longer exists.")?;
             if meetings::mode(c, &m) == MeetingMode::Interviewer
                 || candidates::for_meeting(c, &m)
                     .map_err(|e| e.to_string())?
@@ -5513,7 +5513,8 @@ impl Daemon {
             if !store.complete(&m) {
                 return Err("Audio was not kept for the whole meeting.".into());
             }
-            let mut chosen = g.settings.clone();
+            // The meeting's own language, as when it was recorded.
+            let mut chosen = meeting_speech_settings(&g.settings, record.language.as_deref());
             if let Some(engine) = a.engine.filter(|e| !e.trim().is_empty()) {
                 chosen.speech_provider = engine;
             }
@@ -5536,7 +5537,14 @@ impl Daemon {
         };
         let me = self.clone();
         tokio::spawn(async move {
-            let outcome = me.retranscribe_run(&m, &config, total).await;
+            // Its own task, so a panic still frees the meeting.
+            let run = {
+                let (me, m) = (me.clone(), m.clone());
+                tokio::spawn(async move { me.retranscribe_run(&m, &config, total).await })
+            };
+            let outcome = run
+                .await
+                .unwrap_or_else(|_| Err("Transcribing again stopped unexpectedly.".into()));
             me.inner.lock().retranscribing.remove(&m);
             let reply = match outcome {
                 Ok(None) => json!({"meeting": m}),
@@ -5659,18 +5667,23 @@ impl Daemon {
     /// not local-only. Audio that will not cover the whole meeting is marked incomplete: a
     /// meeting that already has lines but no audio, or a stretch recorded without keeping.
     fn open_audio_writer(&self, g: &mut Inner, meeting: &str) {
-        if let Some(old) = g.audio_writer.take()
-            && let Err(e) = old.finish()
-        {
-            tracing::warn!(event = "audio_keep_failed", error = %e);
+        if let Some(old) = g.audio_writer.take() {
+            self.finish_writer(old);
         }
         let Some(store) = &self.audio else {
             return;
         };
         let kept = store.has(meeting);
-        if !g.settings.keep_audio || self.local_now(g) {
-            if kept && store.mark_incomplete(meeting).is_err() {
-                tracing::warn!(event = "audio_keep_failed", reason = "mark incomplete");
+        if self.local_now(g) {
+            // Never kept for a local-only meeting, not even from before.
+            if kept {
+                self.delete_audio(meeting);
+            }
+            return;
+        }
+        if !g.settings.keep_audio {
+            if kept {
+                self.mark_incomplete(meeting);
             }
             return;
         }
@@ -5707,18 +5720,34 @@ impl Daemon {
             tracing::warn!(event = "audio_keep_failed", error = %e);
             let meeting = writer.meeting().to_owned();
             g.audio_writer = None;
-            if let Some(store) = &self.audio {
-                let _ = store.mark_incomplete(&meeting);
-            }
+            self.mark_incomplete(&meeting);
         }
     }
 
     /// Write the short last chunk after the recording drained.
     fn finish_audio(&self, g: &mut Inner) {
-        if let Some(writer) = g.audio_writer.take()
-            && let Err(e) = writer.finish()
-        {
+        if let Some(writer) = g.audio_writer.take() {
+            self.finish_writer(writer);
+        }
+    }
+
+    /// A last chunk that was not written leaves the audio short: mark it incomplete, so it
+    /// is never transcribed again in place of the whole meeting.
+    fn finish_writer(&self, writer: crate::daemon::audio_store::Writer) {
+        let meeting = writer.meeting().to_owned();
+        if let Err(e) = writer.finish() {
             tracing::warn!(event = "audio_keep_failed", error = %e);
+            self.mark_incomplete(&meeting);
+        }
+    }
+
+    /// Marking failed too: delete the audio rather than keep it looking complete.
+    fn mark_incomplete(&self, meeting: &str) {
+        if let Some(store) = &self.audio
+            && store.mark_incomplete(meeting).is_err()
+        {
+            tracing::warn!(event = "audio_keep_failed", reason = "mark incomplete");
+            self.delete_audio(meeting);
         }
     }
 
@@ -10190,6 +10219,9 @@ impl Daemon {
                     }
                     if g.deleting_meeting.as_deref() == Some(meeting.as_str()) {
                         return Err("This meeting is being deleted.".into());
+                    }
+                    if g.retranscribing.contains(&meeting) {
+                        return Err(RETRANSCRIBING.into());
                     }
                     if g.recording.is_some()
                         && (g.meeting_id.as_deref() == Some(&meeting)
@@ -16074,14 +16106,18 @@ cat "$0.json"
             ("meetings.retranscribe", json!({"meeting": m})),
             ("audio.delete", json!({"meeting": m})),
             ("session.delete", json!({"id": m})),
+            ("notes.regenerate", json!({"meeting": m})),
         ] {
             let err = d.handle(cmd, args, None).await.unwrap_err();
             assert_eq!(err, RETRANSCRIBING, "{cmd}");
         }
-        if d.inner.lock().resume_meeting.as_deref() == Some(m.as_str()) {
-            let err = d.handle("record.start", json!({}), None).await.unwrap_err();
-            assert_eq!(err, RETRANSCRIBING, "resume");
-        }
+        assert_eq!(
+            d.inner.lock().resume_meeting.as_deref(),
+            Some(m.as_str()),
+            "the restore set up a resume"
+        );
+        let err = d.handle("record.start", json!({}), None).await.unwrap_err();
+        assert_eq!(err, RETRANSCRIBING, "resume");
         gate.add_permits(100);
         let (_, done, _) = retranscribed(&mut events).await;
         assert!(done.get("error").is_none(), "{done}");

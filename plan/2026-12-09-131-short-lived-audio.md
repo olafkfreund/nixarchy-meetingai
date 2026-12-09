@@ -391,6 +391,8 @@ settings keys stay, ignored.
 - 5 red: the lines smoke with the Transcribe again button hidden → FAIL retranscribeShown, retranscribeWarns, progressShown; without the keep_audio off confirmation → FAIL keepOffAsks, cancelKeepsOn, confirmTurnsOff
 - 5: `lint.sh` → rc 0 at the 14-warning baseline; `keys.sh` → keys ok (150 stops)
 - 6: README.md: Privacy and data (what is kept, how, for how long, when deleted, never for local-only) and After the meeting (Transcribe again, Delete audio); checked by reading
+- review: `timeout 1200 nix develop -c cargo test --lib -- audio_store retranscribe replace_lines while_it_runs local_only_or_keeping a_resume_appends the_sweep_runs every_meeting_delete audio_delete_works keep_audio_writes nothing_is_kept notes_regenerate` → 17 passed
+- review red: delete_all with `?` again → FAIL links_and_odd_ids_are_refused_and_nothing_outside_is_touched; without the notes.regenerate reservation check → FAIL while_it_runs_resume_delete_audio_delete_and_a_second_run_are_refused
 
 ## Review triage
 
@@ -405,3 +407,18 @@ settings keys stay, ignored.
 - codex r2 F7 the writer finished in stop_locked before the final frames => fixed (plan: finish after the drain in the common teardown; tests)
 - codex r2 F8 containment of meeting directories was unspecified => fixed (plan: UUID ids, O_NOFOLLOW directories inside the root; sibling-survival test)
 - codex r2 F9 missing checks and anchors (Settings rate, bookmark warning, items, progress payload, daemon-level sweep, line anchors) => fixed (plan)
+- codex-diff r1: not obtained (Codex's sandbox fails: "bwrap: Can't mount on symlink destination /home/olafkfreund/.npmrc"; the owner chose a fresh Claude reviewer instead)
+- claude-diff r1: 13 findings
+- claude-diff r1 F1 [blocker] delete_all and sweep stopped at the first meeting that could not be deleted => fixed (both carry on and return the first error; meetings() sorted; test with a bad entry before a real meeting)
+- claude-diff r1 F2 [blocker] a failed last-chunk write left short audio marked complete => fixed (finish_writer marks it incomplete, and deletes it when marking fails too)
+- claude-diff r1 F3 [blocker] Transcribe again used the global speech language, not the meeting's => fixed (meeting_speech_settings with the meeting's stored language)
+- claude-diff r1 F4 [blocker] the minute chunk is encrypted and fsynced under the daemon lock => rejected: the approved plan puts the writer on Inner; measured one 3.84 MB write with fsync in the data folder at 25 ms (dd conv=fsync, 3 runs), once a minute
+- claude-diff r1 F5 a new recording can start during a run and wait behind batch decoding => deferred: #174
+- claude-diff r1 F6 replaced lines lose speaker numbers; live note chunks keep describing the old transcript => deferred: #174
+- claude-diff r1 F7 notes.regenerate was not refused during a run => fixed (refused with the reservation message; tested)
+- claude-diff r1 F8 a panic in the run left the meeting reserved until restart => fixed (the run is its own task; its JoinError ends the reservation)
+- claude-diff r1 F9 audio kept from before a meeting turned local-only was marked incomplete, not deleted => fixed (open_audio_writer deletes it)
+- claude-diff r1 F10 the associated data has no meeting id or chunk role => rejected: swapping files needs write access to the user's private data folder, which already allows deleting the audio
+- claude-diff r1 F11 audio/ and audio.key are created at every start => rejected: the approved plan says open loads or creates them; both are empty of meeting data
+- claude-diff r1 F12 the resume refusal was checked only when the restore set a resume => fixed (asserted unconditionally)
+- claude-diff r1 F13 set_bookmark's doc comment sat above NewLine => fixed
