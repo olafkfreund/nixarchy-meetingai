@@ -54,6 +54,7 @@ fn valid(key: &str, value: &str) -> bool {
             "smart_follow_ups"
             | "auto_record_on_call"
             | "calendar_enabled"
+            | "gmail_drafts"
             | "reduce_motion"
             | "echo_gate"
             | "mcp_allow_record"
@@ -184,6 +185,12 @@ mod tests {
         assert!(valid("mcp_allow_write", "true"));
         assert!(valid("mcp_allow_write", "false"));
         assert!(!valid("mcp_allow_write", "yes"));
+    }
+
+    #[test]
+    fn gmail_drafts_is_a_bool() {
+        assert!(valid("gmail_drafts", "true"));
+        assert!(!valid("gmail_drafts", "1"));
     }
 
     #[test]

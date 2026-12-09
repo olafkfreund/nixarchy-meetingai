@@ -1314,6 +1314,27 @@ attribute set of string
 
 
 
+## programs\.nixarchy-meetingai\.settings\.gmailDrafts
+
+
+
+Offer to save a follow-up email as a Gmail draft through ` gog `; never sent (off by default)\.
+
+
+
+*Type:*
+null or boolean
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
 ## programs\.nixarchy-meetingai\.settings\.inactivityStopMinutes
 
 
