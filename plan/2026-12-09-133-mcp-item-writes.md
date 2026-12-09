@@ -18,6 +18,9 @@ files:
   - src/daemon/session.rs
   - src/daemon/protocol.rs
   - src/db/mod.rs
+  - src/ai/recap.rs
+  - src/cli.rs
+  - tests/mcp_flow.rs
   - src/db/repos/items.rs
   - src/core/export.rs
   - src/mcp/mod.rs
@@ -46,96 +49,151 @@ setting, 3 and 4 need 2's commands and fields, and 5 describes them all. So
 - **The switch:** `mcp_allow_write`, a bool, off by default.
   - It is built like `mcp_allow_record`, with the Nix option
     `settings.mcpAllowWrite`.
-  - Owner-only: `settings.set` from agent or mcp is refused. The MCP
-    `settings.set` gate already refuses any key outside `MCP_SETTINGS`
-    (`session.rs:~8687`), and the `agent` allowlist has no `settings.set`.
+  - It is owner-only: MCP's `settings.set` refuses keys outside
+    `MCP_SETTINGS` (`session.rs:~8687`), and the `agent` allowlist has no
+    `settings.set`.
   - The Settings label is "Let AI agents change items and speaker names".
-- **Writes for agent and mcp origins:** `items.update`, `items.create`
-  (new) and `speakers.rename` join both allowlists. For those origins they
-  are gated in this order:
-  1. the switch: refused with "Changes by agents are disabled (setting
-     mcp_allow_write)";
+- **Agents can read it:** `state.get` (allowed for agents) gains
+  `agent_writes: bool`.
+- **What the switch covers:** agents' direct edits through `items.update`,
+  `items.create` and `speakers.rename`.
+  - App-side changes that agents can already start (`record.stop`,
+    `notes.regenerate`: extraction, the merge, finalizing) are unchanged.
+  - The README says exactly this.
+- **The gates, for `agent` and `mcp` origins, in this order and under one
+  lock with the write:**
+  1. the switch: "Changes by agents are disabled (setting
+     mcp_allow_write)". This is checked before any lookup, so an unknown id
+     also gets this refusal;
   2. the meeting is shareable (`!local_only_ids.contains(m) &&
-     meeting_privacy(m) == Some(false)`): refused with "This meeting is
-     local-only";
+     meeting_privacy(m) == Some(false)`): "This meeting is local-only";
   3. only the allowed fields: an unknown or forbidden field is refused;
-  4. in a meeting with a candidate, the text an agent writes (text, owner,
-     due) passes `guard::assessment(_, said)`: refused with
+  4. in a meeting with a candidate, the text, owner and due an agent writes
+     pass `guard::assessment(_, said)`, where `said =
+     candidates::said(c, meeting)` for the target meeting: refused with
      `guard::WITHHELD`.
-- **The fields agents may write:**
-  - `items.update`: `{id, status?, owner?, due?, text?, filed?}`. Status is
-    `open` or `done`; text 1–500 characters; owner and due up to 120 each,
-    and empty clears them.
-  - `items.create`: `{meeting, kind, text, owner?, due?}`. Kind is
-    `action`, `decision` or `question`. The item gets the meeting's series
-    and is not a draft.
-  - `speakers.rename`: `{meeting, key, name}`, with `meeting` required for
-    agents.
+- **Fields:**
+  - **`items.update`** (agents): `{id, status?, owner?, due?, text?,
+    filed?}`. Status is `open` or `done`; text 1–500 characters; owner and
+    due up to 120 each, and empty clears them.
+  - **The owner's `items.update`** is unchanged, apart from the `filed`
+    rule, which applies to everyone.
+  - **`items.create`** (owner and agents): `{meeting, kind, text, owner?,
+    due?}`.
+    - Kind is `action`, `decision` or `question`, and the agent limits
+      apply.
+    - The meeting must exist. The item gets the meeting's series, and
+      `source_line` and `origin_item` stay null.
+    - It is not a draft. The reply is the item as `items.list` shows it.
+  - **`speakers.rename`** (agents): `{meeting, key, name}`, with `meeting`
+    required.
 - **Events and log:**
   - the existing `items.updated` and `speakers.renamed` events are sent;
   - `tracing::info!(event = "agent_write", cmd, origin)`, which may carry
     ids but never text, names or links.
 - **The filed link:**
-  - a column `meeting_items.filed TEXT`, added by the column check in
-    `src/db/mod.rs:~150`;
-  - `ItemRecord.filed`, and `items.list` carries it;
-  - `ItemPatch.filed`: empty clears; otherwise it must be `https://` or
-    `obsidian://`, at most 2,000 characters, with no whitespace or control
-    characters, or it is refused with "The filed link must be an https://
-    or obsidian:// link." The owner gets the same rule.
-  - It is shown as **Filed ↗** (`Qt.openUrlExternally`) in the Library and
-    the items panel, and in the export as ` ([filed](link))`.
+  - a column `meeting_items.filed TEXT`;
+  - `ItemRecord.filed` and `ItemPatch.filed`. Empty clears it. Otherwise it
+    must be `https://` or `obsidian://`, at most 2,000 characters, with no
+    whitespace or control characters: "The filed link must be an https://
+    or obsidian:// link."
+- **The merge keeps filing** (`recap::reconcile`):
+  - a filed item is never the one deleted;
+  - two items with different links are never merged;
+  - a blank link is filled from the other item.
+- **Shown:**
+  - **Filed ↗** in the Library and the items panel;
+  - ` ([filed](link))` in the export.
 - **MCP:**
-  - the tools `items_update`, `items_create` and `speakers_rename`, with
+  - `items_update`, `items_create` and `speakers_rename`, with
     `read_only_hint = false` and `destructive_hint = false`;
   - `meeting_items`' text shows `[status] kind (id …): text — filed: link`.
-- **The skill:** a "Filing items" section: check the switch, list open
-  items, file them, set `filed` (and `done` when the user says so), and
-  skip items already filed.
+- **The skill:** "Filing items": check `agent_writes`, list the open items,
+  file them, set `filed` (and `done` when the user says so), and skip items
+  already filed.
 
 ## Plan-level decisions (the review should check them)
 
-- **One gate function** `fn agent_write_gate(&self, origin, cmd, args) ->
-  Result<(), String>` in `session.rs`, called from `handle` right after the
-  allowlist checks (`session.rs:~8647`–`8700`) when origin is `agent` or
-  `mcp` and cmd is one of the three.
-  - It resolves the meeting: for `items.update`, `items::get(id)`'s
-    meeting; otherwise `args.meeting`, which is required.
-  - It then applies the four checks in order. The owner's calls never
-    reach it.
-- **Field checking for agents** is a key allowlist on the request JSON:
+- **Gate and write in one locked function per command.** The checks do not
+  run in `handle` before the dispatch, because the lock would be released
+  in between. Each of the three commands gets an `agent: bool`:
+  - `items.update` and `items.create` share `fn item_write(&self, origin,
+    args) -> Result<Value, String>`;
+  - `speakers_rename(args, agent)`.
+
+  Each of these, with `g` locked once:
+  1. if agent, checks the switch;
+  2. resolves the meeting (from the item, or from `meeting`, required for
+     agents);
+  3. if agent, checks privacy, the keys and the guard;
+  4. validates the values;
+  5. writes.
+
+  The lock is then released before the event is sent and the log line
+  written. `dispatch` passes the origin through. The three commands join
+  the `agent` and `mcp` allowlists in `handle`.
+- **Keys for agents** are checked on the raw request JSON, before serde:
   - `items.update`: `id status owner due text filed`;
   - `items.create`: `meeting kind text owner due`;
   - `speakers.rename`: `meeting key name`.
 
-  `ItemPatch`'s serde already skips `source_line` and `minor`. The key
-  check also stops `origin_item`, which agents must not set.
-- **Value limits sit in the commands, for every caller,** so the owner's
-  path is checked too:
-  - status in `open|done|dropped` (the owner may still drop; agents only
-    `open|done`);
-  - text 1–500;
-  - owner and due up to 120;
-  - the filed rule.
+  On the MCP side the argument structs use `#[serde(deny_unknown_fields)]`.
+  So an unknown field fails at the MCP boundary too, instead of being
+  dropped silently.
+- **A final insert, done atomically:** `NewItem` gains `draft: bool`
+  (`true` everywhere today). `items.create` passes `false`, so the row is
+  inserted final in one statement. It does not use `items::finalize`,
+  which finalizes every draft of the meeting.
+- **The merge** (`src/ai/recap.rs`, `reconcile` at `:218`):
+  - before merging `gone` into `keep`: if both have `filed` and the links
+    differ, skip the merge;
+  - if only `gone` is filed, swap the roles so the filed one survives;
+  - the merged patch fills `filed` from the other item when it is blank.
 
-  Today `items.update` has no length checks. Adding them for the owner is
-  a tightening that the shell's own edits never exceed (its fields are
-  short). It is noted under Risks in the PR.
-- **`items.create` uses `items::insert`, then sets `draft = 0`** on that one
-  item (a small `items::finalize_one(c, id)`, or an `UPDATE` in `insert`
-  through a new `NewItem.final_item: bool`). It does not use
-  `items::finalize(meeting)`, which would finalize every draft in a live
-  meeting.
-- **The protocol:** `protocol::ItemsCreate { meeting: String, kind: String,
-  text: String, owner: Option<String>, due: Option<String> }`, and
-  `SpeakersRename.meeting` stays `Option` (the owner may omit it). The gate
-  requires it for agents.
-- **Shell tests:** `harness-library.qml` and the fake daemon's library
-  mode. One fake item carries `filed: "https://example.invalid/i/1"`. The
-  harness stubs `Qt.openUrlExternally` by checking a `Client.openLink`
-  wrapper, not the global. So both views call `root.client.openLink(url)`
-  (`daemon.openLink` in ItemsPanel), a new one-line Client function the
-  harness can observe through a recorded `lastOpened` property.
+  Tests:
+  - an agent-created, filed item during a recording, then reconcile with a
+    near-duplicate extracted item: the same id and link survive;
+  - two near-duplicates with different links: both stay.
+- **Agents can see the switch:** `state_value` (`session.rs:1745`) gains
+  `"agent_writes": g.settings.mcp_allow_write`.
+- **The skill, CLI help and README** each say "read-only" today:
+  - the skill's Rules (`SKILL.md:40`) forbid `items.update`;
+  - the CLI help says `--agent` is read-only (`src/cli.rs:45`);
+  - the README says agents read read-only (`README.md:~559`).
+
+  All three are updated to say: reads, plus item and speaker changes when
+  the user turns on the switch. Deletes, settings and recording rules stay
+  as they are. The trust boundary stays: a same-user client that omits
+  `origin` is the owner.
+- **The Library refreshes on agent edits:**
+  - `Client.qml` emits two new signals: `itemsChangedFor(meeting)` on every
+    `items.updated` event, and `speakerRenamedFor(meeting)` on every
+    `speakers.renamed` event;
+  - `Library.qml` refetches the selected meeting's items, and its meeting
+    view on a rename, when the meeting is the selected one;
+  - the live behaviour (`refreshItems` for the session's meeting) is kept.
+- **MCP tests:**
+  - `tests/mcp_flow.rs` grows from 16 tools to 19, and checks the three
+    tools' annotations through `tools/list`;
+  - a `tools/call` of each against the daemon with the switch on changes
+    the item, and with it off returns the switch message;
+  - an unknown field is rejected.
+
+  The existing speaker test (`session.rs:~15695`) expects the old allowlist
+  error for mcp. It changes to expect the switch error with the switch off.
+- **Shell tests** (library mode):
+  - the fake's `settings.search` gains the `mcp_allow_write` row;
+  - one item in the fake meeting has `filed`;
+  - the harness replaces the opener: `Client.qml`'s `openLink(url)` calls
+    `root.opener(url)`, where `property var opener: function(u) {
+    Qt.openUrlExternally(u); }`. The harness sets `opener` on the
+    overlay's client to a recording function, so nothing reaches a real
+    browser.
+  - both the Library button and the items-panel button are clicked. They
+    sit on their own line under the item text, so the text keeps its
+    width.
+  - an `items.updated` event cast for the selected meeting refreshes the
+    Library's items; one for another meeting leaves the selection alone.
 
 ## Steps
 
@@ -143,73 +201,85 @@ setting, 3 and 4 need 2's commands and fields, and 5 describes them all. So
    - `src/core/models/settings.rs`, beside `mcp_allow_record`:
      - the field;
      - the default `false`;
-     - the key `MCP_ALLOW_WRITE`;
-     - `flag(keys::MCP_ALLOW_WRITE, defaults.mcp_allow_write)`;
-     - its entry in the save `pairs` (the array length grows by one);
-     - the test fixture `true`.
-   - `src/daemon/nix_settings.rs:~59`: `| "mcp_allow_write"` in the bool
-     arm.
-   - `nix/hm-module.nix`: `mcp_allow_write = mcpAllowWrite;` and the
-     option `mcpAllowWrite = nullable lib.types.bool "Let AI agents change
-     items and speaker names (default off).";`.
-   - `flake.nix`: `mcpAllowWrite = false;` in the full example.
-     `tests/fixtures/nix-settings.json`: `"mcp_allow_write": "false"`.
-   - The README options block, regenerated from `nix build .#docs`.
-   - `shell/Library.qml:25` `labelOverrides` gains `"mcp_allow_write":
-     "Let AI agents change items and speaker names"`.
+     - `MCP_ALLOW_WRITE`;
+     - `flag(...)` load;
+     - its entry in the save `pairs` (the array grows by one);
+     - the fixture `true`.
+   - `src/daemon/nix_settings.rs:~59`: `| "mcp_allow_write"`.
+   - `nix/hm-module.nix`: `mcp_allow_write = mcpAllowWrite;` and the option
+     `mcpAllowWrite`.
+   - `flake.nix`'s full example and `tests/fixtures/nix-settings.json`.
+   - The README options block, regenerated with `nix build .#docs`.
+   - `shell/Library.qml` `labelOverrides`.
+   - `state_value`: `agent_writes`.
 
    → verify by `timeout 900 nix develop -c cargo test --lib settings`
-   (with tests for the default, load and save, and Nix validity) and
-   `timeout 900 nix build .#checks.x86_64-linux.docs-match
+   (with tests for the default, load and save, Nix validity, and `state.get`
+   carrying `agent_writes`; settings.set of the key from agent and from mcp
+   is refused), and `nix build .#checks.x86_64-linux.docs-match
    .#checks.x86_64-linux.hm-settings-file`.
 
    Traps:
-   - the `pairs` array length is a compile-time number;
-   - regenerate the README block from `nix build .#docs`, do not hand-edit.
+   - the `pairs` length is a compile-time number;
+   - regenerate the README block, never hand-edit it.
 
-2. Daemon writes, the gate and the filed link.
-   - `src/db/mod.rs:~150`: `("meeting_items", "filed", "TEXT")` in the
-     column list.
+2. Daemon writes, the gate, the filed link and the merge rule.
+   - `src/db/mod.rs:~150`: `("meeting_items", "filed", "TEXT")`.
    - `src/db/repos/items.rs`:
-     - `ItemRecord.filed: Option<String>`, read in `list` and `get`;
-     - `ItemPatch.filed: Option<String>`, written by `update`;
-     - a way to insert a final item (see the decisions above);
-     - a test for the migration (a database without the column gains it).
+     - `ItemRecord.filed`, read in `list` and `get`;
+     - `ItemPatch.filed`;
+     - `NewItem.draft`, with every existing caller passing `true`.
+   - `src/ai/recap.rs` `reconcile`: the merge rule.
    - `src/daemon/protocol.rs`: `ItemsCreate`.
    - `src/daemon/session.rs`:
-     - the value checks in `items.update`, and a new `items.create`
-       command (owner and agents) that sends `items.updated`;
-     - `agent_write_gate` and its call in `handle`;
-     - the three commands added to the `agent` (`~8647`) and `mcp`
-       (`~8667`) allowlists;
-     - the log line.
-   - `src/core/export.rs`: `Item.filed: Option<String>`, filled where
-     export items are built (`session.rs:~5566`). `item_line` appends
-     ` ([filed](link))`.
-   - Tests in `session.rs`, using the `ask_meeting` style of fixtures from
-     #132 if present on main, or local ones:
-     - with the switch off, each of the three is refused for agent and for
-       mcp, and the owner's path works;
-     - with it on: an update of each field; a create that is final and
-       carries the series; a rename with and without `meeting` (refused
-       without);
-     - refusals: a local-only interview, an undecided meeting, an
-       `origin_item` field, status `dropped` from an agent, a bad kind,
-       501 characters of text, filed `http://x`, `javascript:x` and
-       `https://a b`;
-     - an interview meeting with the text "strong candidate, hire" from an
-       agent is refused;
-     - the events are sent; the log line has no text (by reading the call
-       site);
-     - the export shows the filed link.
+     - `item_write` for `items.update` and `items.create`;
+     - `speakers_rename` gains its agent path;
+     - the allowlists;
+     - the log line;
+     - the owner's `items.update` keeps its old behaviour plus the `filed`
+       rule.
+   - `src/core/export.rs`: `Item.filed`, filled at `session.rs:~5566`.
+     `item_line` appends ` ([filed](<link>))`, with the link in angle
+     brackets so `)`, `]` or `_` in a URL keep one link.
+   - Tests in `session.rs`:
+     - **switch off:** each of the three is refused for agent and for mcp,
+       an unknown id included; the owner's path works;
+     - **switch on:**
+       - an update of each field, and clearing a filed link;
+       - a create that is final, with the series and null `source_line` and
+         `origin_item`, whose reply equals the item's `items.list` row;
+       - a create in an unknown meeting and an update of an unknown id are
+         refused;
+       - a rename with and without `meeting`;
+     - **refusals:**
+       - a local-only interview and an undecided meeting;
+       - `origin_item`, an extra key, and status `dropped` from an agent;
+       - a bad kind, and 501 characters of text;
+       - filed `http://x`, `javascript:x` and `https://a b`;
+     - **owner compatibility:** a 600-character text update by the owner
+       still succeeds;
+     - **interview guard:**
+       - an agent writing "a strong candidate" as text, owner or due is
+         refused;
+       - a quote the candidate said in *that* meeting is allowed;
+       - the same quote said only in another meeting is refused;
+     - **lock:** the switch turned off from a second task while a write
+       waits is honoured. A test holds `inner` while it spawns the write,
+       turns the switch off, then releases the lock: the write is refused;
+     - **migration:** a populated old row keeps its data and gains a null
+       `filed`;
+     - **export:** a link with `)` stays one link;
+     - **merge:** both cases above;
+     - **events:** each write sends its event.
 
-   → verify by `timeout 900 nix develop -c cargo test --lib -- items
-   agent_write filed`, then the full `cargo test` and clippy.
+   → verify by `timeout 900 nix develop -c cargo test --lib -- items agent
+   filed reconcile rename`, then the full `cargo test` and clippy.
 
-   Red runs (heavy):
-   - without the switch check, an agent update succeeds with the switch off;
-   - without the privacy check, a local-only item is updated;
-   - without the key allowlist, `origin_item` is accepted.
+   Red runs (heavy), each failing its test:
+   - without the switch check;
+   - without the privacy check;
+   - without the key check;
+   - without the merge rule.
 
    Traps:
    - `record.start` reloads settings: store test settings with `store::set`
@@ -218,62 +288,66 @@ setting, 3 and 4 need 2's commands and fields, and 5 describes them all. So
    - the known flaky lock test passes when rerun alone;
    - synthetic text only.
 
-3. MCP tools and the skill.
+3. MCP tools, the skill, the CLI help and the agent docs.
    - `src/mcp/mod.rs`:
-     - argument structs `ItemUpdateArgs`, `ItemCreateArgs` and
-       `RenameArgs` (`#[derive(Deserialize, JsonSchema)]` as the
-       neighbours);
-     - the three `#[tool]` functions calling `request("items.update" |
-       "items.create" | "speakers.rename", …)`, each saying it needs the
-       user's switch;
-     - `meeting_items`' text line gains ` (id {id})` and ` — filed: {link}`
-       when set;
-     - unit tests for the text line, as the existing
-       `line_text_shows_the_rowid_agents_poll_with` does.
-   - `skills/meetingai/SKILL.md`: the "Filing items" section, using
-     `nixarchy-meetingai ctl --agent items.list | items.update | items.create`.
-     It states that the switch is the user's and how to tell them it is off.
+     - `ItemUpdateArgs`, `ItemCreateArgs` and `RenameArgs`, each with
+       `#[serde(deny_unknown_fields)]`;
+     - the three tools;
+     - `meeting_items`' text with the id and link;
+     - a unit test for the text line.
+   - `tests/mcp_flow.rs`:
+     - 19 tools, and the three annotations;
+     - `tools/call` for each, with the switch on and off;
+     - an unknown field rejected.
+   - The existing speaker test's expectation for mcp (`session.rs:~15695`).
+   - `skills/meetingai/SKILL.md`:
+     - the Rules allow the three writes only when `state.get` shows
+       `agent_writes: true`, and keep everything else read-only;
+     - the "Filing items" section.
+   - `src/cli.rs:45`: the `--agent` help line.
 
-   → verify by `timeout 900 nix develop -c cargo test --lib mcp` and by
-   reading the skill. The `docs-match` check covers the skill if it is part
-   of it (`nix build .#checks.x86_64-linux.docs-match`).
+   → verify by `timeout 900 nix develop -c cargo test --test mcp_flow` and
+   `--lib mcp`, and by reading the skill and help.
 
-4. Shell: Filed ↗ and the label.
-   - `shell/Client.qml`: `property string lastOpened: ""` and `function
-     openLink(url) { root.lastOpened = String(url);
-     Qt.openUrlExternally(url); }`.
-   - `shell/Library.qml`, the item row (`~1255`–`1262`): after the text,
-     `IconButton { objectName: "filed" + irow.index; visible:
-     !!irow.modelData.filed; text: "Filed ↗"; tooltipText:
-     String(irow.modelData.filed); onClicked:
-     root.client.openLink(irow.modelData.filed) }`.
-   - `shell/ItemsPanel.qml`, the item row (`rowCmp`): the same button,
-     with `root.daemon.openLink(...)`.
-   - `shell/tests/fake-daemon.py` (library mode): one item of the fake
-     meeting carries `filed`. In library mode, `settings.get` lists
-     `mcp_allow_write`.
-   - `shell/tests/harness-library.qml`: phases that check:
-     - `filed0` is visible with the link as tooltip;
-     - a click sets the client's `lastOpened` to the link (the harness's
-       `Qt.openUrlExternally` call reaches no browser on the private bus);
-     - Settings shows "Let AI agents change items and speaker names".
-   - `shell/tests/smoke.sh`: assert the new library fields.
+4. Shell: Filed ↗, the label, and live refresh in the Library.
+   - `shell/Client.qml`:
+     - `property var opener` and `openLink(url)`;
+     - `signal itemsChangedFor(string meeting)` and `signal
+       speakerRenamedFor(string meeting)`, emitted in the `items.updated`
+       and `speakers.renamed` cases. The existing behaviour is kept.
+   - `shell/Library.qml`:
+     - **Filed ↗** under the item text (`objectName: "filed" + index`);
+     - `Connections` on the client that refetch the selected meeting's
+       items (`fetchMeetingView`) when the meeting matches;
+     - the label override.
+   - `shell/ItemsPanel.qml`: **Filed ↗** in `rowCmp`, through
+     `root.daemon.openLink`.
+   - `shell/tests/fake-daemon.py`: the `settings.search` row and a filed
+     item in library mode.
+   - `shell/tests/harness-library.qml`:
+     - the Settings row with its label;
+     - both buttons clicked, with the recording opener capturing the link;
+     - an `items.updated` for the selected meeting refetches its items
+       (`items.list` is seen again in the fake's log);
+     - one for another meeting leaves the selection alone.
 
-   → verify by `smoke.sh`, `lint.sh` and `keys.sh`. Red run: the smoke
-   without the Library button fails.
+     The items panel's button is reached through the overlay in team mode,
+     as `harness-desktop.qml` reaches `itemsPanel`. If library mode cannot
+     show it, that check moves to the desktop harness, and this is noted
+     under Deviations.
+   - `shell/tests/smoke.sh`: the new fields.
 
-   Traps:
-   - `Qt.openUrlExternally` under the test's private bus opens nothing;
-     check `lastOpened`;
-   - shell probes use headless.sh.
+   → verify by `smoke.sh`, `lint.sh` and `keys.sh`. Red run: without the
+   Library's `Connections`, the refresh check fails.
 
 5. `README.md`:
-   - in **Ask your agents** / **Use from AI agents**, a paragraph on
-     filing: the switch, the three tools, and that a filed item shows
-     **Filed ↗**;
-   - in **Privacy and data**, one line: agents can change items and
-     speaker names only with the switch on, and never in local-only
-     interviews.
+   - **Ask your agents** / **Use from AI agents:**
+     - agents read, and with the switch also update and add items and
+       rename speakers;
+     - a filed item shows **Filed ↗**;
+   - **Privacy and data:** one line that says what the switch covers and
+     what it does not;
+   - the `--agent` description no longer says only reads.
 
    → verify by reading and the diff review.
 
@@ -291,8 +365,9 @@ setting, 3 and 4 need 2's commands and fields, and 5 describes them all. So
    - announce on the agent bus, then `AGENT_BUS_ANNOUNCED=1 just p620`;
    - restart the daemon and the shell only when nothing is recording.
 3. The owner turns the switch on in Settings and asks Claude Code to file
-   one open item. The item then shows **Filed ↗**, and asking again skips
-   it.
+   one open item as a GitHub issue in the repository the owner names.
+   - The item then shows **Filed ↗** with that issue's URL.
+   - Asking again creates no second issue: the skill skips filed items.
 
 ## Tests
 
@@ -314,3 +389,15 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 10 findings
+- codex r1 F1 [blocker] the end-of-meeting merge can delete a final, filed item and lose its link => fixed (spec and plan: the merge keeps filed items; tests)
+- codex r1 F2 [blocker] the gate released its lock before the write => fixed (plan: gate and write in one locked function; a lock test)
+- codex r1 F3 the switch's scope conflicts with existing agent-started item changes (notes.regenerate, record.stop) => fixed (spec: the switch covers direct edits; README says so)
+- codex r1 F4 the skill cannot read the switch, and the skill, CLI help and README say read-only => fixed (spec: state.get agent_writes; plan updates all three)
+- codex r1 F5 events do not refresh an open Library entry => fixed (plan: Client signals and Library Connections; harness checks)
+- codex r1 F6 the interview guard's said source was unspecified => fixed (spec: the target meeting's candidate lines; tests for both meetings)
+- codex r1 F7 the plan tightened the owner's items.update against the spec => fixed (plan: owner unchanged except filed; a compatibility test)
+- codex r1 F8 mcp_flow asserts 16 tools; the old speaker refusal test; unknown fields dropped by serde => fixed (plan: 19 tools, deny_unknown_fields, tests updated)
+- codex r1 F9 the harness did not prove the Settings row or both buttons, and lastOpened was not a stub => fixed (plan: settings.search row, an injectable opener, both buttons on their own line)
+- codex r1 F10 missing checks (create reply, unknown ids, nulls, migration data, clearing a link, a Markdown-safe link, the post-deploy target) => fixed (plan)
