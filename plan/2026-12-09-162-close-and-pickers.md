@@ -340,9 +340,32 @@ are written.
 
 ## Deviations
 
-None yet.
+- Step 1 chose the layer path, not the fallback. Quickshell 0.3.2 sends
+  `set_layer` on the mapped surface, then a commit, in both directions, and
+  keeps the size. No `visible` term was added.
+- Step 2: no earlier desktop expectation changed when the stub began
+  calling `close()` back. Phase 54 still passes.
+- Step 3: the overlay connects the children's `pickerShown` signals with
+  `onPickerShown` handlers on the `Library { id: lib }` and
+  `Composer { id: composer }` declarations, not with separate `Connections`
+  blocks. The effect is the same, and the red run without the Composer's
+  handler fails `pickLowered`.
+- Step 3: the harness phases run 101–108, not 101–107. The capture of
+  `before` and the wait for recording each got their own phase. The
+  desktop timeout went from 50 s to 60 s, as the plan allowed.
 
 ## Evidence
+
+- 1: `WAYLAND_DEBUG=1 quickshell -p layer-probe under headless.sh (quickshell /nix/store/5zjsqdacgkfk1vif63cil60y023b3vnp-quickshell-0.3.2/bin/quickshell)` → created on layer 3 then committed, MAPPED, SWITCH, set_layer(1) then commit, BACK, set_layer(3) then commit, SIZE 200 100; checker verdict: layer
+- 2: fbcc904
+- 2: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (closedOnce, shellHide, reopened)
+- 2: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0, 14 warnings, unchanged; `keys.sh` → keys ok
+- 2 red: `smoke.sh without the close() guard` → FAIL (desktop): QML errors above, RangeError: Maximum call stack size exceeded.
+- 3: 6eea4be
+- 3: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (pickers: 4 dialogs report their visibility; the eight pick checks as wanted)
+- 3: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0, 14 warnings, unchanged; `keys.sh` → keys ok
+- 3 red: `smoke.sh without the Composer's onPickerShown handler in Overlay.qml` → FAIL (desktop): pickLowered: want True
+- 3 red: `smoke.sh without Composer.qml's onVisibleChanged` → FAIL (pickers): a dialog in Composer.qml does not report its visibility under a known name
 
 ## Review triage
 
