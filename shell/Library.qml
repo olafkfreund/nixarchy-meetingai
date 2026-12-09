@@ -1985,7 +1985,9 @@ Item {
                     Layout.alignment: Qt.AlignVCenter
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
+                    // #154: an on switch that cannot work yet says why.
                     text: root.client.lockedLabel(srow.modelData.key, root.labelOverrides[srow.modelData.key] || srow.modelData.label || srow.modelData.key)
+                        + (srow.modelData.key === "gmail_drafts" && srow.modelData.value === true && root.client.state.gmail_drafts_ready !== true ? " — gog is not installed or not signed in" : "")
                     color: Commons.Color.popups.text
                     font.pixelSize: root.theme.body
                 }

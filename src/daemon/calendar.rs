@@ -474,15 +474,14 @@ pub async fn create_draft(
         "drafts",
         "create",
         "--json",
-        "--subject",
-        subject,
     ]
     .iter()
     .map(|s| (*s).to_owned())
     .collect();
+    // `--flag=value`: a value starting with '-' (an invite address) is never read as an option.
+    args.push(format!("--subject={subject}"));
     if !to.is_empty() {
-        args.push("--to".into());
-        args.push(to.join(","));
+        args.push(format!("--to={}", to.join(",")));
     }
     args.extend(["--body-file".into(), "-".into()]);
     let mut child = tokio::process::Command::new(program)

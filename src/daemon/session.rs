@@ -1938,6 +1938,10 @@ impl Daemon {
             if !g.settings.gmail_drafts {
                 return Err("Gmail drafts are off (setting gmail_drafts).".into());
             }
+            // Not only the button: without a probe the owner's own addresses are unknown.
+            if !g.gmail_ready {
+                return Err("gog is not installed or not signed in.".into());
+            }
             let draft = g
                 .draft_answer
                 .clone()
@@ -18859,10 +18863,8 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
                 "drafts",
                 "create",
                 "--json",
-                "--subject",
-                "Follow-up: Roadmap sync",
-                "--to",
-                "ann@example.test",
+                "--subject=Follow-up: Roadmap sync",
+                "--to=ann@example.test",
                 "--body-file",
                 "-",
             ]
@@ -18920,6 +18922,14 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
             .unwrap_err();
         assert_eq!(err, "Gmail drafts are off (setting gmail_drafts).");
         d.inner.lock().settings.gmail_drafts = true;
+        // gog not ready: refused in the daemon, not only hidden in the shell.
+        d.inner.lock().gmail_ready = false;
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "gog is not installed or not signed in.");
+        d.inner.lock().gmail_ready = true;
         {
             let g = d.inner.lock();
             let c = g.db.connection();
@@ -19030,6 +19040,106 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
             d.handle("gmail.draft", json!({"turn": failed}), None)
                 .await
                 .is_err()
+        );
+        assert_eq!(draft_calls(&gog), 0);
+    }
+
+    /// Run the recipe with `builtin` and wait for its turn to end; its turn number.
+    async fn run_recipe(d: &Arc<Daemon>, builtin: &str, marker: &'static str, reply: &str) -> u64 {
+        let id = recipes::list(d.inner.lock().db.connection())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.builtin.as_deref() == Some(builtin))
+            .unwrap()
+            .id;
+        let request = reply_test_provider(d, marker, reply, Duration::ZERO).await;
+        let r = d
+            .handle("recipes.run", json!({"id": id}), None)
+            .await
+            .unwrap();
+        sent_request(request).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while d.inner.lock().chat.is_streaming() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        r["turn"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_finished_follow_up_of_the_shown_meeting_is_draftable() {
+        let (d, gog, _, _) = drafted("Hello.").await;
+        // Another recipe's finished answer.
+        let other = run_recipe(&d, "status_update", "status", "Status.").await;
+        assert_eq!(
+            d.handle("now.get", json!({}), None).await.unwrap()["draftable"],
+            false
+        );
+        assert!(
+            d.handle("gmail.draft", json!({"turn": other}), None)
+                .await
+                .is_err()
+        );
+        // An empty follow-up email after an earlier one.
+        let empty = run_recipe(&d, "follow_up_email", "follow-up", "").await;
+        assert_eq!(
+            d.handle("now.get", json!({}), None).await.unwrap()["draftable"],
+            false
+        );
+        assert!(
+            d.handle("gmail.draft", json!({"turn": empty}), None)
+                .await
+                .is_err()
+        );
+        // Still streaming: not finished yet.
+        let id = recipes::list(d.inner.lock().db.connection())
+            .unwrap()
+            .into_iter()
+            .find(|r| r.builtin.as_deref() == Some("follow_up_email"))
+            .unwrap()
+            .id;
+        let _slow =
+            reply_test_provider(&d, "never-matches", "Later.", Duration::from_secs(3)).await;
+        let r = d
+            .handle("recipes.run", json!({"id": id}), None)
+            .await
+            .unwrap();
+        let streaming = r["turn"].as_u64().unwrap();
+        assert!(
+            d.handle("gmail.draft", json!({"turn": streaming}), None)
+                .await
+                .is_err()
+        );
+        d.handle("chat.cancel", json!({}), None).await.unwrap();
+        assert_eq!(draft_calls(&gog), 0);
+    }
+
+    #[tokio::test]
+    async fn restoring_another_meeting_drops_the_finished_follow_up() {
+        let (d, gog, _, turn) = drafted("Hello.").await;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        let other = ask_meeting(&d, "Other", "2026-01-01 10:00:00", "n", &["a line"], None);
+        // The stopped recording drains its final words first; then the switch is allowed.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while d
+                .handle("session.restore", json!({"id": other}), None)
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let err = d
+            .handle("gmail.draft", json!({"turn": turn}), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "Only a finished follow-up email can be saved as a draft."
         );
         assert_eq!(draft_calls(&gog), 0);
     }

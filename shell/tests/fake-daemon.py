@@ -208,6 +208,7 @@ DATA = {
         {"key": "export_meetings", "label": "Export meetings", "value": True},
         {"key": "export_folder", "label": "Export folder", "value": ""},
         {"key": "mcp_allow_write", "label": "Mcp allow write", "value": False},   # the Library's label override names it (#133)
+        {"key": "gmail_drafts", "label": "Gmail drafts", "value": True},   # on, with gog not ready: the hint shows (#154)
     ],
     "series.list": [],
     "candidates.list": [],
