@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 131
 author: olafkfreund
 ---
@@ -55,7 +55,5 @@ slice.
 
 ## Open questions
 
-- **First slice:** ship keeping audio plus re-transcribe first, and
-  speaker separation as a second task after its measurement? (I'd
-  recommend this; separation may fail its measurement like #61 did.)
-- **How long:** what retention default do you want (24 hours, 7 days)?
+- **First slice (decided 2026-12-09):** keeping audio plus re-transcribe first; speaker separation is a second task after its measurement.
+- **How long:** not chosen yet; the spec proposes a default for the owner to confirm.
