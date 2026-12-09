@@ -149,3 +149,4 @@ Revert the merge commit and bump nixos_config. Nothing is stored.
 - codex r1 F1 [blocker] no test exercised plain_transcript (the no-context path) => fixed (plan draft: a second chat.send with no_context)
 - codex r1 F2 [blocker] the red count was wrong for the combined fixture (3, not 2); the wording came from the spec => fixed (spec and plan: more than one; 2 for single injection, 3 for line plus speaker)
 - codex r1 F3 the routing claim should name only the two blocks, and the grep be repository-wide => fixed (plan draft)
+- codex-diff r1: 0 findings (verdict NOT READY only because the read-only reviewer did not run the tests; it confirmed both transcript builders feed system_prompt, the untag before the bank cap, and no other builder)
