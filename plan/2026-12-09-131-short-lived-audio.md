@@ -364,6 +364,8 @@ None yet.
 
 - 1: `timeout 900 nix develop -c cargo test --lib -- settings kept_audio` → 33 passed (keep_audio off and audio_keep_hours 24 by default, hours clamped to 1–168, Nix validity for both)
 - 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0; clippy clean
+- 2: `timeout 900 nix develop -c cargo test --lib -- audio_store` → 5 passed (an exact round trip across a reopen with offsets; the bytes hold no plaintext PCM; a changed byte or offset fails; 0600 and 0700 modes; linked meeting folders and a linked root refused, a non-UUID id refused, a sibling folder's file untouched; incomplete stays incomplete; the sweep keeps recent, live and end-less recent audio and deletes expired and orphaned)
+- 2 red: `cargo test --lib -- chunks_are_encrypted` with plaintext written instead of the ciphertext → FAILED
 
 ## Review triage
 

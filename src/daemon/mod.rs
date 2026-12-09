@@ -2,6 +2,7 @@
 //! driven over a unix socket by the Quickshell plugin and `ctl`.
 
 pub mod ask;
+pub mod audio_store;
 pub mod calendar;
 pub mod callstate;
 pub mod nix_settings;
