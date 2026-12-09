@@ -28,6 +28,15 @@ ShellRoot {
         for (var i = 0; i < kids.length; i++) { var s = visibleText(kids[i], needle, (depth || 0) + 1); if (s) return s; }
         return "";
     }
+    function library(it, depth) {   // the overlay's Library (#132)
+        if (!it || (depth || 0) > 60) return null;
+        if (typeof it.selectById === "function" && it.askCard !== undefined) return it;
+        var kids = it.children || [];
+        for (var i = 0; i < kids.length; i++) { var f = library(kids[i], (depth || 0) + 1); if (f) return f; }
+        return null;
+    }
+    function textOf(it, name) { var t = root.find(it, name); return t ? String(t.text) : null; }
+    property var lib: null
     Overlay { id: overlay; Component.onCompleted: overlay.open("{}") }
     Timer {
         interval: 500; repeat: true; running: true
@@ -41,7 +50,7 @@ ShellRoot {
                 if (!readyChip0 || !readyChip1 || !readyChip0.text || !readyChip1.text || !readyLabel || String(readyLabel.text).indexOf("12:04") < 0) return;
             }
             root.phase++;
-            var card = overlay.geometryRoot(), c = root.client(overlay), src, chip, label, input, hit, mouse;
+            var card = overlay.geometryRoot(), c = root.client(overlay), src, chip, label, input, hit, mouse, b;
             if (root.phase === 2) {
                 src = root.find(card, "nowSources");
                 chip = root.find(src, "sourceChip0");
@@ -112,6 +121,68 @@ ShellRoot {
                 var at = -1;
                 for (var k = 0; c && k < c.transcript.count; k++) if (c.transcript.get(k).lineId === "other-1") at = k;
                 root.out.otherMeeting = !!c && c.currentMeeting === "m2" && at >= 0 && c.transcript.get(at).flash;
+            } else if (root.phase === 18) {   // #132: ask across meetings from the Library
+                overlay.showLibrary("restore");
+                input = root.find(card, "search");
+                if (input) input.text = "migration detail";
+            } else if (root.phase === 19) {
+                root.lib = root.library(card);
+                root.out.searchStill = !!root.find(card, "linesBox");   // typing still searches; nothing was asked
+                b = root.find(card, "askButton");
+                root.out.askEnabled = !!b && b.enabled;
+                if (b) b.clicked();
+                root.out.asking = root.textOf(card, "askStatus") === "Asking across meetings…" && root.textOf(card, "askQuestion") === "migration detail";
+            } else if (root.phase === 20) {
+                root.out.answer = (root.textOf(card, "askAnswer") || "").indexOf("moved to Tuesday") >= 0 && !root.find(card, "askStatus");
+                root.out.askFrom = root.textOf(card, "askFrom");
+                root.out.askChips = [root.textOf(card, "askChip0"), root.textOf(card, "askChip1")];
+                b = root.find(card, "askCopy");
+                if (b) b.clicked();
+                root.out.askCopied = String(Quickshell.clipboardText).indexOf("moved to Tuesday") >= 0;
+                b = root.find(card, "askChip0");   // notes: that meeting's notes in the Library
+                if (b) b.clicked();
+            } else if (root.phase === 21) {
+                root.out.notesChipOpens = !!root.lib && root.lib.selectedId === "m2";
+                b = root.find(card, "askClose");
+                if (b) b.clicked();
+                root.out.closed = !root.find(card, "askCard");
+                c.send("test.ask_slow", { on: true });
+            } else if (root.phase === 22) {   // close the Library during a slow ask, reopen and ask again
+                b = root.find(card, "askButton");
+                if (b) b.clicked();
+                overlay.library = false;
+            } else if (root.phase === 23) {
+                overlay.showLibrary("restore");
+                b = root.find(card, "askButton");
+                root.out.reopenedUsable = !root.find(card, "askCard") && !!b && b.enabled;
+                if (b) b.clicked();
+            } else if (root.phase === 25) {   // the first (closed) ask's reply has come and gone; the second still runs
+                root.out.staleIgnored = root.textOf(card, "askStatus") === "Asking across meetings…";
+            } else if (root.phase === 27) {
+                root.out.reasked = !root.find(card, "askStatus") && !!root.find(card, "askAnswer");
+                c.send("test.ask_slow", { on: false });
+                c.send("test.ask_error", { on: true });
+                b = root.find(card, "askButton");
+                if (b) b.clicked();
+            } else if (root.phase === 28) {
+                root.out.askErrorText = root.textOf(card, "askStatus");
+                root.out.askError = root.out.askErrorText === "Error: The provider did not answer in time";
+                c.send("test.ask_series", { on: true });
+                if (root.lib) root.lib.selectById("1");
+            } else if (root.phase === 29) {
+                b = root.find(card, "askScope");
+                root.out.scopeAll = !!b && b.text === "All meetings";
+                if (b) b.clicked();
+                root.out.scopeSeries = !!b && b.text === "Platform standup";
+                b = root.find(card, "askButton");
+                if (b) b.clicked();
+            } else if (root.phase === 30) {
+                b = root.find(card, "askChip1");   // a line in another meeting: restore it and open the line
+                if (b) b.clicked();
+            } else if (root.phase === 31) {
+                var at2 = -1;
+                for (var m = 0; c && m < c.transcript.count; m++) if (c.transcript.get(m).lineId === "old-1") at2 = m;
+                root.out.lineChipOpens = !!c && c.currentMeeting === "m1" && at2 >= 0 && c.transcript.get(at2).flash;
                 console.log("GROUNDED " + JSON.stringify(root.out));
                 Qt.quit();
             }

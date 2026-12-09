@@ -2090,3 +2090,77 @@ async fn handoff_preserves_b_first_earlier_item_while_a_continuation_is_held() {
     client.ok("record.stop", json!({})).await;
     client.ok("quit", json!({})).await;
 }
+
+/// A cross-meeting ask (#132) waits on its provider without holding up later commands on the
+/// same connection, such as a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_meetings_ask_does_not_block_the_connection() {
+    let root = std::env::temp_dir().join(format!("m132-{}", uuid::Uuid::new_v4()));
+    let vault_dir = root.join("data");
+    let vault = Vault::open(&vault_dir).unwrap();
+    let mut credential = credentials::Credential::chat("ollama", SECRET);
+    credential.model = "mock".into();
+    credential.base_url = provider_with(|_| async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        "Slow answer [M1].".to_owned()
+    })
+    .await;
+    credentials::save(&vault, &credential).unwrap();
+    let db_path = vault_dir.join("test.db");
+    let daemon = Daemon::new(Options {
+        db_path: db_path.clone(),
+        vault_dir,
+        capture: false,
+    })
+    .unwrap();
+    {
+        let db = Database::open_existing(&db_path).unwrap();
+        let c = db.connection();
+        let m = meetings::start(c, "Pulsar review", "", "en", None, Default::default()).unwrap();
+        meetings::add_line(c, &m, "them", Some(0), "the pulsar rollout", 1.0, 2.0).unwrap();
+        meetings::finish(c, &m, 60).unwrap();
+    }
+    let socket = cli::socket_path_in(&root.join("run"));
+    let _server = {
+        let (socket, daemon) = (socket.clone(), daemon.clone());
+        tokio::spawn(async move { server::serve(&socket, daemon).await.unwrap() })
+    };
+    let mut client = timeout(Duration::from_secs(5), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Client::connect(&socket).await
+    })
+    .await
+    .expect("daemon socket did not appear");
+    for (key, value) in [("chat_provider", "ollama"), ("chat_model", "")] {
+        client.set(key, value).await;
+    }
+    // Send the ask, then state.get on the same connection: state.get answers first.
+    let ask = json!({"id": 9001, "cmd": "meetings.ask", "args": {"question": "pulsar"}});
+    client
+        .writer
+        .write_all(format!("{ask}\n").as_bytes())
+        .await
+        .unwrap();
+    let sent = Instant::now();
+    let state = client.call("state.get", json!({})).await;
+    assert_eq!(state["ok"], true);
+    assert!(
+        sent.elapsed() < Duration::from_secs(1),
+        "state.get waited behind the ask"
+    );
+    assert!(
+        !client.events.iter().any(|e| e["id"] == 9001),
+        "the ask answered before state.get"
+    );
+    let reply = loop {
+        let value = client.line().await.expect("socket closed");
+        if value["id"] == 9001 {
+            break value;
+        }
+    };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["data"]["searched"], 1);
+    assert_eq!(reply["data"]["sources"][0]["kind"], "notes");
+}

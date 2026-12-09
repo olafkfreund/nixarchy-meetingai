@@ -140,7 +140,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/grounded.log" --grounded &
 fake=$!
 sleep 0.5
-timeout 25 quickshell -p "$work/cfg" > "$work/grounded.out" 2> "$work/grounded.err" || true
+timeout 45 quickshell -p "$work/cfg" > "$work/grounded.out" 2> "$work/grounded.err" || true
 kill "$fake" 2>/dev/null || true
 if grep -aE "$qml_bad" "$work/grounded.err" "$work/grounded.out" | grep -av 'GEO {'; then echo "FAIL (grounded): QML errors above" >&2; exit 1; fi
 python3 "$here/tests/check-geometry.py" "$work/grounded.out"
@@ -155,10 +155,22 @@ for key in ("bubbleStamp", "markersHidden", "noCitations", "archivedChips", "sta
         sys.exit(f"FAIL (grounded): {key}: {d}")
 if d.get("lineChip") != "12:04 · Speaker 2" or d.get("notesChip") != "Notes · 10:00–15:12":
     sys.exit(f"FAIL (grounded): Based on chips or timestamps: {d}")
+# #132: ask across meetings from the Library.
+for key in ("searchStill", "askEnabled", "asking", "answer", "askCopied", "notesChipOpens", "closed", "reopenedUsable", "staleIgnored", "reasked", "askError", "scopeAll", "scopeSeries", "lineChipOpens"):
+    if d.get(key) is not True:
+        sys.exit(f"FAIL (grounded ask): {key}: {d}")
+if d.get("askFrom") != "From 2 meetings · answered by claude-sub · cloud":
+    sys.exit(f"FAIL (grounded ask): askFrom: {d.get('askFrom')!r}")
+chips = d.get("askChips") or [None, None]
+if not (str(chips[0]).startswith("Other meeting · ") and str(chips[1]).startswith("Fake standup · ") and str(chips[1]).endswith(" 1:01")):
+    sys.exit(f"FAIL (grounded ask): chips: {chips}")
 cmds = open(sys.argv[2]).read()
 for cmd in ("transcript.search", "speakers.rename", "notes.get"):
     if cmd not in cmds:
         sys.exit(f"FAIL (grounded): daemon never received {cmd}")
+asks = [l for l in cmds.splitlines() if "payload meetings.ask" in l]
+if len(asks) != 5 or '"series": "s9"' not in asks[-1] or any('"series"' in l for l in asks[:-1]) or '"question": "migration detail"' not in asks[0]:
+    sys.exit(f"FAIL (grounded ask): meetings.ask payloads: {asks}")
 if cmds.count("transcript.get") < 3:
     sys.exit("FAIL (grounded): no around-window and latest fetch")
 print("grounded: citations, search/jump, rename, stale state and geometry ok")
@@ -302,6 +314,11 @@ want.update({
     "briefSeries": True, "briefInterviewer": True, "briefTeam": True, "briefClosed": True, "lateReplyIgnored": True,
     "briefOneOff": True, "briefNoHistory": True, "briefStale": True, "recordingClosesBrief": True, "noBriefWhileRecording": True,
     "summonedBrief": ['{"view":"brief","key":"k1"}'],
+})
+# #159: the compact meters and the frosted card.
+want.update({
+    "first": True, "meters": {"shown": True, "bars": [24, 24], "micVaries": True, "sysFlat": True, "frosted": True}, "room": True,
+    "muted": True, "still": True, "refilled": True, "pausedFlat": True, "reopenedClear": True, "stopped": True, "fullAlpha": True,
 })
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:

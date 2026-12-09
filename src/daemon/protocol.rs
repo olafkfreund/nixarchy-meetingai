@@ -183,6 +183,12 @@ pub struct MeetingsSearch {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MeetingsAsk {
+    pub question: String,
+    pub series: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ItemsList {

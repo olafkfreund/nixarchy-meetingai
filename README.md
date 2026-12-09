@@ -146,7 +146,10 @@ While recording, the screen does not blank or lock for idle.
 header or `Ctrl+.` shrinks the overlay to the latest question and its
 answer (with Copy), top right, next to the call window. It takes no
 keyboard focus, so typing stays in the call, and clicks beside it reach the
-call. Drag its top bar to move it (double-click resets it); it keeps its
+call. The card is see-through (turn on `layerRules.blur` to blur what is
+behind it), and while recording it shows two moving meters, **You** and
+**Them**; a muted or paused side goes flat and grey, and with Reduce
+motion each meter shows only the current level. Drag its top bar to move it (double-click resets it); it keeps its
 own size and place, and the overlay reopens in the view you used last.
 **Full view** (or the same key) goes back. Past meetings, a meeting from
 Notes ready and Settings always open the full view.
@@ -192,6 +195,17 @@ When you stop:
   lines keeps its "Session · HH:MM" name instead of getting an AI title.
 
 **The Library.** **Meetings** on the bar's dot, or `SUPER + ALT + SHIFT + L`, opens past meetings. A meeting's page shows its notes, **My notes**, items and bookmarks, with **Regenerate** when something changed and **Open transcript** to bring the meeting back.
+
+**Ask across meetings.** Type a question in the Library's search field and
+press **Ask** (`Enter` still searches). It finds meetings that contain the
+question's words, across all meetings or, with a meeting selected, only its
+series. The best six send their notes and matching lines to your chat
+provider, and the answer cites them: each **Based on** chip opens that
+meeting's notes, or the meeting at the cited line. The card says how many
+meetings it used and which provider answered (with "cloud" when it left
+this machine). Local-only interviews are never included, an answer drawn
+from interviews keeps the interview limits (no scores or hiring advice),
+and nothing is saved as a chat.
 
 ### Find a meeting from the Omarchy menu
 

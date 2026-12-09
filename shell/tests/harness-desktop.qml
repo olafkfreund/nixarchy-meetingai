@@ -69,6 +69,14 @@ ShellRoot {
         return false;
     }
 
+    property var micMeter: null
+    property var sysMeter: null
+    function levels(pairs) { for (var i = 0; i < pairs.length; i++) tc.send("test.cast", { event: { event: "levels", mic: pairs[i][0], system: pairs[i][1] } }); }
+    function bars(meter) {   // bar0..bar23 heights, in order; [] when hidden
+        var out = [];
+        for (var i = 0; i < 24; i++) { var b = root.find(meter, "bar" + i); if (!b) return out; out.push(b.height); }
+        return out;
+    }
     property var summoned: []
     property int briefFrom: 0
     property int briefCount: 0
@@ -247,7 +255,68 @@ ShellRoot {
             } else if (root.phase === 82) {
                 root.out.noBriefWhileRecording = root.summoned.length === root.briefCount && !root.find(card, "briefHeader");
                 root.out.summonedBrief = root.summoned.slice(root.briefFrom);
-                tc.send("test.recording", { on: false });
+            } else if (root.phase === 83) {   // #159: compact while recording; one sample first
+                overlay.open("{}");
+                overlay.setCompact(true);
+                root.levels([[0.9, 0.5]]);
+            } else if (root.phase === 84) {   // meters found while visible and kept; the first sample sits on the right
+                root.micMeter = root.find(card, "meter_mic");
+                root.sysMeter = root.find(card, "meter_system");
+                var mb = root.bars(root.micMeter);
+                root.out.first = mb.length === 24 && mb[23] > 2 && mb.slice(0, 23).every(function(h) { return h === 2; });
+                var rising = [];
+                for (var i = 0; i < 29; i++) rising.push([0.1 + i * 0.8 / 28, 0.5]);
+                root.levels(rising);
+            } else if (root.phase === 85) {
+                var m = root.bars(root.micMeter), sy = root.bars(root.sysMeter), d85 = overlay.compactDump();
+                root.out.meters = { shown: !!root.find(card, "compactMeters"), bars: [m.length, sy.length],
+                    micVaries: m.some(function(h) { return h !== m[0]; }),
+                    sysFlat: sy.every(function(h) { return h === sy[0]; }) && sy[0] > 2,
+                    frosted: Math.abs(d85.cardAlpha - 0.55) < 0.01 };
+                // a long answer, so the room under the meters is measured, not the answer's length
+                tc.send("test.cast", { event: { event: "answer.delta", turn: 1, text: " The rollout waits for the review, then the beta opens to the first group of users, and the dashboard tracks errors for a week before the next group joins." } });
+            } else if (root.phase === 86) {   // an answer still has room for two lines under the meters
+                var d86 = overlay.compactDump();
+                root.out.room = !!root.find(card, "compactMeters") && d86.answerRoom / d86.answerLine >= 2;
+                tc.send("test.cast", { event: { event: "state", mic: false } });
+            } else if (root.phase === 87) {
+                var alt = [];
+                for (var j = 0; j < 24; j++) alt.push([0.8, j % 2 ? 0.7 : 0.2]);
+                root.levels(alt);
+            } else if (root.phase === 88) {   // You is flat and dim; Them still moves
+                var mm = root.bars(root.micMeter), ss = root.bars(root.sysMeter);
+                root.out.muted = mm.every(function(h) { return h === 2; }) && root.micMeter.opacity < 1
+                    && ss[23] !== ss[22] && ss[23] > 2 && ss[22] > 2;
+                tc.send("test.cast", { event: { event: "state", mic: true } });
+            } else if (root.phase === 89) {   // Reduce motion: no history, one bar at the current level
+                root.overlayClient(overlay).setSetting("reduce_motion", true);
+                root.levels([[0.6, 0.3]]);
+            } else if (root.phase === 90) {
+                var lb = root.find(root.micMeter, "levelBar"), area = lb ? lb.parent.width : 0;
+                root.out.still = root.micMeter.history.length === 0 && root.sysMeter.history.length === 0
+                    && root.bars(root.micMeter).length === 0 && !!lb && Math.abs(lb.width / area - 0.6) < 0.05;
+                root.overlayClient(overlay).setSetting("reduce_motion", false);
+                root.levels([[0.5, 0.5], [0.4, 0.4]]);
+            } else if (root.phase === 91) {   // a pause right after speech: flat with no further samples
+                root.out.refilled = root.micMeter.history.length === 2;
+                tc.send("test.cast", { event: { event: "state", paused: true } });
+            } else if (root.phase === 92) {
+                root.out.pausedFlat = root.bars(root.micMeter).every(function(h) { return h === 2; })
+                    && root.bars(root.sysMeter).every(function(h) { return h === 2; }) && root.micMeter.history.length === 2;
+                tc.send("test.cast", { event: { event: "state", paused: false } });
+                overlay.setCompact(false);   // full view hides the meters: their history goes
+            } else if (root.phase === 93) {
+                overlay.setCompact(true);
+            } else if (root.phase === 94) {
+                root.out.reopenedClear = !!root.find(card, "compactMeters") && root.micMeter.history.length === 0 && root.sysMeter.history.length === 0;
+                root.levels([[0.5, 0.5]]);
+                tc.send("test.cast", { event: { event: "state", mic: false } });
+                tc.send("test.recording", { on: false });   // stop while muted: both histories still clear
+            } else if (root.phase === 95) {
+                root.out.stopped = !root.find(card, "compactMeters") && root.micMeter.history.length === 0 && root.sysMeter.history.length === 0;
+                overlay.setCompact(false);
+            } else if (root.phase === 96) {
+                root.out.fullAlpha = overlay.compactDump().cardAlpha === 1;
                 console.log("DESKTOP " + JSON.stringify(root.out));
                 Qt.quit();
             }
