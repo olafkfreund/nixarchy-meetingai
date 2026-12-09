@@ -47,6 +47,7 @@ Item {
     property bool notesCanUndo: false     // notes.get can_undo: a regenerate replaced an edit
     property string editingMeeting: ""    // the meeting whose notes are being edited; a draft belongs to it
     property string editOriginal: ""      // the text the edit started from, to tell a changed draft
+    property bool notesSaving: false      // a Save is on its way; the editor waits for its reply
     property string typedError: ""
     property var meetingItems: []     // items.list of the selected meeting
     readonly property var minorItems: meetingItems.filter(function(i) { return i.minor === true; })
@@ -185,20 +186,21 @@ Item {
     function saveEdit() {
         var meeting = root.editingMeeting, text = notesEditor.text;
         root.error = "";
+        root.notesSaving = true;
         root.client.send("notes.edit", { meeting: meeting, text: text }, function(r) {
-            if (r.ok) { if (root.editingMeeting === meeting) root.stopEdit(); }
+            root.notesSaving = false;
+            if (r.ok) { if (root.editingMeeting === meeting && notesEditor.text === text) root.stopEdit(); }
             else root.error = String(r.error || "request failed");
         });
     }
-    function restoreNotes(to) {
-        var meeting = root.selectedId;
+    // The meeting is the one shown when the button was pressed, not when a dialog is confirmed.
+    function restoreNotes(to, meeting) {
         root.error = "";
         root.client.send("notes.restore", { meeting: meeting, to: to }, function(r) {
             if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
         });
     }
-    function regenerate(replaceEdits) {
-        var meeting = root.selectedId;
+    function regenerate(replaceEdits, meeting) {
         root.error = "";
         root.client.send("notes.regenerate", replaceEdits ? { meeting: meeting, replace_edits: true } : { meeting: meeting }, function(r) {
             if (!r.ok && root.selectedId === meeting) root.error = String(r.error || "request failed");
@@ -1218,8 +1220,9 @@ Item {
                                 opacity: enabled ? 1 : 0.5
                                 tooltipText: root.notesProcessing ? "Notes are processing" : root.notesCaptureInterrupted ? "Write notes from the saved transcript" : "Write the notes again from the corrected transcript"
                                 onClicked: {
-                                    if (root.notesEdited) root.confirmRequested("Your edits will be replaced. You can undo this afterwards.", "Regenerate", function() { root.regenerate(true); }, null);
-                                    else root.regenerate(false);
+                                    var meeting = root.selectedId;
+                                    if (root.notesEdited) root.confirmRequested("Your edits will be replaced. You can undo this afterwards.", "Regenerate", function() { root.regenerate(true, meeting); }, null);
+                                    else root.regenerate(false, meeting);
                                 }
                             }
                             IconButton {
@@ -1238,7 +1241,7 @@ Item {
                                 text: "Revert to generated"
                                 bordered: true
                                 tooltipText: "Replace your edits with the generated notes"
-                                onClicked: root.confirmRequested("Replace your edits with the generated notes?", "Revert", function() { root.restoreNotes("generated"); }, null)
+                                onClicked: { var meeting = root.selectedId; root.confirmRequested("Replace your edits with the generated notes?", "Revert", function() { root.restoreNotes("generated", meeting); }, null); }
                             }
                             IconButton {
                                 objectName: "undoNotes"
@@ -1247,7 +1250,7 @@ Item {
                                 text: "Undo"
                                 bordered: true
                                 tooltipText: "Bring back your edited notes"
-                                onClicked: root.restoreNotes("edit")
+                                onClicked: root.restoreNotes("edit", root.selectedId)
                             }
                             IconButton {
                                 objectName: "deleteInterrupted"
@@ -1307,12 +1310,13 @@ Item {
                             visible: root.editingMeeting !== "" && root.editingMeeting === root.selectedId
                             width: parent.width
                             Accessible.name: "Edit the notes"
-                            Keys.onEscapePressed: function(e) { root.cancelEdit(); e.accepted = true; }
+                            readOnly: root.notesSaving
+                            Keys.onEscapePressed: function(e) { root.cancelEdit(); if (e) e.accepted = true; }
                         }
                         Row {
                             visible: notesEditor.visible
                             spacing: Style.spacing.xs
-                            IconButton { objectName: "saveNotes"; ts: root.theme.ts; text: "Save"; bordered: true; tooltipText: "Save your edited notes"; onClicked: root.saveEdit() }
+                            IconButton { objectName: "saveNotes"; ts: root.theme.ts; text: root.notesSaving ? "Saving…" : "Save"; bordered: true; enabled: !root.notesSaving; tooltipText: "Save your edited notes"; onClicked: root.saveEdit() }
                             IconButton { objectName: "cancelNotes"; ts: root.theme.ts; text: "Cancel"; bordered: true; tooltipText: "Stop editing"; onClicked: root.cancelEdit() }
                         }
                         component Link: IconButton {   // m:ss that jumps to the line; plain time when there is none

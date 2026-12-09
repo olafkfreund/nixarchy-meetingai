@@ -460,6 +460,9 @@ ShellRoot {
                 root.press(root.find(card, "editNotes"));
                 var ed2 = root.find(card, "notesEditor");
                 if (ed2) ed2.text = ed2.text + "\nOwner fix";
+                if (ed2) { ed2.forceActiveFocus(); ed2.Keys.escapePressed(null); }   // the editor's own Escape binding asks too
+                root.out.escapeAsks = !!root.find(card, "confirmOk");
+                root.press(root.find(card, "confirmCancel"));
                 root.press(root.find(card, "cancelNotes"));
                 root.out.dirtyCancelAsks = !!root.find(card, "confirmOk");
                 root.press(root.find(card, "confirmCancel"));   // decline: the draft stays
@@ -481,7 +484,10 @@ ShellRoot {
                 root.press(root.find(card, "confirmCancel"));   // declined: nothing is sent
             } else if (root.phase === 56) {
                 root.press(root.find(card, "regenerateNotes"));
+                var lib56 = root.libOf(card);
+                if (lib56) lib56.selectedId = "1";   // the selection moves while the dialog is open
                 root.press(root.find(card, "confirmOk"));
+                if (lib56) lib56.selectedId = "3";
             } else if (root.phase === 58) {
                 root.out.undoShown = !!root.find(card, "undoNotes");
                 root.press(root.find(card, "undoNotes"));

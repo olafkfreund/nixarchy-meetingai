@@ -109,6 +109,18 @@ fn reindex_notes(c: &Connection, id: &str, body: &str) -> Result<()> {
 /// `generated`; a fresh edit also drops an older Undo. False when there are no ready notes.
 pub fn edit_recap(c: &Connection, id: &str, text: &str) -> Result<bool> {
     let tx = c.unchecked_transaction()?;
+    // Saving the stored text unchanged changes nothing, so it never drops an Undo.
+    let same: Option<bool> = tx
+        .query_row(
+            "SELECT content=?2 FROM meeting_recaps
+             WHERE meeting_id=?1 AND status='ready' AND trim(content) != ''",
+            params![id, text],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if same == Some(true) {
+        return Ok(true);
+    }
     let changed = tx.execute(
         "UPDATE meeting_recaps SET
            generated = CASE WHEN edited_at IS NULL THEN content ELSE generated END,
@@ -1433,6 +1445,24 @@ mod tests {
         assert_eq!(r.generated.as_deref(), Some("delta generated"));
         assert!(!restore_recap(c, &id, RestoreTo::Edit).unwrap());
         assert_eq!(recap(c, &id).unwrap().unwrap().content, "echo edited");
+    }
+
+    #[test]
+    fn saving_the_regenerated_text_unchanged_keeps_undo() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = edited_meeting(c);
+        edit_recap(c, &id, "bravo edited").unwrap();
+        let cutoff = begin_recap(c, &id).unwrap();
+        finish_recap(c, &id, Ok(("delta generated", &cutoff))).unwrap();
+        assert!(edit_recap(c, &id, "delta generated").unwrap());
+        let r = recap(c, &id).unwrap().unwrap();
+        assert_eq!(
+            (r.replaced_edit.as_deref(), r.edited_at),
+            (Some("bravo edited"), None)
+        );
+        assert!(restore_recap(c, &id, RestoreTo::Edit).unwrap());
+        assert_eq!(recap(c, &id).unwrap().unwrap().content, "bravo edited");
     }
 
     #[test]

@@ -6666,6 +6666,9 @@ impl Daemon {
         if g.artifacts.contains_key(meeting) {
             return Err("The notes are being written; try again when they are ready.".into());
         }
+        if g.deleting_meeting.as_deref() == Some(meeting) {
+            return Err("This meeting is being deleted.".into());
+        }
         if !change(g.db.connection()).map_err(|e| e.to_string())? {
             return Err(nothing.into());
         }
@@ -9502,19 +9505,20 @@ impl Daemon {
                 let meeting = a.meeting;
                 let (job, language) = {
                     let mut g = self.inner.lock();
-                    // Edited notes are replaced only when the owner confirmed it; agents never can (#151).
-                    let edited = meetings::recap(g.db.connection(), &meeting)
-                        .map_err(|e| e.to_string())?
-                        .is_some_and(|r| r.edited_at.is_some());
-                    if edited && (agent || !a.replace_edits) {
-                        return Err("edited_notes: The notes were edited".into());
-                    }
                     if agent
                         && candidates::for_meeting(g.db.connection(), &meeting)
                             .map_err(|e| e.to_string())?
                             .is_some_and(|c| c.local_only)
                     {
                         return Err("This interview is local-only".into());
+                    }
+                    // Edited notes are replaced only when the owner confirmed it; agents never can
+                    // (#151). After the local-only refusal, so it reveals nothing about a private meeting.
+                    let edited = meetings::recap(g.db.connection(), &meeting)
+                        .map_err(|e| e.to_string())?
+                        .is_some_and(|r| r.edited_at.is_some());
+                    if edited && (agent || !a.replace_edits) {
+                        return Err("edited_notes: The notes were edited".into());
                     }
                     if g.deleting_meeting.as_deref() == Some(meeting.as_str()) {
                         return Err("This meeting is being deleted.".into());
@@ -18796,6 +18800,16 @@ cat "$0.json"
         }
         drop(job);
         assert_eq!(notes_text(&d, &m), "bravo edited");
+        // A meeting reserved for deletion takes no change.
+        d.inner.lock().deleting_meeting = Some(m.clone());
+        for (cmd, args) in [
+            ("notes.edit", json!({"meeting": m, "text": "late"})),
+            ("notes.restore", restore.clone()),
+        ] {
+            let err = d.handle(cmd, args, None).await.unwrap_err();
+            assert_eq!(err, "This meeting is being deleted.", "{cmd}");
+        }
+        d.inner.lock().deleting_meeting = None;
         for text in ["   ", &"x".repeat(60_001)] {
             let err = d
                 .handle("notes.edit", json!({"meeting": m, "text": text}), None)
@@ -18808,6 +18822,22 @@ cat "$0.json"
             .await
             .unwrap_err();
         assert_eq!(err, "There is nothing to restore.");
+        // While the meeting records again (resumed), with a valid edit to restore.
+        d.session_restore(&m, false).unwrap();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert_eq!(d.inner.lock().meeting_id.as_deref(), Some(m.as_str()));
+        for (cmd, args) in [
+            ("notes.edit", json!({"meeting": m, "text": "late"})),
+            ("notes.restore", restore.clone()),
+        ] {
+            let err = d.handle(cmd, args, None).await.unwrap_err();
+            assert_eq!(
+                err, "Notes can be edited once the meeting's notes are ready.",
+                "{cmd}"
+            );
+        }
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        assert_eq!(notes_text(&d, &m), "bravo edited");
     }
 
     #[tokio::test]
@@ -18843,6 +18873,12 @@ cat "$0.json"
                 "{origin}"
             );
         }
+        // Regenerate from MCP says local-only, not whether the owner edited it.
+        let err = d
+            .handle("notes.regenerate", json!({"meeting": m}), Some("mcp"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This interview is local-only");
     }
 
     /// The system text and the last user message of a chat request the stub provider got.
