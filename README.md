@@ -204,6 +204,15 @@ agents and the next export all use it. **Revert to generated** brings the genera
 back. **Regenerate** on edited notes asks first, and **Undo** then restores your edit.
 Agents cannot edit notes.
 
+**Transcribe again.** With **Keep meeting audio** on, a meeting's page offers
+**Transcribe again…** while its audio is kept. It runs the speech engine
+chosen in Settings over the whole recording again, then writes the notes and
+items again. The confirmation says what it costs: your transcript edits are
+lost, bookmarks move to the nearest new line, and an online engine receives
+the audio. It is not offered for interviews, or when the audio does not cover
+the whole meeting (recorded partly without keeping). **Delete audio** removes
+the kept audio at once.
+
 **Ask across meetings.** Type a question in the Library's search field and
 press **Ask** (`Enter` still searches). It finds meetings that contain the
 question's words, across all meetings or, with a meeting selected, only its
@@ -1779,6 +1788,16 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
 
 - Audio is transcribed locally and not stored; transcripts, notes and keys are
   kept in an encrypted database in your data directory.
+- **Keep meeting audio** (off by default; Nix `keepAudio`) keeps a meeting's
+  audio for a short time so it can be transcribed again. It is kept
+  encrypted (AES-256-GCM, its own key beside the database key) in the data
+  directory's `audio` folder, about 230 MB per hour of meeting. It is
+  deleted after **Hours to keep meeting audio** (24 by default, 1–168; Nix
+  `audioKeepHours`), counted from the meeting's end. It is also deleted when
+  you delete the meeting, press **Delete audio**, or turn the setting off
+  (which deletes all kept audio, after asking). A local-only interview's
+  audio is never kept, and turning local-only on deletes what was kept. The
+  header shows **Audio kept** while a recording's audio is being kept.
 - Text goes to a cloud provider only when you choose one; local-only
   interviews never do.
 - Agents read only, unless you turn on "Let AI agents change items and speaker

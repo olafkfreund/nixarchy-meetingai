@@ -390,6 +390,7 @@ settings keys stay, ignored.
 - 5: `timeout 1700 nix develop .#shell -c bash shell/tests/smoke.sh` → rc 0 (new lines checks: retranscribeShown, retranscribeWarns, progressShown, doneShown, deleteAudioAsks, audioDeleted, incompleteNote, audioChip, keepAudioOn, keepOffAsks, cancelKeepsOn, confirmTurnsOff)
 - 5 red: the lines smoke with the Transcribe again button hidden → FAIL retranscribeShown, retranscribeWarns, progressShown; without the keep_audio off confirmation → FAIL keepOffAsks, cancelKeepsOn, confirmTurnsOff
 - 5: `lint.sh` → rc 0 at the 14-warning baseline; `keys.sh` → keys ok (150 stops)
+- 6: README.md: Privacy and data (what is kept, how, for how long, when deleted, never for local-only) and After the meeting (Transcribe again, Delete audio); checked by reading
 
 ## Review triage
 
