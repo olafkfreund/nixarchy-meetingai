@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 141
 intent: intent/2026-12-09-141-assistant-out-of-capture.md
 ---
@@ -21,17 +21,25 @@ application's stream) instead of the whole sink. It works with PipeWire's
 Pulse server on p620, and needs no new tools: `parec` and `pactl` already
 come from the host.
 
-- **Two modes, chosen by the watcher on each 2 s poll:**
-  - **Whole sink** (today's behaviour) while no excluded application has a
-    stream on the captured sink.
-  - **Per stream** while one does:
-    - one `parec --monitor-stream=N` per sink input on that sink, except
-      the excluded ones;
-    - their samples are summed into the "them" queue.
-
-  Streams that appear or go away are picked up at the next poll.
-- **Which sink inputs:** the watcher lists them with `pactl list
-  sink-inputs` (the sink, `application.name`, `media.name`, the index).
+- **Per stream whenever the exclusion list is not empty.**
+  - Capture never records the whole sink while exclusion is on. Otherwise
+    a short reply from the assistant that starts and ends between two
+    polls would be recorded whole.
+  - One `parec --monitor-stream=N` runs per sink input on the captured
+    sink, except the excluded ones. Their samples are summed into the
+    "them" queue.
+  - An empty list means whole-sink capture, exactly as today.
+- **Streams are followed by events:**
+  - `pactl subscribe` reports new and removed sink inputs, and the
+    recorder set is updated at once.
+  - The existing 2 s poll re-lists as a backstop, in case an event is
+    missed.
+  - A new call stream can still lose the few hundred milliseconds
+    `parec` takes to start. An excluded stream is never recorded.
+- **Which sink inputs:** `LC_ALL=C pactl -f json list sink-inputs` (the
+  index, the sink, and the `application.name` and `media.name`
+  properties). Unreadable output is an error, distinct from an empty
+  list.
 - **Exclusion rule:** a sink input whose `application.name` matches an
   excluded name, exact and case-insensitive.
 - **The mix:** each per-stream recorder fills its own queue, as the
@@ -46,8 +54,10 @@ come from the host.
     still recognises it as playback, not the owner's voice.
   - The plan checks where `EchoGate` takes its reference and wires it to
     that.
-- **Fallback:** if listing or per-stream recording fails, capture goes back
-  to the whole sink. It logs `event="capture_exclude_failed"` and shows one
+- **Fallback:** if listing fails, or a listed stream's recorder cannot
+  start or dies while its stream is still listed (after one restart),
+  capture goes back to the whole sink. An empty recorder set, such as when
+  only the assistant is playing, is healthy and not a failure. It logs `event="capture_exclude_failed"` and shows one
   notice per recording ("Could not leave out the assistant; recording all
   system audio"), never nothing.
 - **A named `output_device`** gets the same treatment on that sink.
@@ -78,10 +88,12 @@ come from the host.
 
 ## Risks
 
-- **Up to 2 s of a new stream is missed** when it starts after the switch
-  to per-stream mode, because the watcher polls every 2 s. A call's stream
-  normally exists for the whole call. `pactl subscribe` could make this
-  immediate later.
+- **The start of a new stream can be missed** while its `parec` starts,
+  usually well under a second. A call's stream normally exists for the
+  whole call.
+- **The fallback records the assistant.** If per-stream capture fails,
+  the whole sink is recorded, assistant included. The notice says so;
+  recording nothing would lose the call.
 - **Extra processes:** per-stream mode runs one `parec` per playing stream,
   plus the reference monitor. That is usually 2 to 5 small processes.
 - **Mixing clips** if several loud streams play at once. Sum and clamp, as
@@ -92,12 +104,14 @@ come from the host.
 
 - **Rust tests**, with fake `parec` and `pactl` scripts (the existing
   `fake_parec*` patterns, `system_audio.rs:594-690`):
-  - with an excluded stream present, recorders start with
-    `--monitor-stream` for each other stream and never for the excluded
-    one;
+  - with exclusion on, recorders start with `--monitor-stream` for each
+    other stream and never for the excluded one, and the whole-sink
+    monitor is never recorded;
+  - an excluded stream that appears between polls is never recorded (the
+    subscribe event, with polling disabled in the test);
   - samples from two fake streams are summed and clamped;
-  - when the excluded stream goes away, capture returns to the whole
-    sink;
+  - when the excluded stream goes away, the other streams keep their
+    recorders;
   - a failing `pactl list sink-inputs` falls back to the whole sink and
     sends the notice once;
   - an empty setting never lists sink inputs;
