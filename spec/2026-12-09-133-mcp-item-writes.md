@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 133
 intent: intent/2026-12-09-133-mcp-item-writes.md
 ---
@@ -28,6 +28,15 @@ intent: intent/2026-12-09-133-mcp-item-writes.md
   - in the app, Settings lists it with the label "Let AI agents change
     items and speaker names" (`Library.qml` `labelOverrides`).
 
+- **Readable by agents:** `state.get`, which agents may already call,
+  gains `agent_writes: bool`. The skill checks it before filing anything,
+  since agents cannot call `settings.get`.
+- **What the switch covers:** agents' direct edits only, through the three
+  commands below. What the app does to items itself is unchanged, even when
+  an agent starts it through commands agents already have (`record.stop`,
+  `notes.regenerate`): extraction, the end-of-meeting merge and
+  finalizing.
+
 ### Writes for agents (daemon)
 
 Three commands are added to both the `agent` and the `mcp` allowlists in
@@ -52,10 +61,17 @@ For those two origins, every one of them is gated, in this order:
 4. **Interview guard:** if the meeting has a candidate, any text an agent
    writes (an item's text, owner or due) must pass
    `guard::assessment(text, said)`. Otherwise it is refused with
-   `guard::WITHHELD`'s wording.
+   `guard::WITHHELD`'s wording. `said` is that meeting's candidate lines
+   (`candidates::said(c, meeting)`), not the live session's, so a quote is
+   only allowed if the candidate said it in that meeting.
+
+All four checks and the write happen under one daemon lock, so the switch
+or the meeting's privacy cannot change between the check and the write.
 
 The owner's path (no origin) is unchanged, apart from the new `filed`
-field.
+field. Its rule applies to everyone. The text, owner and due limits below
+apply to agents and to the new `items.create`, not to the owner's existing
+`items.update`.
 
 **`items.update`** (agents): `{id, status?, owner?, due?, text?, filed?}`.
 - `status`: `open` or `done`.
@@ -98,6 +114,12 @@ meeting and item ids may be logged; text, names and links never are.
 
   Anything else is refused with "The filed link must be an https:// or
   obsidian:// link." The same rule applies to the owner.
+- **The end-of-meeting merge keeps filing intact** (`recap::reconcile`,
+  `src/ai/recap.rs:218`):
+  - a filed item is never the one deleted;
+  - two items with different filed links are never merged;
+  - a merge fills a blank link from the other item, as it already does for
+    owner and due.
 - **Shown:**
   - In the Library's item rows and the live items panel, a filed item gets
     a small **Filed ↗** button, with the link as its tooltip. It opens with
@@ -144,6 +166,9 @@ A short "Filing items" section:
 - **An agent with the switch on can change item text and owners** in every
   shareable meeting. The switch is off by default, the log records each
   write, and local-only interviews stay closed.
+- **Agents already trigger app-side item changes** (`record.stop`,
+  `notes.regenerate`). The switch does not change those. The merge rule
+  above keeps filed items from being lost.
 - **Prompt injection through meeting text** could ask an agent to write. The
   agent still needs the owner's switch, and the guard and field rules
   limit what it can write.
