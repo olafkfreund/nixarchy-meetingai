@@ -54,6 +54,7 @@ Item {
     signal notesUpdated(var meeting)
     signal notesTyped(var meeting)   // notes.typed.changed (#128)
     signal recipesChanged()          // recipes.changed (#129)
+    signal levels(real mic, real system)   // every levels sample, repeats included, for the compact meters (#159)
     signal briefReady(var start, string key)   // brief.ready (#130): a calendar meeting is about to start
     signal notesReady(var meeting, var local)   // a meeting's end-of-meeting notes saved; local may be undefined
     // Copy buttons and the notes-ready notification write the clipboard only here.
@@ -375,7 +376,7 @@ Item {
             if (ev.recording === false) { root.micLevel = 0; root.systemLevel = 0; }
             if (root.pendingJump && root.currentMeeting === root.pendingJump.meeting) { var jump = root.pendingJump.id; root.pendingJump = null; root.openLine(jump); }
             break;
-        case "levels": root.micLevel = Number(ev.mic) || 0; root.systemLevel = Number(ev.system) || 0; break;
+        case "levels": root.micLevel = Number(ev.mic) || 0; root.systemLevel = Number(ev.system) || 0; root.levels(root.micLevel, root.systemLevel); break;
         case "transcript.partial": root.pushLine(ev, true); break;
         case "transcript.final": root.pushLine(ev, false); break;
         case "transcript.relabel":

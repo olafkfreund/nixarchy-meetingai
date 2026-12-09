@@ -303,6 +303,11 @@ want.update({
     "briefOneOff": True, "briefNoHistory": True, "briefStale": True, "recordingClosesBrief": True, "noBriefWhileRecording": True,
     "summonedBrief": ['{"view":"brief","key":"k1"}'],
 })
+# #159: the compact meters and the frosted card.
+want.update({
+    "first": True, "meters": {"shown": True, "bars": [24, 24], "micVaries": True, "sysFlat": True, "frosted": True}, "room": True,
+    "muted": True, "still": True, "refilled": True, "stopped": True, "fullAlpha": True,
+})
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:
     bad.append(f"the compact key must summon with compact:true each time: {d.get('summonedAll')}")
