@@ -272,6 +272,8 @@ database, ignored.
 - 2 red: `cargo test --lib -- a_failed_listing` without the fallback → FAILED
 - 3: `timeout 900 nix develop -c cargo test --lib -- system_audio listen echo` → 56 passed (the reference recorder takes the whole sink and never enters the mix; with the reference the gate zeroes at least 24 of 30 assistant frames on the mic while the emitted system channel stays the mix sample for sample, flush included; without it, 0 frames; the reference is cleared on a swap and on a pause; no reference recorder with the gate off)
 - 3: `timeout 1800 nix develop -c cargo test` → lib 766 passed, all integration suites ok; clippy clean
+- 4: README.md "Privacy and data" read after the edit; `nix build .#checks.x86_64-linux.docs-match` → rc 0
+- 1–4: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (including the Settings label); `lint.sh` → rc 0, 14 warnings (baseline 14); `keys.sh` → keys ok
 
 - 1: `timeout 900 nix develop -c cargo test --lib -- settings capture_exclude mcp_may_send` → 34 passed (default Nixi, an empty value survives, mixed-case list split and lower-cased, Nix bounded text, settings.set from mcp refused)
 - 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0
