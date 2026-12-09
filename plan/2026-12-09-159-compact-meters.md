@@ -237,10 +237,15 @@ or settings are written, so nothing needs cleaning up.
 
 ## Deviations
 
-- Step 1: the harness phases run 83–93, not 83–92. Phase 91 adds a
-  `refilled` check (the history refills after Reduce motion turns off)
-  before the muted stop, and phase 93 reads `fullAlpha` after the switch
-  to full.
+- Step 1: the harness phases run 83–96, not 83–92. Phase 91 adds a
+  `refilled` check (the history refills after Reduce motion turns off).
+  Phases 91–94 were added after the diff review (see Review triage):
+  `pausedFlat` (a pause right after speech) and `reopenedClear` (compact,
+  then full, then compact again). Then the muted stop, and `fullAlpha` in
+  phase 96.
+- Step 1, after the diff review: an off meter (muted, paused) draws every
+  bar at the floor at once, instead of waiting for zero samples. A pause
+  sends no samples. A hidden meter also clears its history.
 - Step 1: phase 85 casts a long `answer.delta` instead of reusing the
   existing short answer. The fake's answer is one line, so `answerRoom`
   measured the answer's length rather than the room under the meters.
@@ -257,6 +262,10 @@ or settings are written, so nothing needs cleaning up.
 - 1: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0, 14 warnings, the same count as before this change
 - 1: `nix develop .#shell -c bash shell/tests/keys.sh` → keys ok (150 stops, 20 named items)
 - 1 red: `smoke.sh with HEAD's Client.qml and Overlay.qml and no LevelMeter.qml` → FAIL (desktop): TypeError: Cannot read property 'history' of null
+- 1: d1b9b02
+- 1: `nix develop .#shell -c bash shell/tests/smoke.sh` after d1b9b02 → smoke ok (pausedFlat, reopenedClear also as wanted)
+- 1: `nix develop .#shell -c bash shell/tests/lint.sh` after d1b9b02 → rc 0, 14 warnings, unchanged
+- 1 red: `smoke.sh with 19a34c7's LevelMeter.qml` → FAIL (desktop): pausedFlat: want True, got False; reopenedClear: want True, got False
 - 2: c08cbc1
 - 2: `README.md` → the Compact view paragraph describes the see-through card, the You and Them meters, muted or paused, and Reduce motion
 
@@ -268,3 +277,6 @@ or settings are written, so nothing needs cleaning up.
 - codex r1 F3 [blocker] reduced motion still accumulates history; hidden meters process samples => fixed (plan draft: no history while still, hidden or stopped; cleared when still turns on; phase 90 checks the empty history and the bar width)
 - codex r1 F4 [blocker] meter row width circular; unqualified width; no rendering rule for an empty history => fixed (plan draft: row width from compactView, barArea, right-aligned samples with a floor; phase 84 checks bar23)
 - codex r1 F5 [blocker] checks could pass with a frozen Them meter or no answer room => fixed (plan draft: alternating system levels while muted, answerRoom/answerLine >= 2 with meters visible)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 pausing after speech leaves the meters frozen at their last heights, since a pause sends no samples => fixed (d1b9b02)
+- codex-diff r1 F2 leaving compact keeps the history, so returning shows a stale waveform => fixed (d1b9b02)
