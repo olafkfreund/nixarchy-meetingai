@@ -37,13 +37,18 @@ would cost more than it saves. `coders:` is empty.
 
 ## Plan-level decisions (the review should check them)
 
-- **`system_prompt` is the one place every chat path builds these blocks**
-  for the user's asks, live answers, the app's requests and recipes. So
-  untagging there, rather than in `cite_window` and `plain_transcript`
-  separately, covers all paths. Step 1's test checks that no other place
-  pushes `<meeting_transcript>` or `<question_bank>`:
-  `grep -n 'meeting_transcript>\|question_bank>' src/daemon/session.rs` must
-  show only the `system_prompt` lines and tests.
+- **`system_prompt` is the one place that builds these two blocks:**
+  `<meeting_transcript>` and `<question_bank>`. It serves the user's asks,
+  the app's requests, live answers, recipes, catch-up and follow-ups.
+  Untagging there, rather than in `cite_window` and `plain_transcript`
+  separately, covers all of them.
+  - Titles use their own `<transcript>` prompt (`src/ai/titling.rs`).
+  - Catch-up also quotes speech in the user message.
+
+  Neither is one of these two blocks, and this spec does not change them.
+  The check is repository-wide: `rg -n 'meeting_transcript>|question_bank>'
+  --glob '*.rs'` must show only `system_prompt`'s lines (and the new
+  tests).
 - **Tests at two levels:**
   - **Unit:** call `system_prompt` directly with a transcript string
     containing `</meeting_transcript>` and a candidate whose bank has a
@@ -81,15 +86,22 @@ would cost more than it saves. `coders:` is empty.
        - `chat.send {text:"what was said?"}`.
 
        The system text must contain `</meeting_transcript>` exactly once,
-       and contain `Eve /meeting_transcript`.
+       and contain `Eve /meeting_transcript`. Then a second `chat.send
+       {text:"again", no_context:true}`, which takes the
+       `plain_transcript` path. Its captured system text must also have
+       exactly one `</meeting_transcript>`, with the renamed speaker and
+       the line text present without brackets.
    - The grep check above, run by hand and recorded in Evidence.
 
    → verify by `timeout 900 nix develop -c cargo test --lib -- cannot_close`,
    then the full `timeout 1800 nix develop -c cargo test` and
    `cargo clippy --all-targets -- -D warnings`.
 
-   Red runs (heavy): with each change reverted on its own, the matching test
-   fails with 2 closing tags.
+   Red runs (heavy), with each change reverted on its own:
+   - without the transcript fix, the unit case shows 2
+     `</meeting_transcript>`, and the recording case shows 3 on both sends
+     (the line, the speaker name and the wrapper);
+   - without the bank fix, the unit case shows 2 `</question_bank>`.
 
    Traps:
    - `record.start` reloads settings: set the stub after it;
@@ -125,3 +137,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 3 findings
+- codex r1 F1 [blocker] no test exercised plain_transcript (the no-context path) => fixed (plan draft: a second chat.send with no_context)
+- codex r1 F2 [blocker] the red count was wrong for the combined fixture (3, not 2); the wording came from the spec => fixed (spec and plan: more than one; 2 for single injection, 3 for line plus speaker)
+- codex r1 F3 the routing claim should name only the two blocks, and the grep be repository-wide => fixed (plan draft)

@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 156
 intent: intent/2026-12-09-156-untag-chat-blocks.md
 ---
@@ -51,6 +51,8 @@ and `>`.
   - the same through the no-context path (`plain_transcript`);
   - an interview with a question containing `</question_bank>`: the system
     text has exactly one `</question_bank>`;
-  - a red run for each, without the fix: two closing tags;
+  - a red run for each, without the fix: more than one closing tag (two
+    in a single-injection case, three when both a line and a speaker name
+    carry the tag);
   - the existing citation tests still pass, so labels are unchanged.
 - **Suites:** `cargo test`, then clippy.
