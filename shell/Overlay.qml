@@ -239,7 +239,7 @@ Item {
             anchors: [win.anchors.top, win.anchors.left, win.anchors.bottom, win.anchors.right], fullAnchors: win.anchors.bottom && win.anchors.right, winSize: [win.width, win.height], margins: [win.margins.left, win.margins.top],
             screen: [root.winW, root.winH], geom: root.geom, noFocus: win.WlrLayershell.keyboardFocus === WlrKeyboardFocus.None,
             maskIsCard: win.mask.item === card, scrim: win.contentItem.children.some(function(c) { return c.objectName === "scrim" && c.visible; }),
-            answerRoom: compactNow.answerRoom, answerLine: metrics.nowBody,
+            answerRoom: compactNow.answerRoom, answerLine: metrics.nowBody, cardAlpha: card.color.a,
             compactKeys: keys.map(function(k) { return Number(st["compact_" + k]); }), overlayKeys: keys.map(function(k) { return Number(st["overlay_" + k]); })
         };
     }
@@ -382,7 +382,7 @@ Item {
             width: root.geom.w
             height: root.geom.h
             radius: metrics.radius
-            color: root.solid
+            color: root.compact ? Qt.alpha(root.solid, 0.55) : root.solid   // compact is frosted (#159); blur is layerRules.blur
             borderSpec: Border.localOrSurfaceSpec("popups", "border", Commons.Color.popups.border, Commons.Color.popups.border, Style.normalBorderWidth)
             focus: true
             // Escape closes one thing: a dialog or list (they take it themselves), the preview, the Library's narrow notes view, the Library, the Last time drawer, then the overlay
@@ -434,6 +434,16 @@ Item {
                         IconButton { objectName: "compactClose"; ts: metrics.ts; iconText: String.fromCodePoint(0xf0156); tooltipText: "Close"; onClicked: root.close() }
                     }
                 }
+                Row {   // live audio for each side while recording (#159)
+                    id: compactMeters
+                    objectName: "compactMeters"
+                    visible: backend.recording
+                    width: compactView.width
+                    height: metrics.caption * 1.4
+                    spacing: Style.spacing.sm
+                    LevelMeter { daemon: backend; theme: metrics; side: "mic"; width: (compactMeters.width - compactMeters.spacing) / 2; height: compactMeters.height }
+                    LevelMeter { daemon: backend; theme: metrics; side: "system"; width: (compactMeters.width - compactMeters.spacing) / 2; height: compactMeters.height }
+                }
                 NowCard {
                     id: compactNow
                     objectName: "compactNow"
@@ -445,7 +455,7 @@ Item {
                     collapsible: false
                     visible: backend.now.turn >= 0 || backend.answering || backend.now.body !== "" || !!backend.now.error
                     width: parent.width
-                    height: parent.height - compactHeader.height - parent.spacing
+                    height: parent.height - compactHeader.height - parent.spacing - (compactMeters.visible ? compactMeters.height + compactView.spacing : 0)
                 }
                 UiText {
                     objectName: "compactEmpty"

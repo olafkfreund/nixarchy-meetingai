@@ -146,7 +146,10 @@ While recording, the screen does not blank or lock for idle.
 header or `Ctrl+.` shrinks the overlay to the latest question and its
 answer (with Copy), top right, next to the call window. It takes no
 keyboard focus, so typing stays in the call, and clicks beside it reach the
-call. Drag its top bar to move it (double-click resets it); it keeps its
+call. The card is see-through (turn on `layerRules.blur` to blur what is
+behind it), and while recording it shows two moving meters, **You** and
+**Them**; a muted or paused side goes flat and grey, and with Reduce
+motion each meter shows only the current level. Drag its top bar to move it (double-click resets it); it keeps its
 own size and place, and the overlay reopens in the view you used last.
 **Full view** (or the same key) goes back. Past meetings, a meeting from
 Notes ready and Settings always open the full view.
