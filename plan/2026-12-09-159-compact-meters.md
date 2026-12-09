@@ -237,9 +237,28 @@ or settings are written, so nothing needs cleaning up.
 
 ## Deviations
 
-None yet.
+- Step 1: the harness phases run 83–93, not 83–92. Phase 91 adds a
+  `refilled` check (the history refills after Reduce motion turns off)
+  before the muted stop, and phase 93 reads `fullAlpha` after the switch
+  to full.
+- Step 1: phase 85 casts a long `answer.delta` instead of reusing the
+  existing short answer. The fake's answer is one line, so `answerRoom`
+  measured the answer's length rather than the room under the meters.
+  With the long answer, the default compact card has 4.3 lines of room
+  with the meters showing.
+- Step 1: an off meter is also tinted grey (`popups.text` at alpha 0.35),
+  besides `opacity: theme.dim`. The spec asks for flat grey bars, and the
+  theme's `dim` is 0.9, which alone barely changes the colour.
 
 ## Evidence
+
+- 1: 19a34c7
+- 1: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (desktop: first, meters, room, muted, still, refilled, stopped, fullAlpha all as wanted)
+- 1: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0, 14 warnings, the same count as before this change
+- 1: `nix develop .#shell -c bash shell/tests/keys.sh` → keys ok (150 stops, 20 named items)
+- 1 red: `smoke.sh with HEAD's Client.qml and Overlay.qml and no LevelMeter.qml` → FAIL (desktop): TypeError: Cannot read property 'history' of null
+- 2: c08cbc1
+- 2: `README.md` → the Compact view paragraph describes the see-through card, the You and Them meters, muted or paused, and Reduce motion
 
 ## Review triage
 
