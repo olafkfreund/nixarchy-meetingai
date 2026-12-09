@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 162
 intent: intent/2026-12-09-162-close-and-pickers.md
 ---
