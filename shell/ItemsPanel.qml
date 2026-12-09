@@ -16,10 +16,13 @@ Rectangle {
     required property bool iv
     required property bool lastOpen
     required property var lastTime   // last_time.get reply for the current series, or null
+    property var brief: null         // the pre-meeting brief (#130): brief.get's reply, {} while it loads, or null
+    readonly property bool briefing: root.brief !== null
 
     signal lastOpenToggled()
     signal prepareRequested()   // the empty question bank: open the Candidate tab
     signal itemsChanged()   // an earlier item was marked done: reload last_time
+    signal briefClosed()
 
     readonly property real iconPx: root.theme.title
     readonly property string iDown: String.fromCodePoint(0xf0140)
@@ -30,7 +33,7 @@ Rectangle {
     readonly property string iDecision: String.fromCodePoint(0xf023b)
     readonly property string iQuestion: String.fromCodePoint(0xf02d7)
     readonly property var kinds: [{ kind: "action", title: "Actions", glyph: root.iAction }, { kind: "decision", title: "Decisions", glyph: root.iDecision }, { kind: "question", title: "Questions", glyph: root.iQuestion }]
-    readonly property real want: (root.iv ? qbank : icol).implicitHeight + root.theme.padY * 2
+    readonly property real want: (root.iv && !root.briefing ? qbank : icol).implicitHeight + root.theme.padY * 2
 
     radius: root.theme.radius
     color: Qt.alpha(Commons.Color.accent, 0.12)
@@ -39,28 +42,45 @@ Rectangle {
         x: root.theme.padX; y: root.theme.padY
         width: parent.width - root.theme.padX * 2
         height: parent.height - root.theme.padY * 2
-        contentHeight: (root.iv ? qbank : icol).implicitHeight
+        contentHeight: (root.iv && !root.briefing ? qbank : icol).implicitHeight
         clip: true
         QuestionBankPanel {
             id: qbank
             theme: root.theme
             daemon: root.daemon
             onPrepareRequested: root.prepareRequested()
-            visible: root.iv
+            visible: root.iv && !root.briefing
             width: parent.width
         }
         Column {
             id: icol
-            visible: !root.iv
+            visible: !root.iv || root.briefing
             width: parent.width
             spacing: Style.space(8)
+            Column {   // the pre-meeting brief (#130): who and when, above the Last time drawer
+                objectName: "briefHeader"
+                visible: root.briefing
+                width: parent.width
+                spacing: Style.space(4)
+                readonly property var ev: root.brief && root.brief.event ? root.brief.event : null
+                Row {
+                    width: parent.width
+                    spacing: Style.spacing.md
+                    UiText { objectName: "briefTitle"; width: parent.width - briefClose.width - Style.spacing.md; anchors.verticalCenter: parent.verticalCenter; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: !root.brief || root.brief.event === undefined ? "Loading the brief\u2026" : parent.parent.ev ? String(parent.parent.ev.title) + " \u00b7 " + root.daemon.fmtClock(parent.parent.ev.start) : "This meeting has changed"; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption; font.bold: true }
+                    IconButton { id: briefClose; objectName: "briefClose"; ts: root.theme.ts; iconText: root.iClose; tooltipText: "Close the brief"; Accessible.name: "Close the brief"; onClicked: root.briefClosed() }
+                }
+                UiText { objectName: "briefWith"; visible: !!parent.ev; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: parent.ev ? (parent.ev.attendees && parent.ev.attendees.length > 0 ? "With: " + parent.ev.attendees.join(", ") : "No attendees listed") : ""; color: Commons.Color.popups.text; font.pixelSize: root.theme.body }
+                UiText { objectName: "briefNoEarlier"; visible: !!parent.ev && !(root.lastTime && root.lastTime.meeting); width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "No earlier meeting in this series"; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.body }
+            }
             Row {
+                visible: !root.briefing
                 spacing: Style.spacing.md
                 UiText { anchors.verticalCenter: parent.verticalCenter; textFormat: Text.PlainText; text: "Items"; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption; font.bold: true; }
                 IconButton { ts: root.theme.ts; visible: root.lastTime && root.lastTime.meeting; iconText: root.lastOpen ? root.iDown : root.iRight; text: "Last time"; tooltipText: "Recap and open items of the previous meeting in this series"; onClicked: root.lastOpenToggled() }
             }
             Column {   // Last time drawer
-                visible: root.lastOpen && root.lastTime !== null
+                objectName: "lastDrawer"
+                visible: root.briefing ? !!root.lastTime && !!root.lastTime.meeting : root.lastOpen && root.lastTime !== null
                 width: parent.width
                 spacing: Style.space(4)
                 UiText { width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.lastTime ? String(root.lastTime.title || "") + " · " + String(root.lastTime.started_at || "") : ""; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption; font.bold: true }
@@ -72,7 +92,7 @@ Rectangle {
             }
             Rectangle {   // Earlier task?
                 id: callout
-                visible: root.daemon.earlierItem !== null
+                visible: root.daemon.earlierItem !== null && !root.briefing
                 width: parent.width
                 height: ccol.implicitHeight + root.theme.padY * 2
                 radius: root.theme.radius
@@ -98,7 +118,7 @@ Rectangle {
                 }
             }
             UiText {
-                visible: root.daemon.items.length === 0
+                visible: root.daemon.items.length === 0 && !root.briefing
                 textFormat: Text.PlainText
                 text: "Nothing captured yet"
                 color: Commons.Color.popups.text
@@ -114,7 +134,7 @@ Rectangle {
                     readonly property var rows: root.daemon.items.filter(function(i) { return i.kind === grp.modelData.kind && !i.minor; })
                     readonly property var minorRows: root.daemon.items.filter(function(i) { return i.kind === grp.modelData.kind && i.minor === true; })
                     property bool minorOpen: false
-                    visible: rows.length + minorRows.length > 0
+                    visible: rows.length + minorRows.length > 0 && !root.briefing
                     width: icol.width
                     spacing: Style.space(4)
                     UiText { textFormat: Text.PlainText; text: grp.modelData.title; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption; font.bold: true }

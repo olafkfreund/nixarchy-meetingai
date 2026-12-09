@@ -96,6 +96,18 @@ service is not running, no provider is ready, speech-to-text is down), a
 
 What to press during a call is in [During a meeting](#during-a-meeting); what you get afterwards is in [After the meeting](#after-the-meeting).
 
+## Before a meeting
+
+With the calendar on (`settings.calendarEnabled`), a meeting with a Meet,
+Teams or Zoom link gets a notification about 5 minutes before it starts:
+"A meeting starts at 10:00", with **Open brief**. The notification names no
+one and no title, since it can show on a shared screen. The brief shows the
+meeting's title, time and who is invited. For a recurring meeting in a
+series, it also shows the last meeting's notes and the open action items
+(a local-only meeting shows its items but not its notes). Nothing is sent
+to a provider. Set how early with `settings.briefMinutes` (0 to 10; 0 turns
+it off). Starting to record closes the brief.
+
 ## During a meeting
 
 These are the module's default keys; the overlay controls work too.
@@ -1086,6 +1098,27 @@ Which utterances get an automatic answer\.
 
 *Type:*
 null or one of “off”, “questions”, “pauses”
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
+## programs\.nixarchy-meetingai\.settings\.briefMinutes
+
+
+
+Minutes before a calendar meeting with a call link that a brief is offered (default 5; 0 turns it off)\.
+
+
+
+*Type:*
+null or integer between 0 and 10 (both inclusive)
 
 
 

@@ -272,7 +272,7 @@ python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon
 fake=$!
 sleep 0.5
 : > "$work/notify.args"
-timeout 40 quickshell -p "$work/cfg" > "$work/desktop.out" 2> "$work/desktop.err" || true
+timeout 50 quickshell -p "$work/cfg" > "$work/desktop.out" 2> "$work/desktop.err" || true
 kill "$fake" 2>/dev/null || true
 rm -f "$work/notify.action"; unset NOTIFY_ACTION_FILE   # later scenarios: every notification is dismissed again
 if grep -aE "$qml_bad" "$work/desktop.err" "$work/desktop.out"; then echo "FAIL (desktop): QML errors above" >&2; exit 1; fi
@@ -296,6 +296,12 @@ want.update({
     "compactSurface": {"anchors": [True, True, False, False], "sizeIsCard": True, "margins": True, "screen": True, "noFocus": True, "maskIsCard": True, "scrim": False, "topRight": True},
     "toggleFull": {"compact": False, "anchors": [True, True, True, True], "fillsScreen": True, "focus": True, "scrim": True, "button": True},
     "toggleBack": True, "answerKeeps": True, "meetingFull": True, "pickerFull": True,
+})
+# #130: the pre-meeting brief, from its notification, in every mode, its variants and what clears it.
+want.update({
+    "briefSeries": True, "briefInterviewer": True, "briefTeam": True, "briefClosed": True, "lateReplyIgnored": True,
+    "briefOneOff": True, "briefNoHistory": True, "briefStale": True, "recordingClosesBrief": True, "noBriefWhileRecording": True,
+    "summonedBrief": ['{"view":"brief","key":"k1"}'],
 })
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if d.get("summonedAll", [])[-3:] != ['{"compact":true}'] * 3:
@@ -343,6 +349,14 @@ expect = [
     both + ["Notes ready: Fake standup"],        # Open, Library already open
     app + ["-A", "keep=Keep recording", "nixarchy-meetingai", "Keep test"],
 ]
+import re
+brief_calls = calls[len(expect):]
+calls = calls[:len(expect)]
+brief_args = app + ["-A", "brief=Open brief", "-A", "no=Not now", "nixarchy-meetingai"]
+if len(brief_calls) != 2 or any(c[:-1] != brief_args or not re.fullmatch(r"A meeting starts at \d\d:\d\d", c[-1]) for c in brief_calls):
+    bad.append(f"brief notifications: the time only, with Open brief: {brief_calls}")
+if any(n in a for c in brief_calls for a in c for n in ("Weekly sync", "Dev One", "Intro call")):
+    bad.append("a title or a name reached a brief notification")
 if calls != expect:
     bad.append("notify-send calls:\n  want " + "\n       ".join(map(repr, expect)) + "\n  got  " + "\n       ".join(map(repr, calls)))
 if any("Invented recap body" in a for c in calls for a in c):
@@ -353,6 +367,9 @@ if summaries != ['payload notes.summary {"meeting": "1"}'] * 2:
     bad.append(f"notes.summary requests: {summaries}")
 if not any(l.startswith("record.keep gen=42") for l in log):
     bad.append("the keep offer did not route to record.keep")
+asked = [l for l in log if l.startswith("payload brief.get ")]
+if asked != [f'payload brief.get {{"key": "{k}"}}' for k in ("k1", "k1", "k2", "k3", "k4")]:
+    bad.append(f"brief.get requests: {asked}")
 if bad:
     for b in bad:
         print("FAIL (desktop):", b, file=sys.stderr)

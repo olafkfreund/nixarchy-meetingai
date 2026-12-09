@@ -148,6 +148,8 @@ Item {
             root.calledKey = 0;   // kept: the end of this call needs no "still recording" offer
         } else if (what === "chipstop") {
             if (client.recording && root.recId() === meeting) client.send("record.stop", { reason: "inactivity_chip" });
+        } else if (what === "brief") {   // `meeting` holds the brief's key; never over a recording
+            if (!client.recording && root.shell) root.shell.summon("nixarchy.meetingai", JSON.stringify({ view: "brief", key: meeting }));
         } else if (what === "open") {
             if (root.shell) root.shell.summon("nixarchy.meetingai", JSON.stringify({ meeting: meeting }));
         } else if (what === "copy") {
@@ -164,6 +166,12 @@ Item {
                 Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", e]);
             });
         }
+    }
+
+    // A calendar meeting is about to start (#130): the time only, never its title or names, since a
+    // notification can show on a shared screen. The key ties Open brief to this event.
+    function offerBrief(start, key) {
+        notifier.createObject(root, { command: ["notify-send", "-a", "nixarchy-meetingai", "-A", "brief=Open brief", "-A", "no=Not now", "nixarchy-meetingai", "A meeting starts at " + client.fmtClock(start)], running: true, actions: ["brief"], meeting: key });
     }
 
     // The title only, never notes text; Copy summary only when the daemon said the meeting is not local-only.
@@ -219,6 +227,7 @@ Item {
     Connections {
         target: client
         function onMeetingDiscardable(meeting) { root.offerDiscard(meeting); }
+        function onBriefReady(start, key) { root.offerBrief(start, key); }
         function onSettingsReadyChanged() {
             if (client.settingsReady && root.waiting) root.react();
         }
