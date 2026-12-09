@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 141
 intent: intent/2026-12-09-141-assistant-out-of-capture.md
 ---
