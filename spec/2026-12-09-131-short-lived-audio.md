@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 131
 intent: intent/2026-12-09-131-short-lived-audio.md
 ---
