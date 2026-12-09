@@ -183,8 +183,10 @@ impl AudioStore {
             file.read_to_end(&mut bytes)?;
             let (offset, plain) = self.open_sealed(&bytes)?;
             let samples = plain
-                .chunks_exact(2)
-                .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
                 .collect();
             Ok(Chunk { offset, samples })
         }))
