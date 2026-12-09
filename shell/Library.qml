@@ -22,7 +22,7 @@ Item {
     readonly property var profiles: client.profiles
     property string selName: ""   // the profile being edited
     property var providers: []
-    readonly property var labelOverrides: ({ "mcp_allow_record": "Let AI agents start recording", "mcp_allow_write": "Let AI agents change items and speaker names", "capture_exclude_apps": "Leave out these apps' audio" })   // the daemon derives labels from keys
+    readonly property var labelOverrides: ({ "mcp_allow_record": "Let AI agents start recording", "mcp_allow_write": "Let AI agents change items and speaker names", "gmail_drafts": "Offer to save follow-up emails as Gmail drafts", "capture_exclude_apps": "Leave out these apps' audio" })   // the daemon derives labels from keys
     property var found: []        // settings.search results: { key, label, value }
     property string promptMode: "general"
     property string notes: ""
@@ -2090,7 +2090,9 @@ Item {
                     Layout.alignment: Qt.AlignVCenter
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
+                    // #154: an on switch that cannot work yet says why.
                     text: root.client.lockedLabel(srow.modelData.key, root.labelOverrides[srow.modelData.key] || srow.modelData.label || srow.modelData.key)
+                        + (srow.modelData.key === "gmail_drafts" && srow.modelData.value === true && root.client.state.gmail_drafts_ready !== true ? " — gog is not installed or not signed in" : "")
                     color: Commons.Color.popups.text
                     font.pixelSize: root.theme.body
                 }

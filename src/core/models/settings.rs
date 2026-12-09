@@ -231,6 +231,8 @@ pub struct Settings {
     pub brief_minutes: u32,
     /// Name sessions from the calendar (read-only, through `gog`).
     pub calendar_enabled: bool,
+    /// Offer to save a follow-up email recipe answer as a Gmail draft through `gog` (#154).
+    pub gmail_drafts: bool,
     pub chat_model: String,
     /// Provider and model for automatic live answers.
     pub live_provider: String,
@@ -293,6 +295,7 @@ impl Default for Settings {
             catch_up_minutes: 5,
             brief_minutes: 5,
             calendar_enabled: false,
+            gmail_drafts: false,
             chat_model: "sonnet".into(),
             live_provider: "claude-sub".into(),
             live_model: "haiku".into(),
@@ -327,6 +330,7 @@ mod keys {
     pub const CATCH_UP_MINUTES: &str = "catch_up_minutes";
     pub const BRIEF_MINUTES: &str = "brief_minutes";
     pub const CALENDAR_ENABLED: &str = "calendar_enabled";
+    pub const GMAIL_DRAFTS: &str = "gmail_drafts";
     pub const CHAT_MODEL: &str = "chat_model";
     pub const MEETING_MODE: &str = "meeting_mode";
     pub const TEXT_SCALE: &str = "text_scale";
@@ -449,6 +453,7 @@ impl Settings {
                 .clamp(1, 60),
             brief_minutes: number(keys::BRIEF_MINUTES, defaults.brief_minutes).min(10),
             calendar_enabled: flag(keys::CALENDAR_ENABLED, defaults.calendar_enabled),
+            gmail_drafts: flag(keys::GMAIL_DRAFTS, defaults.gmail_drafts),
             chat_model: text(keys::CHAT_MODEL, &defaults.chat_model),
             live_provider: text("live_provider", &defaults.live_provider),
             live_model: text("live_model", &defaults.live_model),
@@ -473,7 +478,7 @@ impl Settings {
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 49] {
+    fn pairs(&self) -> [(&'static str, String); 50] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -538,6 +543,7 @@ impl Settings {
             ),
             (keys::BRIEF_MINUTES, self.brief_minutes.min(10).to_string()),
             (keys::CALENDAR_ENABLED, self.calendar_enabled.to_string()),
+            (keys::GMAIL_DRAFTS, self.gmail_drafts.to_string()),
             (keys::CHAT_MODEL, self.chat_model.clone()),
             ("live_provider", self.live_provider.clone()),
             ("live_model", self.live_model.clone()),
@@ -711,6 +717,7 @@ mod tests {
             catch_up_minutes: 12,
             brief_minutes: 7,
             calendar_enabled: true,
+            gmail_drafts: true,
             chat_model: "opus".into(),
             live_provider: "agy-sub".into(),
             live_model: "flash".into(),
@@ -782,6 +789,14 @@ mod tests {
             Settings::load(&database).unwrap().capture_exclude(),
             ["nixi", "spotify", "firefox"]
         );
+    }
+
+    #[test]
+    fn gmail_drafts_defaults_off_and_loads() {
+        let database = database();
+        assert!(!Settings::load(&database).unwrap().gmail_drafts);
+        Settings::set(&database, "gmail_drafts", "true").unwrap();
+        assert!(Settings::load(&database).unwrap().gmail_drafts);
     }
 
     #[test]

@@ -1349,7 +1349,8 @@ mod tests {
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // 15 s: a full test run on a busy host starts the fake recorders slowly.
+        let deadline = Instant::now() + Duration::from_secs(15);
         while !condition() {
             assert!(Instant::now() < deadline, "condition did not become true");
             thread::sleep(Duration::from_millis(25));

@@ -54,6 +54,7 @@ fn valid(key: &str, value: &str) -> bool {
             "smart_follow_ups"
             | "auto_record_on_call"
             | "calendar_enabled"
+            | "gmail_drafts"
             | "reduce_motion"
             | "echo_gate"
             | "mcp_allow_record"
@@ -192,6 +193,12 @@ mod tests {
         assert!(valid("capture_exclude_apps", "Nixi, Spotify"));
         assert!(valid("capture_exclude_apps", ""));
         assert!(!valid("capture_exclude_apps", &"a".repeat(501)));
+    }
+
+    #[test]
+    fn gmail_drafts_is_a_bool() {
+        assert!(valid("gmail_drafts", "true"));
+        assert!(!valid("gmail_drafts", "1"));
     }
 
     #[test]

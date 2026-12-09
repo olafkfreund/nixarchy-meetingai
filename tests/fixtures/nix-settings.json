@@ -6,6 +6,7 @@
     "brief_minutes": "3",
     "calendar_enabled": "true",
     "capture_exclude_apps": "Nixi",
+    "gmail_drafts": "false",
     "chat_model": "opus",
     "chat_provider": "claude-sub",
     "deepgram_region": "eu",

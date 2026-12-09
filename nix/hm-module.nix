@@ -59,6 +59,7 @@ let
     export_folder = exportFolder;
     capture_exclude_apps = captureExcludeApps;
     calendar_enabled = calendarEnabled;
+    gmail_drafts = gmailDrafts;
     speech_provider = speechProvider;
     speech_model = speechModel;
     speech_language = speechLanguage;
@@ -306,6 +307,7 @@ in
       exportFolder = nullable str "Folder for exported meeting notes, screenshots and documents (plain files; readable by you only).";
       captureExcludeApps = nullable str "Apps whose audio is left out of system capture, comma-separated (default: Nixi, the voice assistant); empty records all.";
       calendarEnabled = nullable bool "Name sessions from the calendar (read-only, through `gog`; off by default).";
+      gmailDrafts = nullable bool "Offer to save a follow-up email as a Gmail draft through `gog`; never sent (off by default).";
       speechProvider = nullable str "Speech-to-text provider (`parakeet-local` (the default), `deepgram-stt`, or `openai-compatible-stt`).";
       speechModel = nullable str "Speech-to-text model.";
       speechLanguage = nullable str "Speech language code; empty detects it.";
