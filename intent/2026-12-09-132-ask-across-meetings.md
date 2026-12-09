@@ -69,14 +69,14 @@ What exists already:
 
 ## Open questions
 
-1. **Where to ask:** an **Ask** box in the Library's meetings tab (scope:
-   all meetings, or the open meeting's series), or the overlay's question
-   box when nothing is recording, or both?
-2. **Finding the right meetings:** exact-word search only (what exists, with
-   the question's key words), or also search by meaning? Meaning needs
-   embeddings: a local model (no new network use, but a new dependency and
-   indexing) or `llm-index` (an outside service on this machine).
-3. **What is sent:** the matched meetings' notes only, or notes plus the
-   matching transcript lines?
-4. **Agents:** should MCP get the same ask, or do agents keep doing their
-   own retrieval with the existing read tools?
+Settled with the owner (2026-12-09):
+
+1. **Where:** an **Ask** box in the Library's meetings tab, with the scope
+   "All meetings" or the open meeting's series. The answer shows there,
+   with **Based on** links.
+2. **Finding meetings:** exact words first, reusing the existing search
+   (notes index and transcript lines) with the question's key words. No new
+   dependency; search by meaning can follow as its own issue.
+3. **What is sent:** each matched meeting's notes (capped) plus the
+   transcript lines that matched, so an answer can cite exact lines.
+4. **Agents:** no MCP tool; agents keep their own read tools.
