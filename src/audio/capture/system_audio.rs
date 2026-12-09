@@ -230,7 +230,12 @@ fn describe(sink: &str) -> String {
 impl SystemAudio {
     /// Start recording a selected output sink or the best available monitor. With `exclude`
     /// (lower-cased application names), record each other stream on that sink instead (#141).
-    pub fn start(source: Option<&str>, exclude: &[String]) -> Result<Self, SystemAudioError> {
+    /// `echo_reference` (the echo gate is on) also records the whole sink, for the gate only.
+    pub fn start(
+        source: Option<&str>,
+        exclude: &[String],
+        echo_reference: bool,
+    ) -> Result<Self, SystemAudioError> {
         if !cfg!(target_os = "linux") {
             return Err(SystemAudioError::Unsupported);
         }
@@ -255,7 +260,7 @@ impl SystemAudio {
                 subscribe: Some(("pactl".to_owned(), vec!["subscribe".to_owned()])),
                 poll: Duration::from_secs(2),
             };
-            return Self::start_excluding("parec", exclude.to_vec(), ops);
+            return Self::start_excluding("parec", exclude.to_vec(), ops, echo_reference);
         }
         if let Some(id) = source.filter(|id| !id.trim().is_empty()) {
             return Self::launch("parec", &monitor_id(id), id);
@@ -413,6 +418,7 @@ impl SystemAudio {
         program: &str,
         exclude: Vec<String>,
         ops: MixOps,
+        echo_reference: bool,
     ) -> Result<Self, SystemAudioError> {
         let samples = Arc::new(Mutex::new(SampleQueue::new(
             crate::audio::SAMPLE_RATE as usize * 2,
@@ -426,6 +432,7 @@ impl SystemAudio {
             Arc::clone(&samples),
             Arc::clone(&moved),
             Arc::clone(&notice),
+            echo_reference,
         )?;
         let monitor = mix.monitor.clone();
         Ok(Self {
@@ -442,6 +449,13 @@ impl SystemAudio {
             mix: Some(mix),
             notice,
         })
+    }
+
+    /// Whole-sink samples for the echo gate while per-stream capture leaves apps out (#141);
+    /// None when there is no separate reference (the system channel is the whole sink).
+    pub fn take_reference(&self, limit: usize) -> Option<Vec<f32>> {
+        let queue = self.mix.as_ref()?.reference.as_ref()?;
+        Some(SampleQueue::take_from(queue, limit))
     }
 
     /// A notice to show once: per-stream capture fell back to the whole sink (#141).
@@ -796,6 +810,8 @@ struct MixShared {
     dead: bool,
     /// Re-list at the next tick (a subscribe event, a resume or a dead recorder).
     relist: bool,
+    /// Records the whole sink into the echo gate's reference queue; never into the mix.
+    reference: Option<Recorder>,
 }
 
 /// Per-stream capture: one recorder per non-excluded stream on the captured sink, mixed on the
@@ -807,6 +823,8 @@ struct Mix {
     subscriber: Option<Child>,
     /// The whole-sink device the fallback records.
     monitor: String,
+    /// The echo gate's whole-sink reference, when the gate is on.
+    reference: Option<Arc<Mutex<SampleQueue>>>,
 }
 
 const FALLBACK_NOTICE: &str = "Could not leave out the assistant; recording all system audio";
@@ -840,11 +858,22 @@ impl Mix {
         out: Arc<Mutex<SampleQueue>>,
         moved: Arc<Mutex<Option<String>>>,
         notice: Arc<Mutex<Option<String>>>,
+        echo_reference: bool,
     ) -> Result<(Self, String), SystemAudioError> {
         let (first_sink, first_name) = (ops.sink)().ok_or(SystemAudioError::NoMonitor)?;
         let monitor = monitor_id(&first_name);
+        let reference = echo_reference.then(|| {
+            Arc::new(Mutex::new(SampleQueue::new(
+                crate::audio::SAMPLE_RATE as usize * 2,
+            )))
+        });
+        // Without a reference the gate still runs, on the mix: less able to spot the assistant.
+        let reference_recorder = reference
+            .as_ref()
+            .and_then(|queue| spawn_recorder(program, &monitor, Arc::clone(queue), true).ok());
         let shared = Arc::new(Mutex::new(MixShared {
             relist: true,
+            reference: reference_recorder,
             ..MixShared::default()
         }));
         let woke = Arc::new(AtomicBool::new(false));
@@ -1002,6 +1031,7 @@ impl Mix {
                 shared,
                 subscriber,
                 monitor,
+                reference,
             },
             shown,
         ))
@@ -1030,6 +1060,7 @@ impl Mix {
     ) -> super::microphone::PauseHook {
         let shared = std::sync::Arc::downgrade(&self.shared);
         let monitor = self.monitor.clone();
+        let reference = self.reference.clone();
         Box::new(move |on| {
             let Some(shared) = shared.upgrade() else {
                 return Ok(());
@@ -1041,12 +1072,16 @@ impl Mix {
                 s.held = true;
                 s.streams.clear();
                 s.fallback = None;
+                s.reference = None;
                 return Ok(());
             }
             if !s.held {
                 return Ok(());
             }
             s.held = false;
+            if let Some(queue) = &reference {
+                s.reference = spawn_recorder(&program, &monitor, Arc::clone(queue), true).ok();
+            }
             if s.fell_back {
                 let recorder = spawn_recorder(&program, &monitor, Arc::clone(&out), true)
                     .map_err(|e| format!("Could not reopen the speaker recording: {e}"))?;
@@ -1075,6 +1110,7 @@ impl Drop for Mix {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.streams.clear();
         s.fallback = None;
+        s.reference = None;
     }
 }
 
@@ -1687,6 +1723,7 @@ done
                 script.to_str().unwrap(),
                 vec!["nixi".into()],
                 ops.take().unwrap(),
+                false,
             )
         })
     }
@@ -1825,6 +1862,56 @@ done
         thread::sleep(Duration::from_millis(900));
         assert_eq!((runs_of(&dir, "1"), runs_of(&dir, "device")), (1, 0));
         assert!(audio.take_notice().is_none());
+    }
+
+    #[test]
+    fn the_echo_reference_records_the_whole_sink_and_never_enters_the_mix() {
+        let (script, dir) = fake_streams("reference", "", "");
+        let list = listing(&[input(1, 7, "Firefox"), input(3, 7, "Nixi")]);
+        let listed = Arc::clone(&list);
+        let mut ops = Some(MixOps {
+            inputs: Box::new(move || listed.lock().unwrap().clone()),
+            sink: Box::new(|| Some((7, "spk".to_owned()))),
+            subscribe: None,
+            poll: Duration::from_millis(200),
+        });
+        let audio = retry_busy(|| {
+            SystemAudio::start_excluding(
+                script.to_str().unwrap(),
+                vec!["nixi".into()],
+                ops.take().unwrap(),
+                true,
+            )
+        });
+        wait_until(|| runs_of(&dir, "device") == 1 && runs_of(&dir, "1") == 1);
+        let mut reference = Vec::new();
+        let mut mixed = Vec::new();
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            reference.extend(audio.take_reference(usize::MAX).unwrap());
+            mixed.extend(audio.take(usize::MAX));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            reference.iter().any(|s| (s - 0.125).abs() < 1e-6),
+            "the whole sink"
+        );
+        assert!(mixed.iter().any(|s| (s - 0.25).abs() < 1e-6));
+        assert!(
+            mixed
+                .iter()
+                .all(|s| (s - 0.125).abs() > 1e-6 && (s - 0.375).abs() > 1e-6)
+        );
+        assert!(
+            audio.take_notice().is_none(),
+            "a reference is not a fallback"
+        );
+        // Without the gate there is no reference recorder and no reference.
+        let (script, dir) = fake_streams("noreference", "", "");
+        let audio = excluding(&script, &list, None, Duration::from_millis(200));
+        wait_until(|| runs_of(&dir, "1") == 1);
+        assert!(audio.take_reference(usize::MAX).is_none());
+        assert_eq!(runs_of(&dir, "device"), 0);
     }
 
     #[test]

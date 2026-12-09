@@ -261,6 +261,7 @@ database, ignored.
 - Step 2: `pactl` runs without `LC_ALL=C`. Its JSON keys and the application names are not translated, so the locale cannot change the listing; malformed JSON is still an error that falls back.
 - Step 2: the mixer runs on the wall clock (every 20 ms it emits exactly the elapsed time's samples); a stream more than 100 ms behind drops its oldest excess. With no recorded streams it emits nothing.
 - Step 2: the fallback notice is a shared slot on `SystemAudio` (like the existing "now records" name), and `ListenSession` shows it once per recording; system capture toggled off and on does not repeat it.
+- Step 3: `echo_gate.rs` is unchanged. `queue_audio` gives the gate a copy of the frame with the reference in the system half and keeps only the gate's mic decision. `SystemAudio::start` takes an `echo_reference` flag, the gate's on or off.
 
 ## Evidence
 
@@ -269,6 +270,8 @@ database, ignored.
 - 2: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean
 - 2 red: `cargo test --lib -- each_other_stream` without the exclusion filter → FAILED, left: (1, 0, 0) right: (0, 0, 0) (the excluded stream recorded)
 - 2 red: `cargo test --lib -- a_failed_listing` without the fallback → FAILED
+- 3: `timeout 900 nix develop -c cargo test --lib -- system_audio listen echo` → 56 passed (the reference recorder takes the whole sink and never enters the mix; with the reference the gate zeroes at least 24 of 30 assistant frames on the mic while the emitted system channel stays the mix sample for sample, flush included; without it, 0 frames; the reference is cleared on a swap and on a pause; no reference recorder with the gate off)
+- 3: `timeout 1800 nix develop -c cargo test` → lib 766 passed, all integration suites ok; clippy clean
 
 - 1: `timeout 900 nix develop -c cargo test --lib -- settings capture_exclude mcp_may_send` → 34 passed (default Nixi, an empty value survives, mixed-case list split and lower-cased, Nix bounded text, settings.set from mcp refused)
 - 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0
