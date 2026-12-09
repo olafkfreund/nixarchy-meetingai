@@ -103,6 +103,7 @@ async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
                 | "dictate.stop"
                 | "models.list"
                 | "notes.regenerate"
+                | "meetings.ask"
         ) {
             let daemon = daemon.clone();
             let out = out.clone();

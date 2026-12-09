@@ -196,6 +196,17 @@ When you stop:
 
 **The Library.** **Meetings** on the bar's dot, or `SUPER + ALT + SHIFT + L`, opens past meetings. A meeting's page shows its notes, **My notes**, items and bookmarks, with **Regenerate** when something changed and **Open transcript** to bring the meeting back.
 
+**Ask across meetings.** Type a question in the Library's search field and
+press **Ask** (`Enter` still searches). It finds meetings that contain the
+question's words, across all meetings or, with a meeting selected, only its
+series. The best six send their notes and matching lines to your chat
+provider, and the answer cites them: each **Based on** chip opens that
+meeting's notes, or the meeting at the cited line. The card says how many
+meetings it used and which provider answered (with "cloud" when it left
+this machine). Local-only interviews are never included, an answer drawn
+from interviews keeps the interview limits (no scores or hiring advice),
+and nothing is saved as a chat.
+
 ### Find a meeting from the Omarchy menu
 
 `nixarchy-meetingai-menu` lists your recent meetings (up to 40, newest first) in the Omarchy menu's picker. Typing filters them by title and date; full-text search across notes and transcripts stays in the Library. Local-only interviews never appear. Picking one opens its notes in the overlay.
