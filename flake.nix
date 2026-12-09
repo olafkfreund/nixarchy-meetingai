@@ -196,6 +196,7 @@
                 textScale = 120;
                 reduceMotion = true;
                 mcpAllowRecord = false;
+                mcpAllowWrite = false;
               };
             };
           };

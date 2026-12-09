@@ -11,6 +11,7 @@
     "live_model": "haiku",
     "live_provider": "claude-sub",
     "mcp_allow_record": "false",
+    "mcp_allow_write": "false",
     "meeting_mode": "interviewer",
     "reduce_motion": "true",
     "response_language": "English",

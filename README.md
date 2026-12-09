@@ -1391,6 +1391,27 @@ null
 
 
 
+## programs\.nixarchy-meetingai\.settings\.mcpAllowWrite
+
+
+
+Let AI agents change items and speaker names (default off)\.
+
+
+
+*Type:*
+null or boolean
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
 ## programs\.nixarchy-meetingai\.settings\.meetingMode
 
 

@@ -1792,6 +1792,7 @@ impl Daemon {
             "system": g.system,
             "series": g.series,
             "candidate": g.candidate,
+            "agent_writes": g.settings.mcp_allow_write,   // agents cannot read settings (#133)
             "consent": g.consent,
             "finishing": g.finishing_meeting.is_some() || g.recording.as_ref().is_some_and(|r| r.stop.load(Ordering::Relaxed)),
             "resume_blocked": g.resume_meeting.as_ref().is_some_and(|id| g.artifacts.contains_key(id)),
@@ -15414,6 +15415,30 @@ cat "$0.json"
             assert_eq!(err, "not allowed for agents", "{cmd} {args}");
         }
         assert!(!d.inner.lock().settings.mcp_allow_record);
+        for origin in ["mcp", "agent"] {
+            let err = d
+                .handle(
+                    "settings.set",
+                    json!({"key": "mcp_allow_write", "value": true}),
+                    Some(origin),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err, "not allowed for agents", "{origin}");
+            let state = d
+                .handle("state.get", json!({}), Some(origin))
+                .await
+                .unwrap();
+            assert_eq!(state["agent_writes"], false, "{origin}");
+        }
+        assert!(!d.inner.lock().settings.mcp_allow_write);
+        d.inner.lock().settings.mcp_allow_write = true;
+        let state = d
+            .handle("state.get", json!({}), Some("agent"))
+            .await
+            .unwrap();
+        assert_eq!(state["agent_writes"], true);
+        d.inner.lock().settings.mcp_allow_write = false;
         for (cmd, args) in [
             ("state.get", json!({})),
             ("settings.get", json!({})),

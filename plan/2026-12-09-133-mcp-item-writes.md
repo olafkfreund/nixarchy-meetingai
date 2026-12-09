@@ -388,6 +388,9 @@ None yet.
 
 ## Evidence
 
+- 1: `timeout 900 nix develop -c cargo test --lib -- settings mcp_may_send mcp_allow_write` → 32 passed (default off and load, Nix bool validity, state.get agent_writes for agent and mcp, settings.set of the key refused for both)
+- 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0
+
 ## Review triage
 
 - codex r1: 10 findings

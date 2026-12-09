@@ -66,6 +66,7 @@ let
     text_scale = textScale;
     reduce_motion = reduceMotion;
     mcp_allow_record = mcpAllowRecord;
+    mcp_allow_write = mcpAllowWrite;
   };
   settingValues =
     cfg.settings.extra
@@ -310,6 +311,7 @@ in
       textScale = nullable (lib.types.ints.between 80 160) "Overlay text size in percent.";
       reduceMotion = nullable bool "Reduce motion.";
       mcpAllowRecord = nullable bool "Let MCP clients start recording.";
+      mcpAllowWrite = nullable bool "Let AI agents change items and speaker names (default off).";
       extra = lib.mkOption {
         type = lib.types.attrsOf str;
         default = { };
