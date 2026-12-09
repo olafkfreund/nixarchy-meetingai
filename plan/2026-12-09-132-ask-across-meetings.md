@@ -389,13 +389,22 @@ data needs cleaning up.
   instead of sharing a helper (the plan left this choice to the
   implementer). The labels differ (`M2`, `M2.5` against `3`, `N2`), so a
   shared helper would have meant changing `cited_sources` and its callers.
-- Step 1: the failures test cannot set up "local-only with no local
-  model". Ollama always counts as a usable local provider
-  (`provider_config`), so that state would make the test call a real
-  Ollama. The test checks instead that under local-only the ask goes to a
-  local provider (the stub) and reports `cloud: false`. The
-  `no_model(local)` branch is the `chat_config` `None` case, checked by
-  reading.
+- Step 1: the first failures test replaced "local-only with no local
+  model" with a local-routing check, on the wrong belief that it could not
+  be set up without reaching Ollama. The diff review refuted that. Since
+  e8cb5e6 the test has both: local-only routes to a local provider, and
+  local-only with only a non-local Ollama (`https://192.0.2.1`, never
+  reached) gives `no_model(true)` with nothing sent.
+- Step 1, after the diff review (e8cb5e6), additions outside the plan text:
+  - an answer whose admitted meetings include an interview gets an
+    interview rule in the prompt and passes `guard::with_retry`, the
+    interviewer path's verdict guard;
+  - at the time limit the call is cancelled through its watch channel and
+    given 10 s (`ASK_CLEANUP`) to finish, so OpenCode can abort and delete
+    its session;
+  - nothing is sent when no meeting fits the budget;
+  - titles are capped at 200 characters and speaker labels at 60;
+  - the README notes the interview limits.
 - Step 1: the log line's "counts only" is checked by reading
   (`session.rs`, `event = "meetings_ask"`). No tracing capture was added.
 - Step 1: an empty question returns the question box's own empty-question
@@ -424,6 +433,10 @@ data needs cleaning up.
 - 2: `nix develop .#shell -c bash shell/tests/lint.sh` → rc 0, 14 warnings, unchanged
 - 2: `nix develop .#shell -c bash shell/tests/keys.sh` → keys ok
 - 2 red: `smoke.sh with HEAD's Library.qml` → FAIL (grounded ask): askEnabled
+- 1: e8cb5e6
+- 1: `timeout 900 nix develop -c cargo test --lib -- meetings_ask a_cloud_ask an_ask_over image` → 20 passed
+- 1: `timeout 1800 nix develop -c cargo test` after e8cb5e6 → lib 735 passed, all integration suites ok; clippy clean
+- 1 red: `the interview guard bypassed (if false && interview)` → an_ask_over_interviews_passes_the_verdict_guard panicked: Ok "A strong candidate: hire [M1]."
 - 3: 4d99464
 - 3: `README.md` → the Ask across meetings paragraph after The Library
 
@@ -438,3 +451,11 @@ data needs cleaning up.
 - codex r1 F6 ranking and budget order need an observable check => fixed (plan draft: score-order admission, newest-first labels, seven-plus meetings, a two-word line counted once)
 - codex r1 F7 provider failure behaviour lacks checks => fixed (plan draft: no_model(local), ASK_TIMEOUT const, remote_turns back to 0)
 - codex r1 F8 shell check stops before the line opens; Rust suite narrowed to --lib => fixed (plan draft: harness-grounded replay path waits for the opened line; full cargo test)
+- codex-diff r1: 7 findings
+- codex-diff r1 F1 [blocker] cross-meeting answers skip the interview assessment guard => fixed (e8cb5e6)
+- codex-diff r1 F2 [blocker] the outer timeout drops the call, so OpenCode never aborts or deletes its session => fixed (e8cb5e6)
+- codex-diff r1 F3 the remote-guard test used a loopback (local) provider, so it never exercised RemoteTurn => fixed (e8cb5e6: a_cloud_ask_holds_cloud_until_it_ends with ollama-cloud pointed at the stub)
+- codex-diff r1 F4 the no-local-model test can be set up with a non-loopback Ollama; the deviation was wrong => fixed (e8cb5e6)
+- codex-diff r1 F5 citation parsing scanned the whole rest of the answer for each [M => fixed (e8cb5e6: cited_looks_only_a_label_ahead)
+- codex-diff r1 F6 the question was sent with no excerpts when no meeting fitted the budget => fixed (e8cb5e6)
+- codex-diff r1 F7 the budget did not count the excerpt wrapper => fixed (e8cb5e6: the_budget_counts_the_wrapper_and_long_titles_are_cut)
