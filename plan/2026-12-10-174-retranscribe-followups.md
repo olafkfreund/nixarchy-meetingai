@@ -3,16 +3,17 @@ status: draft
 issue: 174
 spec: spec/2026-12-10-174-retranscribe-followups.md
 tiers:
-  1: "heavy — deletes a meeting's note chunks and untouched draft items in a transaction (data loss if wrong); red run required"
-  2: "heavy — speaker numbers move between transcripts, and a wrong mapping names the wrong person; red run required"
+  1: "heavy — rewrites a meeting's lines, chunks and item anchors in one transaction; a wrong anchor or label misattributes content; red run required"
+  2: "heavy — the notes run after Transcribe again must not duplicate items; touches the shared notes pipeline; red run required"
   3: "standard — a short measurement example on the real model, no product code"
   4: "standard — only if step 3's rule says so: a pause loop in retranscribe_run with a daemon test"
 reviewers:
-  - codex      # plan reviewer (manager is Claude); a fresh Claude reviewer by the owner's choice if Codex cannot run
-  - codex-diff # diff reviewer: a fresh review given only the plan, the diff and the contract; Claude in its place if Codex cannot run
+  - claude      # plan reviewer in place of Codex (out of quota until 2026-12-10 23:52, and its sandbox fails on the ~/.npmrc symlink), by the owner's choice
+  - claude-diff # diff reviewer: a fresh Claude review given only the plan, the diff and the contract, for the same reason
 files:
   - plan/2026-12-10-174-retranscribe-followups.md
   - src/db/repos/meetings.rs
+  - src/ai/recap.rs
   - src/daemon/session.rs
   - examples/decode_contention.rs
 dependencies: []
@@ -20,33 +21,34 @@ dependencies: []
 
 # Plan: Transcribe again: live recording priority, speakers and note chunks
 
-All steps stay with the manager, in order. Steps 1 and 2 change the same
-function. Step 4 runs only if step 3's rule says so.
+All steps stay with the manager, in order. Step 2 depends on step 1's
+tests. Step 4 runs only if step 3's rule says so.
 
 ## Approved decisions (from the spec)
 
-1. **The old chunks go.** `meetings::replace_lines` deletes the meeting's
-   `meeting_note_chunks` rows in its existing transaction. The Regenerate
-   job that `retranscribe_run` already starts then summarises the new lines
-   from scratch.
-2. **Untouched old items go.** The same transaction deletes the meeting's
-   extracted items that `recap.rs:398` `eligible` selects: `draft`,
-   `status = 'open'`, `origin_item IS NULL`. Edited, closed or carried-over
-   items stay.
-3. **Speakers carry over by time overlap.**
-   - Before deleting, read the old lines' (`who`, `speaker`, `start_time`,
-     `end_time`).
-   - Each new line takes the speaker of the old line on the same `who`
-     with the largest positive time overlap, counting only old lines whose
-     speaker is set.
-   - If no such line overlaps, the speaker is `None`.
-   - The speaker is never taken from the engine.
-4. **Measure live-decode contention, then decide.**
-   - `examples/decode_contention.rs` uses the real model and generated
-     speech.
-   - Pause if the live p95 latency rises by more than 1.0 s, or if any
-     live piece waits behind more than one batch piece.
-   - Otherwise only record the result.
+1. **`meetings::replace_lines` deletes the meeting's `meeting_note_chunks`**
+   in its existing transaction. The Regenerate job that `retranscribe_run`
+   already starts summarises the new lines from scratch.
+2. **Items are kept, re-anchored and not extracted twice.**
+   - **Kept:** every item of the meeting stays. After notes are written,
+     all items are final (`items::finalize`, `src/db/repos/items.rs:335`),
+     so none can be told apart as untouched.
+   - **Re-anchored:** in the same transaction, each item whose
+     `source_line` was one of the meeting's old lines moves to the new line
+     nearest that old line's `start_time`, the way bookmarks move. An item
+     whose source line is not found keeps `NULL`.
+   - **Not extracted twice:** the notes run after Transcribe again writes
+     chunk summaries but drops the items and series continuations parsed
+     from them.
+3. **Each new line takes its label and speaker from the old line on the
+   same channel that overlaps it most in time.**
+   - Channel 0 is `me`/`room`: a `room` line stays `room`.
+   - Channel 1 is `them`, with its speaker.
+   - With no overlap, the line keeps its default `who` and has no speaker.
+   - Nothing is taken from the engine.
+4. **Measure live-decode contention, then decide.** Pause if the live p95
+   latency rises by more than 1.0 s, or if any live piece waits behind more
+   than one batch piece. Otherwise only record the result.
 5. **The pause, if added:**
    - before each piece, `retranscribe_run` waits while a recording is
      active, checking every second;
@@ -55,101 +57,141 @@ function. Step 4 runs only if step 3's rule says so.
 
 ## Plan-level decisions (the review should check them)
 
-- **Ties in overlap** go to the earlier old line, a stable order by
-  `start_time`. An overlap of exactly 0 does not count.
-- **The items delete** uses the same columns as `eligible`, in SQL inside
-  `replace_lines`. The column names are checked in `src/db/schema/schema.sql`
-  and `src/db/repos/items.rs` in step 1. If extracted items hang off
-  another table (sources, links), the plan follows the table's own
-  `ON DELETE CASCADE`. Where there is none, the dependent rows are deleted
-  explicitly, and a deviation is recorded.
-- **Search index:** if note chunks or items feed an FTS table through
-  triggers, the triggers handle the delete. Step 1 checks that the FTS row
-  count drops in its test.
+- **Overlap:**
+  - the overlap is `min(end) - max(start)` and must be greater than 0;
+  - the largest overlap wins;
+  - a tie goes to the old line with the earlier `start_time`;
+  - old `them` lines without a speaker still win on overlap (the new line
+    then has no speaker);
+  - old `me` and `room` lines carry only their `who`.
+- **Old lines are read before the delete:** `rowid`, `who`, `speaker`,
+  `start_time` and `end_time` for the meeting. Item anchors are resolved
+  from this list, by rowid, before any new line is inserted, because
+  rowids can be reused (`meeting_lines` has no AUTOINCREMENT).
+- **Item re-anchoring:**
+  - select the meeting's items with a non-null `source_line` that is in
+    the old-rowid set;
+  - after the new lines are inserted, set `source_line` to the rowid of
+    the new line nearest the old line's `start_time`, using the same
+    nearest rule as bookmarks;
+  - an item whose `source_line` is not in the old set (already dangling,
+    or from another meeting) gets `NULL`, because its rowid may now name a
+    new line.
+- **No FTS work:** no triggers feed an FTS table from chunks or items.
+  `notes_fts` holds only the recap, and the Regenerate save rewrites it.
+- **The "no items" flag:**
+  - `NotesJob` gains `extract_items: bool`, `true` by default in
+    `register_notes` (`session.rs:2836`); `retranscribe_run` sets it to
+    `false` on its job;
+  - `write_meeting_artifacts` passes it to `recap::generate_attempt`
+    (`session.rs:6389`), which passes it to `notes` and on to
+    `chunk_pending` (`recap.rs:828`) as a new argument;
+  - when `false`, `chunk_pending` empties `extracted` before items are
+    stored or continued;
+  - the other callers pass `true`: `recap::generate` (`recap.rs:1110`) and
+    the rolling call (`recap.rs:1086`).
 
 ## Steps
 
-1. **`src/db/repos/meetings.rs:676` `replace_lines`: delete the chunks and
-   untouched drafts.**
-   - In the transaction, after the bookmark read and before the line delete:
-     - `DELETE FROM meeting_note_chunks WHERE meeting_id=?1`;
-     - delete the meeting's items where `draft=1 AND status='open' AND
-       origin_item IS NULL`.
-   - Update the doc comment.
-   - **Tests** (new, next to `replace_lines_swaps_the_transcript…` at about
-     line 925):
-     - chunks are gone;
-     - an untouched draft is gone;
-     - an edited (non-draft) item, a closed item and a carried-over item
-       stay;
-     - with `FAIL_AFTER_DELETE`, the chunks and items stay (the rollback).
-   - **Red run:** the new test fails on main (the chunks remain).
+1. **`src/db/repos/meetings.rs:676` `replace_lines`:** clear the chunks,
+   re-anchor the items, and carry labels and speakers.
+   - **Changes,** in the transaction:
+     - read the old lines as above;
+     - delete the chunks;
+     - delete and insert the lines;
+     - when inserting, pass `who` and `speaker` from
+       `carry(&old, channel, start, end)`, a private function;
+     - re-anchor the items;
+     - move the bookmarks as today.
+   - **`NewLine.who` stays** the engine side (`me`/`them`), and `carry`
+     maps it to a channel.
+   - **Tests,** all named `replace_lines_*` so the check runs them,
+     with synthetic text:
+     - `replace_lines_clears_note_chunks`;
+     - `replace_lines_reanchors_items_by_time`: an item on an old line
+       moves to the nearest new line, and a dangling one becomes `NULL`;
+     - `replace_lines_keeps_every_item` (count, text and status
+       unchanged);
+     - `replace_lines_carries_room_and_speakers`: largest overlap, tie,
+       zero overlap, the other channel, and a speakerless `them`;
+     - `replace_lines_rollback_keeps_chunks_and_anchors`, with
+       `FAIL_AFTER_DELETE`.
+   - **Red run:** `replace_lines_clears_note_chunks` and
+     `replace_lines_carries_room_and_speakers` fail on main.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test replace_lines
      ```
    - **Traps:**
      - synthetic data only;
-     - known load flakes rerun alone;
+     - known load flakes are rerun alone;
      - never put a second `--` before `--nocapture`.
 
-2. **`replace_lines`: carry speakers by overlap.**
-   - Read the old lines' `who`, `speaker`, `start_time` and `end_time`
-     before the delete.
-   - Pass the mapped speaker to `add_line` (today `None`).
-   - Keep the mapping as a small private function,
-     `speaker_by_overlap(old, who, start, end) -> Option<i64>`, with its
-     own unit tests:
-     - the largest overlap wins;
-     - the other side is ignored;
-     - no overlap or zero overlap gives `None`;
-     - a tie goes to the earlier line;
-     - old lines without a speaker are ignored.
-   - **Daemon test:** extend
-     `retranscribe_replaces_lines_with_real_times_moves_bookmarks_and_regenerates`
-     (`src/daemon/session.rs:15972`), or add a sibling test. Seed a "them"
-     line with speaker 2, a stored speaker name for 2, and one note chunk
-     with a recognisable body. After Transcribe again:
+2. **No duplicated items after Transcribe again**
+   (`src/daemon/session.rs`, `src/ai/recap.rs`).
+   - Add the `extract_items` flag as in the plan-level decision, and set
+     it to `false` in `retranscribe_run`.
+   - **Daemon test** `retranscribe_keeps_items_speakers_and_drops_old_chunks`.
+     It is a new test next to the one at `session.rs:15972`, and uses the
+     `recognise_hook` fake. Seed a team meeting with:
+     - a `them` line with speaker 2 and a stored name for speaker 2;
+     - a `room` line;
+     - one note chunk whose body is a marker (`OLDCHUNKMARKER`);
+     - one finalised item on the `them` line.
+
+     Use its own chat stub that answers every request and records them
+     all: the loop at `session.rs:11222-11238`. It returns a team chunk
+     reply that carries one item. Do not use `image_test_provider`, which
+     answers only once. After `retranscribe.done`, check:
+     - no recorded request contains `OLDCHUNKMARKER`;
+     - the item count is still 1, and the item's `line` resolves to the
+       new line;
      - the overlapping new line has speaker 2, and its name resolves;
-     - the regenerated notes prompt contains no text from the old chunk
-       body. The fake chat provider's recorded requests are checked, as the
-       existing glossary test does at `session.rs:11253`.
-   - **Red run:** the daemon test fails on main (speaker `None`, and the
-     old chunk is in the prompt).
+     - the `room` line is still `room`.
+   - **Red run:** on main, the marker is in the consolidation request and
+     the item count is 2.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test retranscribe
+     timeout 1800 nix develop -c cargo test recap
      ```
-   - **Traps:** the Retranscribe tests use the `recognise_hook` fake;
-     never a real model in `cargo test`.
+   - **Traps:**
+     - never hold `inner` across `.await`;
+     - the existing rolling and finish paths must pass `true`; the `recap`
+       tests prove nothing else changed.
 
 3. **`examples/decode_contention.rs`: measure.**
-   - Args: `--audio DIR` (the #136 clips from `tools/hotwords/make_audio.sh`)
-     and `--model-dir`.
-   - Use `meetingai::speech::stt::parakeet::transcribe`, the daemon's own
-     path and lock.
-   - Build 15 s "batch" pieces and 5 s "live" pieces by joining clips.
+   - Use `nixarchy_meetingai::speech::stt::parakeet::transcribe`, the
+     daemon's own path and lock.
+   - Set the model through `NIXARCHY_MEETINGAI_PARAKEET_DIR` on the
+     command line, not with a flag.
+   - Takes `--audio DIR`, the #136 clips made by
+     `tools/hotwords/make_audio.sh` in this session's scratch directory.
+   - Build 15 s "batch" and 5 s "live" pieces by joining clips.
    - **Phase A:** time 12 live decodes alone, 1 s apart.
    - **Phase B:** a task decodes batch pieces back to back, with an
-     `.await` between them as `retranscribe_run` has. At the same time,
+     `.await` between them, as `retranscribe_run` has. At the same time,
      time 12 live decodes, 1 s apart, and count the batch pieces finished
      during each live wait.
-   - Print the p50 and p95 latency for A and B, and the largest number of
-     batch pieces seen during one live wait.
-   - It runs about a minute, once, on p620, with nothing else started.
-     Generate the audio in this session's scratch directory.
-   - Record the command and numbers in Evidence, and the decision (pause
-     or not) in Deviations.
+   - **Output:** p50 and p95 for A and B, and the most batch pieces seen
+     during one wait. With 12 samples, p95 is nearly the maximum; the
+     Evidence says so.
+   - **Before the single run:**
+     - `ctl state.get` shows no recording;
+     - announce on the agent bus that p620 will run one about 1-minute
+       decode measurement;
+     - nothing else is started meanwhile.
+   - Record the numbers in Evidence, and the decision in Deviations.
    - **Check:**
      ```bash
      nix develop -c cargo build --release --example decode_contention
      ```
      Then the single run.
    - **Traps:**
-     - no artificial load: one run, no loops;
-     - check that `state.get` shows no recording only if the daemon is
-       touched (it is not; the example loads its own model);
-     - about 1.1 GB of memory for the model.
+     - one run, no loops;
+     - about 1.1 GB for the model;
+     - the example competes for CPU with the daemon, hence the
+       no-recording check.
 
 4. **(Only if step 3 says pause) `src/daemon/session.rs`
    `retranscribe_run`: pause while recording.**
@@ -157,12 +199,12 @@ function. Step 4 runs only if step 3's rule says so.
      `self.inner.lock().recording.is_some()`, emit
      `retranscribe.progress` once with `"paused": true` and sleep 1 s.
      Drop the lock before sleeping.
-   - **Daemon test:** start Transcribe again with a `recognise_hook` that
-     counts calls. Set a fake active recording before the first piece
-     (or through the test helpers used elsewhere). Then check:
-     - no piece is recognised while it is active;
+   - **Daemon test** `retranscribe_pauses_while_recording`. Set a fake
+     active recording through the test helpers before the run, and count
+     the `recognise_hook` calls. Check:
+     - none happen while the recording is active;
      - `paused` is emitted;
-     - after it is cleared, the run finishes.
+     - the run finishes after the recording is cleared.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test retranscribe
@@ -189,9 +231,9 @@ when rerun alone.
 
 ## Rollback
 
-Revert the merge commit. The deletes only affect meetings that are
-transcribed again after the deploy. Their lost chunks are rebuilt by
-Regenerate, and lost untouched drafts are re-extracted.
+Revert the merge commit. The changes affect only meetings that are
+transcribed again after the deploy. Their chunks are rebuilt by
+Regenerate.
 
 ## Deviations
 
@@ -200,3 +242,14 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- claude r1: 9 findings (a fresh Claude reviewer in place of Codex, by the owner's choice; Codex is out of quota until 2026-12-10 23:52 and its sandbox fails on the ~/.npmrc symlink)
+- claude r1 F1 [blocker] the untouched-draft items delete matches nothing, because finalize clears draft on every item, and Regenerate would duplicate every item => fixed (spec reopened: keep and re-anchor items, no extraction after Transcribe again; plan steps 1 and 2)
+- claude r1 F2 the FTS check tests nothing, because no triggers feed FTS from chunks or items => fixed (plan-level decision: no FTS work)
+- claude r1 F3 kept items' source_line rowids can be reused by the new lines => fixed (spec and step 1: re-anchor by time, dangling becomes NULL)
+- claude r1 F4 room lines become "You" after Transcribe again => fixed (spec and step 1: the label carries by channel overlap)
+- claude r1 F5 the step 2 check does not run the new unit tests => fixed (tests named replace_lines_*; the checks are listed per step)
+- claude r1 F6 the daemon test would pass on main with the one-shot stub, and the plan cited the assert, not the recording loop => fixed (step 2: its own all-requests stub, loop at 11222-11238, a red run on the consolidation request)
+- claude r1 F7 the measurement needs a no-recording check and announcement, since it shares the CPU with the daemon => fixed (step 3)
+- claude r1 F8 wrong crate path and model flag; 12-sample p95 is noisy => fixed (step 3: nixarchy_meetingai, the env var, noted in Evidence)
+- claude r1 F9 other readers of meeting_note_chunks and items checked; none break => rejected: no change needed (informational)
