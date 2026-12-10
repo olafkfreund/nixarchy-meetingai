@@ -213,10 +213,13 @@ Agents cannot edit notes.
 
 **Transcribe again.** With **Keep meeting audio** on, a meeting's page offers
 **Transcribe again…** while its audio is kept. It runs the speech engine
-chosen in Settings over the whole recording again, then writes the notes and
-items again. The confirmation says what it costs: your transcript edits are
-lost, bookmarks move to the nearest new line, and an online engine receives
-the audio. It is not offered for interviews, or when the audio does not cover
+chosen in Settings over the whole recording again, then writes the notes
+again. Items are kept, with your edits and status, and each moves to the new
+line nearest in time; they are not extracted a second time. Speaker names and
+"someone in the room" carry over to the new lines that overlap the old ones.
+The confirmation says what it costs: your transcript edits are lost,
+bookmarks move to the nearest new line, and an online engine receives the
+audio. It is not offered for interviews, or when the audio does not cover
 the whole meeting (recorded partly without keeping). **Delete audio** removes
 the kept audio at once.
 
@@ -352,7 +355,7 @@ only as long as you need it, and make hiring decisions yourself.
 
 | Provider | Where it runs | Notes |
 | --- | --- | --- |
-| Parakeet (default, `parakeet-local`) | in the daemon, on the CPU | NVIDIA Parakeet TDT 0.6B v3; about 1.1 GB RAM while loaded; 25 European languages, detected automatically |
+| Parakeet (default, `parakeet-local`) | in the daemon, on the CPU | NVIDIA Parakeet TDT 0.6B v3; about 1.1 GB RAM while loaded; 25 European languages, detected automatically; optionally takes the meeting's names as hotwords (`settings.parakeetHotwords`) |
 | Deepgram (`deepgram-stt`) | cloud | a key in Providers, or an agenix file: `deepgram.keyFile = config.age.secrets.api-deepgram.path;` (a key in Providers wins); `deepgram.region = "eu"` uses `api.eu.deepgram.com`; every request opts out of model improvement |
 | OpenAI-compatible (`openai-compatible-stt`) | your server | any server with `/v1/audio/transcriptions` (a whisper server, vLLM, Groq, OpenAI): `settings.speechProvider = "openai-compatible-stt"`, `settings.speechBaseUrl` and `settings.speechModel` (required). whisper.cpp's `whisper-server` works when started with `--inference-path /v1/audio/transcriptions` |
 
@@ -438,6 +441,10 @@ them locked with "Set in Nix". Profiles and prompts stay in the app.
 - **Smart follow-ups:** suggested next questions, on or off.
 - **Speech:** speech-to-text provider and model, microphone and output device.
   The language is chosen in the meeting view.
+- **Help local transcription spell the meeting's names:** gives Parakeet the
+  meeting's glossary as hotwords; off by default (see Team meetings).
+- **Keep meeting audio** and **Hours to keep meeting audio:** for Transcribe
+  again; off by default (see Privacy and data).
 - **Text size** and **Reduce motion**.
 - **Auto-record calls:** start notes by itself when a call is detected
   (never in Interview someone mode).
