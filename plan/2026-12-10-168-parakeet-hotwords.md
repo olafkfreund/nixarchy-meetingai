@@ -383,6 +383,10 @@ known load flakes pass when rerun alone.
 - 3 red: `cargo test --lib hotwords_keep_whole_phrases` with the `/ : #` strip removed → failed (left kept "Ines/Okafor :1.5 #team" and ": / #")
 - 3 red: `cargo test --lib retranscribe_passes_the_meetings_hotwords` with the hook given `None` → failed (on=true: [None, None, None])
 
+- 4: `nix build .#checks.x86_64-linux.docs-match` → passed after pasting `nix build .#docs` into the README (the first `nix flake check` failed: README 'Nix options' is stale)
+- 5: examples/hotwords_eval.rs
+- 5: `hotwords_eval ... --daemon-path` (one run, p620, nothing recording) → through `parakeet::preload` + `transcribe`: hotwords on 41/156 against the example's own beam 4 + 20 names 41/156 (other-word errors 5.5%); setting off identical to greedy on 80 of 80 clips; PASS; the vocab dir `$XDG_RUNTIME_DIR/nixarchy-meetingai` is mode 700
+
 ## Review triage
 
 - claude r1: 12 findings (a fresh Claude reviewer in place of Codex, by the owner's choice; Codex is out of quota until 2026-12-10 23:52 and its sandbox fails on the ~/.npmrc symlink)

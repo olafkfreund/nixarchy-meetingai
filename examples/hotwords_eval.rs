@@ -9,6 +9,13 @@
 //! 5 minutes in all) for the long-conversation errors and RTF.
 //!
 //! Usage: hotwords_eval --audio DIR --names FILE --distractors FILE [--model-dir DIR] [--show N]
+//!        [--daemon-path]
+//!
+//! `--daemon-path` (#168 step 5) instead decodes every clip through the daemon's own
+//! `parakeet::preload` and `parakeet::transcribe`: with hotwords on and the 20 names, then off.
+//! It compares them with this example's own recogniser, beam 4 with the 20 names per stream and
+//! greedy, in the same run. The model directory must be the daemon's
+//! (`NIXARCHY_MEETINGAI_PARAKEET_DIR`).
 //! DIR holds `<id>.wav` (16 kHz mono) with `<id>.txt` reference text (tools/hotwords/make_audio.sh).
 //! Prints one JSON line per configuration and a Markdown table.
 //!
@@ -353,6 +360,11 @@ fn main() -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&scratch);
         return Err(format!("no .wav files in {}", audio.display()));
     }
+    if args.iter().any(|a| a == "--daemon-path") {
+        let result = daemon_path(&model, &vocab, &clips, &name_lines, &all_names);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return result;
+    }
     let pieces = live_pieces(&clips);
     let long_seconds: f64 = pieces.iter().map(|(p, _)| p.len() as f64).sum::<f64>() / RATE as f64;
     println!(
@@ -452,6 +464,100 @@ fn main() -> Result<(), String> {
         );
     }
     let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}
+
+/// Step 5: the daemon's own path against this example's recogniser, on the same clips.
+fn daemon_path(
+    model: &Path,
+    vocab: &Path,
+    clips: &[(Vec<f32>, String)],
+    names: &[String],
+    all_names: &[Vec<String>],
+) -> Result<(), String> {
+    if parakeet::model_dir().as_deref() != Some(model) {
+        return Err(
+            "--daemon-path needs --model-dir to match NIXARCHY_MEETINGAI_PARAKEET_DIR".into(),
+        );
+    }
+    let twenty: Vec<String> = names.iter().take(20).cloned().collect();
+    let listed: Vec<Vec<String>> = twenty.iter().map(|n| words(n)).collect();
+    let joined = twenty.join(SEPARATOR);
+    let own = |beam: Option<i32>, per_stream: Option<&str>| -> Result<Vec<String>, String> {
+        let setup = Setup {
+            beam,
+            list: if per_stream.is_some() {
+                List::Names
+            } else {
+                List::None
+            },
+            via: Via::Stream,
+            long: false,
+        };
+        let rec = recognizer(model, &setup, None, vocab).ok_or("own recognizer refused")?;
+        Ok(clips
+            .iter()
+            .map(|(samples, _)| decode(&rec, samples, per_stream).trim().to_owned())
+            .collect())
+    };
+    eprintln!("== own greedy");
+    let own_greedy = own(None, None)?;
+    eprintln!("== own beam 4 + 20 names per stream");
+    let own_beam = own(Some(4), Some(&joined))?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let through_daemon = |on: bool| -> Result<Vec<String>, String> {
+        parakeet::preload(on)?;
+        clips
+            .iter()
+            .map(|(samples, _)| {
+                runtime.block_on(parakeet::transcribe(
+                    samples.clone(),
+                    RATE as i32,
+                    on.then(|| twenty.clone()),
+                ))
+            })
+            .collect()
+    };
+    eprintln!("== daemon on");
+    let daemon_on = through_daemon(true)?;
+    eprintln!("== daemon off");
+    let daemon_off = through_daemon(false)?;
+    let hits = |texts: &[String]| -> (usize, usize) {
+        clips
+            .iter()
+            .zip(texts)
+            .fold((0, 0), |(said, hit), ((_, r), t)| {
+                let s = score(r, t, &listed);
+                (said + s.names_said, hit + s.names_hit)
+            })
+    };
+    let (said, own_hit) = hits(&own_beam);
+    let (_, daemon_hit) = hits(&daemon_on);
+    let differing = own_greedy
+        .iter()
+        .zip(&daemon_off)
+        .filter(|(a, b)| a != b)
+        .count();
+    let errors = |texts: &[String]| {
+        let (e, w) = clips.iter().zip(texts).fold((0, 0), |(e, w), ((_, r), t)| {
+            let s = score(r, t, all_names);
+            (e + s.other_errors, w + s.other_words)
+        });
+        e as f64 * 100.0 / w.max(1) as f64
+    };
+    let pass = own_hit.abs_diff(daemon_hit) <= 2 && differing == 0;
+    println!(
+        "{}",
+        json!({"mode": "daemon-path", "files": clips.len(), "names_said": said,
+               "own_beam4_hit": own_hit, "daemon_on_hit": daemon_hit,
+               "daemon_on_other_word_error_pct": errors(&daemon_on),
+               "off_transcripts_differing_from_greedy": differing, "pass": pass})
+    );
+    println!(
+        "daemon path: on {daemon_hit}/{said} vs own beam 4 {own_hit}/{said}; off differs from greedy on {differing} of {} clips; {}",
+        clips.len(),
+        if pass { "PASS" } else { "FAIL" }
+    );
     Ok(())
 }
 
