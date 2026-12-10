@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 112
 spec: spec/2026-12-10-112-calendar-boundary-split.md
 tiers:
