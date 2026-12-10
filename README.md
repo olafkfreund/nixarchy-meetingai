@@ -1548,6 +1548,27 @@ null
 
 
 
+## programs\.nixarchy-meetingai\.settings\.parakeetHotwords
+
+
+
+Give local Parakeet the meeting’s names and terms as hotwords (off by default; names come out right more often, other words slightly less; applies from the next recording)\.
+
+
+
+*Type:*
+null or boolean
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
 ## programs\.nixarchy-meetingai\.settings\.reduceMotion
 
 
