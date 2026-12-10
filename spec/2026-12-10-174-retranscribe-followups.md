@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 174
 intent: intent/2026-12-10-174-retranscribe-followups.md
 ---
@@ -16,8 +16,9 @@ issue says.
 **Today:**
 - `meetings::replace_lines` (`src/db/repos/meetings.rs:676`) replaces the
   lines but leaves `meeting_note_chunks`.
-- Each chunk covers line rowids up to its `last_line`. The new lines get
-  higher rowids, so the notes pass
+- Each chunk covers line rowids up to its `last_line`. The new lines
+  usually get higher rowids (not guaranteed: `meeting_lines` has no
+  AUTOINCREMENT), so the notes pass
   (`src/ai/recap.rs:1271`, `notes`):
   - treats them all as new;
   - summarises them into new chunks;
@@ -29,11 +30,26 @@ issue says.
 transaction. The Regenerate run that follows (already started by
 `retranscribe_run`) then summarises the new lines from scratch.
 
-**Items from the old chunks** (team meetings):
-- The same transaction deletes the meeting's untouched extracted items,
-  the ones `recap.rs:398` `eligible` selects: draft, open, not carried over.
-- Items the owner edited, closed or carried over stay.
-- The new chunks extract items again, so drafts are not duplicated.
+**Items stay, and are not extracted twice** (revised after the plan
+review):
+- Once a meeting's notes are written, every item is final
+  (`items::finalize`, `src/db/repos/items.rs:335`, sets `draft = 0`).
+  Transcribe again only runs after that. So no item can be told apart as
+  "untouched", and deleting by `draft` would match nothing.
+- **The meeting's items are kept as they are.** They are the owner's
+  list: some were edited, closed, filed or carried into a series.
+- **Re-anchored by time.** Each item's `source_line` is a line rowid,
+  and those rows are deleted. Rowids can be reused, so a stale anchor
+  could point at a different new line. In the same transaction, each item
+  whose source line belonged to the meeting is moved to the new line
+  nearest the old line's start time, the way bookmarks already move. An
+  item whose source line cannot be found keeps `NULL`.
+- **The notes run after Transcribe again extracts no items.** Its chunk
+  summaries are written, but the items parsed from them are dropped, so
+  the meeting does not get a second copy of every item. Series
+  continuations from those chunks are dropped too.
+- A changed transcript may support different items. The owner can edit
+  them, as before. Re-extracting them all is a separate choice for later.
 
 ### 2. Speakers carry over by time, not from the engine
 
@@ -46,9 +62,15 @@ work:
   wrong people.
 
 **Instead:** before deleting, `replace_lines` reads the old lines' `who`,
-`speaker`, `start` and `end`. Each new line takes the speaker of the old
-line on the same side (`who`) that overlaps it most in time. If no old
-line with a speaker overlaps it, the speaker is `None`.
+`speaker`, `start` and `end`. Each new line takes its side's `who` and the
+speaker of the old line on the same channel that overlaps it most in
+time:
+- Channel 0 is `me` or `room`. A line relabelled "someone in the room"
+  (`relabel_room`, `src/daemon/session.rs:6524`) stays `room`, and never
+  becomes "You".
+- Channel 1 is `them`, with its speaker number.
+- If nothing overlaps, the line keeps its default `who` (`me` or `them`)
+  and has no speaker.
 
 This keeps the live session's speaker separation, and the names given to
 it, whichever engine transcribes again. `add_line` already takes the
@@ -85,6 +107,9 @@ speaker argument (today `None`).
 
 ## Alternatives rejected
 
+- **Delete the old items and extract them again:** this loses the owner's
+  edits, closures, filings and series links. Every item is final by then,
+  so the untouched ones cannot be told apart.
 - **Take speaker numbers from a diarising batch call:** the numbers are
   per call and meaningless across calls (above).
 - **Keep the old chunks and mark them stale:** a second state to carry
@@ -97,11 +122,8 @@ speaker argument (today `None`).
 
 ## Risks
 
-- **Old items are deleted:**
-  - only untouched drafts go;
-  - if the new run's item extraction fails, the meeting has fewer items
-    until the owner regenerates;
-  - the notes failure notice already covers that case.
+- **Items may no longer match the new transcript.** They are kept on
+  purpose, and the owner edits them as before.
 - **A wrong speaker by overlap:** when two speakers talk over each other,
   a new line can take the wrong one. That is no worse than live
   separation, which already made the same split.
@@ -113,14 +135,15 @@ speaker argument (today `None`).
 
 - **`replace_lines` unit tests** with synthetic lines:
   - chunks are gone after a replace;
-  - untouched draft items are gone, and edited or closed items stay;
-  - speakers map by overlap, including no overlap, the other side, and a
-    tie broken by the larger overlap;
+  - every item stays, and its anchor moves to the nearest new line;
+  - speakers and `room` map by overlap, including no overlap, the other
+    channel, and a tie;
   - the existing bookmark and rollback tests still pass.
 - **The #131 Retranscribe daemon test** gains a meeting with note chunks
   and a speaker name:
   - after Transcribe again, the notes come only from new chunks;
-  - the named speaker still shows on the new lines.
+  - the named speaker still shows on the new lines;
+  - in a team meeting, the item count is unchanged.
 - **The measurement's numbers** go in the plan's Evidence, with the
   decision. If pausing is added: a daemon test where a recording starts
   mid-run, no piece is decoded until it stops, and `paused` is emitted.
