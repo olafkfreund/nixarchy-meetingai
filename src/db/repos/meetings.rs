@@ -688,9 +688,7 @@ fn carry<'a>(old: &'a [OldLine], line: &'a NewLine) -> (&'a str, Option<i64>) {
     for o in old.iter().filter(|o| mine(&o.who)) {
         let overlap = o.end.min(line.end) - o.start.max(line.start);
         if overlap > 0.0
-            && best.is_none_or(|(b, most)| {
-                overlap > most || (overlap == most && o.start < b.start)
-            })
+            && best.is_none_or(|(b, most)| overlap > most || (overlap == most && o.start < b.start))
         {
             best = Some((o, overlap));
         }
@@ -743,7 +741,10 @@ pub fn replace_lines(c: &Connection, meeting: &str, lines: &[NewLine]) -> Result
         })
         .collect::<rusqlite::Result<_>>()?;
     tx.execute("DELETE FROM line_bookmarks WHERE meeting_id=?1", [meeting])?;
-    tx.execute("DELETE FROM meeting_note_chunks WHERE meeting_id=?1", [meeting])?;
+    tx.execute(
+        "DELETE FROM meeting_note_chunks WHERE meeting_id=?1",
+        [meeting],
+    )?;
     tx.execute("DELETE FROM meeting_lines WHERE meeting_id=?1", [meeting])?;
     #[cfg(test)]
     if FAIL_AFTER_DELETE.with(std::cell::Cell::get) {
@@ -754,7 +755,9 @@ pub fn replace_lines(c: &Connection, meeting: &str, lines: &[NewLine]) -> Result
         let (who, speaker) = carry(&old, line);
         let id = add_line(&tx, meeting, who, speaker, &line.text, line.start, line.end)?;
         let rowid: i64 =
-            tx.query_row("SELECT rowid FROM meeting_lines WHERE id=?1", [&id], |r| r.get(0))?;
+            tx.query_row("SELECT rowid FROM meeting_lines WHERE id=?1", [&id], |r| {
+                r.get(0)
+            })?;
         placed.push((id, rowid, line.start));
     }
     let nearest = |at: f64| {
@@ -1121,8 +1124,14 @@ mod tests {
                 .find(|l| Some(&l.id) == line.as_ref())
                 .map(|l| l.text)
         };
-        assert_eq!(text_of(&by_id(&on_late).line).as_deref(), Some("near the end"));
-        assert_eq!(text_of(&by_id(&on_early).line).as_deref(), Some("at the start"));
+        assert_eq!(
+            text_of(&by_id(&on_late).line).as_deref(),
+            Some("near the end")
+        );
+        assert_eq!(
+            text_of(&by_id(&on_early).line).as_deref(),
+            Some("at the start")
+        );
         assert_eq!(by_id(&on_early).status, "done");
         assert_eq!(by_id(&on_late).text, "Ship the build");
         assert_eq!(by_id(&dangling).source_line, None);

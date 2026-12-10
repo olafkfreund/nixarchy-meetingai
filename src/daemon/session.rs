@@ -730,6 +730,8 @@ struct NotesJob {
     meeting: String,
     kind: NotesJobKind,
     saved_status: Option<&'static str>,
+    /// False after Transcribe again: the meeting keeps its items (#174).
+    extract_items: bool,
 }
 
 impl NotesJob {
@@ -2838,6 +2840,7 @@ impl Daemon {
             meeting: meeting.to_owned(),
             kind,
             saved_status: None,
+            extract_items: true,
         })
     }
 
@@ -5635,9 +5638,10 @@ impl Daemon {
         };
         self.emit("transcript.replaced", json!({"meeting": m}));
         let notes_failed = "Transcribed again; the notes could not be regenerated";
-        let Some(job) = job else {
+        let Some(mut job) = job else {
             return Ok(Some(notes_failed.into()));
         };
+        job.extract_items = false;
         let written = self
             .write_meeting_artifacts(job, false, false, &language)
             .await;
@@ -6397,6 +6401,7 @@ impl Daemon {
             &language,
             regenerate,
             !regenerate,
+            job.extract_items,
             |status| {
                 if status == "ready" {
                     Self::refresh_restored_source(&mut self.inner.lock(), meeting);
@@ -16034,6 +16039,114 @@ cat "$0.json"
             .await
             .unwrap();
         assert_eq!(notes["audio"], json!({"kept": false}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_keeps_items_speakers_and_drops_old_chunks() {
+        let d = daemon();
+        let (m, _) = retake_meeting(&d).await;
+        fake_engine(&d);
+        let anchored = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            c.execute(
+                "UPDATE meetings SET mode=?2 WHERE id=?1",
+                rusqlite::params![m, MeetingMode::TeamMeeting.as_str()],
+            )
+            .unwrap();
+            meetings::add_line(c, &m, "room", None, "an aside", 1.0, 3.0).unwrap();
+            let named = meetings::add_line(c, &m, "them", Some(2), "old remote", 2.0, 4.0).unwrap();
+            meetings::name_speaker(c, &m, "2", "Ines").unwrap();
+            let rowid: i64 = c
+                .query_row(
+                    "SELECT rowid FROM meeting_lines WHERE id=?1",
+                    [&named],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            meetings::add_chunk(
+                c,
+                &m,
+                &meetings::NoteChunk {
+                    t0: 0.0,
+                    t1: 72.0,
+                    last_line: rowid + 10,
+                    body: "OLDCHUNKMARKER summary".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            crate::db::items::insert(
+                c,
+                &crate::db::items::NewItem {
+                    meeting_id: &m,
+                    series_id: None,
+                    kind: "action",
+                    text: "Send the figures",
+                    owner: Some("Ines"),
+                    due: None,
+                    source_line: Some(rowid),
+                    origin_item: None,
+                    is_final: true,
+                },
+            )
+            .unwrap()
+        };
+        // A chat stub that answers every request with a team chunk carrying one item.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let provider = local_custom(&d, "lm-studio", &format!("http://{address}/test")).await;
+        // Set directly: `settings.set` sweeps kept audio while keeping is off.
+        d.inner.lock().settings.chat_provider = provider;
+        let server = std::thread::spawn(move || {
+            let content = "Notes.\n```json\n[{\"kind\":\"action\",\"text\":\"Send the figures again\",\"source_line\":1}]\n```";
+            let body = json!({"choices":[{"message":{"content": content}}]}).to_string();
+            let mut requests = Vec::new();
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                if socket.peek(&mut [0]).unwrap() == 0 {
+                    break;
+                }
+                let request = reply_to_provider_request(&mut socket, 200, &body);
+                requests.push(String::from_utf8(request).unwrap());
+            }
+            requests
+        });
+        let mut events = d.subscribe();
+        d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        let (_, done, _) = retranscribed(&mut events).await;
+        drop(std::net::TcpStream::connect(address).unwrap());
+        let requests = server.join().unwrap();
+        assert!(
+            done.get("error").is_none() && done.get("notice").is_none(),
+            "{done}"
+        );
+        assert!(!requests.is_empty(), "the notes were regenerated");
+        assert!(
+            requests.iter().all(|r| !r.contains("OLDCHUNKMARKER")),
+            "an old chunk reached the notes: {requests:?}"
+        );
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let items = crate::db::items::list(c, crate::db::items::Scope::Meeting(&m), None).unwrap();
+        assert_eq!(items.len(), 1, "no second copy: {items:?}");
+        assert_eq!(items[0].id, anchored);
+        let lines = meetings::lines(c, &m).unwrap();
+        let remote = lines
+            .iter()
+            .find(|l| l.start_time.round() as i64 == 2 && l.who == "them")
+            .unwrap();
+        assert_eq!(items[0].line.as_deref(), Some(remote.id.as_str()));
+        assert_eq!(remote.speaker, Some(2));
+        let names = meetings::speaker_names(c, &m).unwrap();
+        assert_eq!(meetings::label(&names, &remote.who, remote.speaker), "Ines");
+        let mine = lines
+            .iter()
+            .find(|l| l.start_time.round() as i64 == 1)
+            .unwrap();
+        assert_eq!(mine.who, "room", "the room aside stays in the room");
     }
 
     #[tokio::test(flavor = "multi_thread")]
