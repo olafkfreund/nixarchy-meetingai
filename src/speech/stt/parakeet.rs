@@ -174,7 +174,8 @@ fn load(hotwords: bool) -> Result<Decoder, String> {
 }
 
 /// Fill `slot` with `loader`'s decoder for `hotwords` if empty; a decoder already loaded is used
-/// whatever its mode. A failure is remembered for readiness.
+/// whatever its mode. A greedy failure is remembered for readiness; a hotword-mode failure is
+/// only returned, so turning the setting off brings Parakeet back without a restart.
 fn ensure(
     slot: &mut Option<Loaded>,
     hotwords: bool,
@@ -187,8 +188,10 @@ fn ensure(
                 *FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             Err(reason) => {
-                *FAILED.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((model_dir(), reason.clone()));
+                if !hotwords {
+                    *FAILED.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((model_dir(), reason.clone()));
+                }
                 return Err(format!("Parakeet model failed to load: {reason}"));
             }
         }
@@ -350,6 +353,12 @@ mod tests {
         );
         let ok: Decoder = Box::new(|_, _, _| String::new());
         assert!(ensure(&mut slot, false, |_| Ok(ok)).is_ok());
+        let failed = || FAILED.lock().unwrap().is_some();
+        assert!(!failed());
+        // A hotword-mode failure fails the call but leaves greedy Parakeet usable.
+        let mut empty: Option<Loaded> = None;
+        assert!(ensure(&mut empty, true, |_| Err("no vocab".into())).is_err());
+        assert!(!failed());
     }
 
     /// A loader that records the modes it was asked for; its decoder names its mode.

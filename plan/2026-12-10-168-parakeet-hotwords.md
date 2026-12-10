@@ -366,6 +366,15 @@ known load flakes pass when rerun alone.
   the plan orders them). The Transcribe-again test checks that the attendee
   comes first rather than the whole list.
 
+- **Signatures:** the decoder takes `&[String]` (empty when off) rather
+  than `Option<&[String]>`, and `warm` takes the mode for a first load
+  (`warm(on)`). Neither changes behaviour.
+- **A hotword-mode load failure is not remembered for readiness** (diff
+  review F1): it fails that preload with its reason, but turning the
+  setting off lets the next recording load greedy without a restart, as
+  the Rollback section says.
+- **`@` is stripped too,** with `/ : #`.
+
 ## Evidence
 
 - 1: examples/hotwords_eval.rs, tools/hotwords/distractors.txt
@@ -404,3 +413,10 @@ known load flakes pass when rerun alone.
 - claude r1 F10 the global mode flag would miss Nix-forced settings and other write paths => fixed (the mode is passed in with the phrases, no global)
 - claude r1 F11 a reload must empty the slot first, or two models are in memory => fixed (step 2 test)
 - claude r1 F12 a fake decoder cannot show which stream was used => fixed (stated; covered by step 5)
+- claude-diff r1: 6 findings
+- claude-diff r1 F1 a failed hotword-mode load set FAILED and blocked Parakeet in both modes until restart, defeating the Rollback => fixed (only greedy failures set FAILED; test a_failed_load_is_an_error_and_reported_until_the_path_changes, red with the condition removed)
+- claude-diff r1 F2 the setting is read twice (preload and SttHints) => rejected: a toggle between the two reads gives a beam decoder no phrases (plain stream) or a greedy decoder phrases it ignores; no wrong output
+- claude-diff r1 F3 a recording of another meeting and Transcribe again can overlap, and a toggle in that window lets one preload switch the mode under the other => rejected: needs a toggle during the overlap; the DECODE lock keeps every decode whole, and only the mode of later pieces changes
+- claude-diff r1 F4 dictation and other None callers load greedy into an empty slot even when the setting is on => rejected: costs one 2.5 s reload at the next recording start, no wrong output
+- claude-diff r1 F5 '@' may be hotword syntax in sherpa-onnx => fixed (stripped; test hotwords_keep_whole_phrases_in_order_and_strip_hotword_syntax)
+- claude-diff r1 F6 signature wording differs from the plan, not in Deviations => fixed (recorded in Deviations)

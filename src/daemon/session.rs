@@ -90,7 +90,7 @@ fn glossary(g: &crate::ai::glossary::Glossary) -> String {
 /// Hotword phrases for local Parakeet (#168): attendee names, corrected spans, then profile
 /// terms, whole, deduplicated, at most 40 of at most 4 words and 40 characters. Calendar text
 /// is untrusted: the characters sherpa-onnx reads as hotword syntax (`/` separator, `:` score,
-/// `#`) and control characters are removed, spaces collapsed, and an emptied phrase dropped.
+/// `#`, `@`) and control characters are removed, spaces collapsed, and an emptied phrase dropped.
 fn hotwords(g: &crate::ai::glossary::Glossary) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     g.names
@@ -100,7 +100,7 @@ fn hotwords(g: &crate::ai::glossary::Glossary) -> Vec<String> {
         .map(|raw| {
             raw.chars()
                 .map(|c| {
-                    if matches!(c, '/' | ':' | '#') || c.is_control() {
+                    if matches!(c, '/' | ':' | '#' | '@') || c.is_control() {
                         ' '
                     } else {
                         c
@@ -11082,7 +11082,7 @@ mod glossary_tests {
         let g = Glossary {
             names: vec![
                 "Kiran Rao".into(),
-                "Ines/Okafor :1.5 #team".into(),
+                "Ines/Okafor:#1.5 @team".into(),
                 "Line\nBreak\u{0}Here".into(),
                 "kiran rao".into(),
                 " : / # ".into(),
