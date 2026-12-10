@@ -98,6 +98,17 @@ impl Database {
                     "ALTER TABLE meetings ADD COLUMN mode TEXT NOT NULL DEFAULT 'general'",
                 )?;
             }
+            // Transcribe again (#174): items are never extracted again from lines up to here.
+            let has_items_kept: bool = connection.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('meetings') WHERE name = 'items_kept_through'",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_items_kept {
+                connection.execute_batch(
+                    "ALTER TABLE meetings ADD COLUMN items_kept_through INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
             let has_original: bool = connection.query_row(
                 "SELECT COUNT(*) > 0 FROM pragma_table_info('candidate_documents')
                  WHERE name = 'original'",

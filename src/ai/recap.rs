@@ -852,10 +852,11 @@ async fn chunk_pending(
     let (mut made, mut continued) = (0, Vec::new());
     loop {
         let owned = id.to_owned();
-        let (rows, names, read_at) = db(path, move |db| {
+        let (rows, names, read_at, kept) = db(path, move |db| {
             let last = meetings::chunks(db.connection(), &owned)?
                 .last()
                 .map_or(0, |c| c.last_line);
+            let kept = meetings::items_kept_through(db.connection(), &owned)?;
             let read_at = db.connection().query_row(
                 "SELECT strftime('%Y-%m-%d %H:%M:%f','now')",
                 [],
@@ -865,6 +866,7 @@ async fn chunk_pending(
                 meetings::lines_after(db.connection(), &owned, last)?,
                 meetings::speaker_names(db.connection(), &owned)?,
                 read_at,
+                kept,
             ))
         })
         .await?;
@@ -908,6 +910,10 @@ async fn chunk_pending(
             let line = spoken_line
                 .and_then(|s| lines[..n].iter().position(|l| l.id == s.id))
                 .map(|p| ids[p]);
+            // Lines from Transcribe again already have the meeting's kept items (#174).
+            if line.unwrap_or(ids[n - 1]) <= kept {
+                continue;
+            }
             let earlier = continuation(&open, item.continues_item.as_deref()).map(|e| {
                 (
                     e.clone(),
