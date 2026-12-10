@@ -55,6 +55,7 @@ fn valid(key: &str, value: &str) -> bool {
             | "auto_record_on_call"
             | "calendar_enabled"
             | "keep_audio"
+            | "parakeet_hotwords"
             | "gmail_drafts"
             | "reduce_motion"
             | "echo_gate"
@@ -194,6 +195,7 @@ mod tests {
     fn kept_audio_settings_are_checked() {
         assert!(valid("keep_audio", "false"));
         assert!(!valid("keep_audio", "yes"));
+        assert!(valid("parakeet_hotwords", "true") && !valid("parakeet_hotwords", "on"));
         assert!(valid("audio_keep_hours", "1") && valid("audio_keep_hours", "168"));
         assert!(!valid("audio_keep_hours", "0") && !valid("audio_keep_hours", "169"));
     }

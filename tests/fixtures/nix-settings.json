@@ -17,6 +17,7 @@
     "mcp_allow_record": "false",
     "mcp_allow_write": "false",
     "meeting_mode": "interviewer",
+    "parakeet_hotwords": "false",
     "reduce_motion": "true",
     "response_language": "English",
     "response_length": "Short",

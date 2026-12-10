@@ -152,7 +152,7 @@ pub async fn transcribe(
     wav: Vec<u8>,
     language: Option<&str>,
 ) -> Result<String, SttError> {
-    transcribe_with_prompt(config, wav, language, "").await
+    transcribe_with_prompt(config, wav, language, "", None).await
 }
 
 async fn transcribe_with_prompt(
@@ -160,6 +160,7 @@ async fn transcribe_with_prompt(
     wav: Vec<u8>,
     language: Option<&str>,
     prompt: &str,
+    hotwords: Option<&[String]>,
 ) -> Result<String, SttError> {
     let language = match (language, config.language.as_str()) {
         (Some(chosen), _) => Some(chosen),
@@ -170,7 +171,7 @@ async fn transcribe_with_prompt(
         transcribe_custom(config, custom, wav, language).await
     } else if let Some(provider) = SttProvider::by_id(&config.id) {
         match provider.wire {
-            SttWire::InProcess => transcribe_in_process(&config.id, wav).await,
+            SttWire::InProcess => transcribe_in_process(&config.id, wav, hotwords).await,
             SttWire::OpenAiMultipart => {
                 transcribe_openai(config, provider, wav, language, prompt).await
             }
@@ -405,6 +406,8 @@ fn deepgram_batch_url(
 pub struct SttHints {
     /// Names and terms (profile and meeting context) that the engine should spell right (OpenAI-compatible prompt).
     pub glossary: String,
+    /// Local Parakeet hotword phrases (#168): `None` when the setting is off.
+    pub hotwords: Option<Vec<String>>,
 }
 /// Channel, start, end (seconds) and samples of one utterance.
 pub type BatchChunk = (u8, f64, f64, Vec<f32>);
@@ -417,15 +420,20 @@ pub async fn transcribe_chunk(
     config: &ProviderConfig,
     samples: &[f32],
     prompt: &str,
+    hotwords: Option<&[String]>,
 ) -> Result<String, SttError> {
     let began = Instant::now();
-    let result = transcribe_with_prompt(config, to_wav(samples)?, None, prompt).await;
+    let result = transcribe_with_prompt(config, to_wav(samples)?, None, prompt, hotwords).await;
     if result.is_ok() {
         super::record_chunk_latency(began.elapsed().as_secs_f64());
     }
     result
 }
-async fn transcribe_in_process(id: &str, wav: Vec<u8>) -> Result<String, SttError> {
+async fn transcribe_in_process(
+    id: &str,
+    wav: Vec<u8>,
+    hotwords: Option<&[String]>,
+) -> Result<String, SttError> {
     // In-process engines take no prompt or language.
     let reader = hound::WavReader::new(std::io::Cursor::new(wav))
         .map_err(|e| SttError::Encode(e.to_string()))?;
@@ -443,7 +451,12 @@ async fn transcribe_in_process(id: &str, wav: Vec<u8>) -> Result<String, SttErro
         .map_err(|e| SttError::Encode(e.to_string()))?;
     let result = match id {
         "parakeet-local" => {
-            crate::speech::stt::parakeet::transcribe(samples, spec.sample_rate as i32).await
+            crate::speech::stt::parakeet::transcribe(
+                samples,
+                spec.sample_rate as i32,
+                hotwords.map(<[String]>::to_vec),
+            )
+            .await
         }
         _ => return Err(SttError::NotConfigured),
     };
@@ -1225,7 +1238,7 @@ async fn queue_chunks(
     system_requests: &mut std::collections::VecDeque<f64>,
     config: &ProviderConfig,
     filter: &LineFilter,
-    glossary: &str,
+    hints: &SttHints,
     tx: &mpsc::Sender<LiveEvent>,
 ) {
     while pending.len() < MAX_IN_FLIGHT
@@ -1235,12 +1248,13 @@ async fn queue_chunks(
             system_requests.push_back(start);
         }
         let config = config.clone();
-        let prompt = filter.prompt(channel, glossary);
+        let prompt = filter.prompt(channel, &hints.glossary);
+        let hotwords = hints.hotwords.clone();
         pending.push_back(Box::pin(async move {
-            let first = transcribe_chunk(&config, &samples, &prompt).await;
+            let first = transcribe_chunk(&config, &samples, &prompt, hotwords.as_deref()).await;
             let result = match first {
                 Err(SttError::NotConfigured | SttError::MissingKey) => first,
-                Err(_) => transcribe_chunk(&config, &samples, &prompt).await,
+                Err(_) => transcribe_chunk(&config, &samples, &prompt, hotwords.as_deref()).await,
                 Ok(_) => first,
             };
             (channel, start, end, result)
@@ -1333,7 +1347,7 @@ async fn batch_task(
                     if !handle_chunk_result(done, &mut system_requests, &mut failing_since, &mut filter, &tx, &mut error).await {
                         break;
                     }
-                    queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints.glossary, &tx).await;
+                    queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx).await;
                     let earliest = earliest_system(&system_requests, &waiting, &chunks);
                     emit_lines(&tx, filter.tick(chunks.now(), earliest, open_only_system_end(&system_requests, &waiting, &chunks))).await;
                 }
@@ -1343,7 +1357,7 @@ async fn batch_task(
                 let pcm: Vec<i16> = block.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
                 waiting.extend(chunks.push(&pcm));
                 for channel in (0u8..).zip(chunks.take_opened()).filter_map(|(c, opened)| opened.then_some(c)) { let _ = tx.send(LiveEvent::SpeechStarted { channel }).await; }
-                queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints.glossary, &tx).await;
+                queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx).await;
                 let earliest = earliest_system(&system_requests, &waiting, &chunks);
                 emit_lines(&tx, filter.tick(chunks.now(), earliest, open_only_system_end(&system_requests, &waiting, &chunks))).await;
             } }
@@ -1357,7 +1371,7 @@ async fn batch_task(
             &mut system_requests,
             &config,
             &filter,
-            &hints.glossary,
+            &hints,
             &tx,
         )
         .await;
@@ -1380,7 +1394,7 @@ async fn batch_task(
                 &mut system_requests,
                 &config,
                 &filter,
-                &hints.glossary,
+                &hints,
                 &tx,
             )
             .await;
@@ -1837,11 +1851,11 @@ mod tests {
     #[tokio::test]
     async fn in_process_dispatch_ignores_prompt_and_keeps_parakeet() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
-        crate::speech::stt::parakeet::set_decoder(Box::new(|_, _| "parakeet".into()));
+        crate::speech::stt::parakeet::set_decoder(Box::new(|_, _, _| "parakeet".into()));
         let wav = to_wav(&[0.1; 16_000]).unwrap();
         let config = ProviderConfig::new("parakeet-local", "", "");
         assert_eq!(
-            transcribe_with_prompt(&config, wav, None, "secret glossary")
+            transcribe_with_prompt(&config, wav, None, "secret glossary", None)
                 .await
                 .unwrap(),
             "parakeet"
@@ -1851,7 +1865,7 @@ mod tests {
     #[tokio::test]
     async fn parakeet_batch_keeps_channel_and_times_and_flushes_on_stop() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
-        crate::speech::stt::parakeet::set_decoder(Box::new(|_, samples| {
+        crate::speech::stt::parakeet::set_decoder(Box::new(|_, samples, _| {
             let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
             if peak < 0.3 {
                 "hello from the microphone"
@@ -1893,13 +1907,45 @@ mod tests {
         assert!(lines[1].start.abs() < 0.01 && lines[1].end > 1.0);
     }
 
+    #[tokio::test]
+    async fn parakeet_batch_passes_the_hotword_phrases() {
+        let _one_at_a_time = DECODER_TESTS.lock().await;
+        for (hotwords, want) in [
+            (
+                Some(vec!["Kiran Rao".to_owned()]),
+                vec!["Kiran Rao".to_owned()],
+            ),
+            (None, Vec::new()),
+        ] {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = seen.clone();
+            crate::speech::stt::parakeet::set_decoder(Box::new(move |_, _, phrases| {
+                log.lock().unwrap().push(phrases.to_vec());
+                "words".to_owned()
+            }));
+            let config = ProviderConfig::new("parakeet-local", "", "");
+            let hints = SttHints {
+                hotwords,
+                ..Default::default()
+            };
+            let mut live = LiveTranscriber::connect_batch(config, hints);
+            let audio: Vec<f32> = (0..16_000).flat_map(|_| [0.2, 0.4]).collect();
+            live.push(&audio).await.unwrap();
+            live.finish();
+            while live.next_event().await.is_some() {}
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "both channels decoded");
+            assert!(seen.iter().all(|p| *p == want), "{seen:?}");
+        }
+    }
+
     /// Stopping while the request slots are full still transcribes every utterance:
     /// the final chunks wait for a slot instead of failing as "fell behind".
     #[tokio::test]
     async fn stop_with_full_request_slots_keeps_every_line() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
         let mut said = 0;
-        crate::speech::stt::parakeet::set_decoder(Box::new(move |_, samples| {
+        crate::speech::stt::parakeet::set_decoder(Box::new(move |_, samples, _| {
             std::thread::sleep(Duration::from_millis(150));
             let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
             said += 1;
@@ -1947,7 +1993,7 @@ mod tests {
     #[tokio::test]
     async fn a_failing_chunk_becomes_a_notice_and_the_rest_still_come_out() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
-        crate::speech::stt::parakeet::set_decoder(Box::new(|_, samples| {
+        crate::speech::stt::parakeet::set_decoder(Box::new(|_, samples, _| {
             let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
             assert!(!(0.25..0.35).contains(&peak), "fake engine failure");
             format!("line level {peak:.1}")
@@ -2030,7 +2076,7 @@ mod tests {
     async fn a_slow_engine_with_ten_waiting_chunks_keeps_every_line_in_order() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
         let mut said = 0;
-        crate::speech::stt::parakeet::set_decoder(Box::new(move |_, _| {
+        crate::speech::stt::parakeet::set_decoder(Box::new(move |_, _, _| {
             std::thread::sleep(Duration::from_millis(50));
             said += 1;
             format!("remark number {said}")

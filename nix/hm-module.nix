@@ -58,6 +58,7 @@ let
     brief_minutes = briefMinutes;
     keep_audio = keepAudio;
     audio_keep_hours = audioKeepHours;
+    parakeet_hotwords = parakeetHotwords;
     export_folder = exportFolder;
     capture_exclude_apps = captureExcludeApps;
     calendar_enabled = calendarEnabled;
@@ -308,6 +309,7 @@ in
       briefMinutes = nullable (lib.types.ints.between 0 10) "Minutes before a calendar meeting with a call link that a brief is offered (default 5; 0 turns it off).";
       keepAudio = nullable bool "Keep meeting audio, encrypted, for a short time to transcribe again (off by default; about 230 MB per hour).";
       audioKeepHours = nullable (lib.types.ints.between 1 168) "Hours kept meeting audio lives after its meeting (default 24).";
+      parakeetHotwords = nullable bool "Give local Parakeet the meeting's names and terms as hotwords (off by default; names come out right more often, other words slightly less; applies from the next recording).";
       exportFolder = nullable str "Folder for exported meeting notes, screenshots and documents (plain files; readable by you only).";
       captureExcludeApps = nullable str "Apps whose audio is left out of system capture, comma-separated (default: Nixi, the voice assistant); empty records all.";
       calendarEnabled = nullable bool "Name sessions from the calendar (read-only, through `gog`; off by default).";

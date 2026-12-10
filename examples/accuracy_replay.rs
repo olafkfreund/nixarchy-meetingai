@@ -370,7 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
 
     if parakeet::model_dir().is_some() {
-        parakeet::preload()?;
+        parakeet::preload(false)?;
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -521,7 +521,7 @@ async fn replay(
                     "{}",
                     serde_json::json!({"kind":"chunk","channel":channel,"start":start,"end":end,"closed":closed})
                 );
-                let text = transcribe_chunk(&config, &samples, "").await?;
+                let text = transcribe_chunk(&config, &samples, "", None).await?;
                 if !text.is_empty() {
                     print_line(&line(channel, start, end, text), None);
                 }
@@ -533,7 +533,7 @@ async fn replay(
                 "{}",
                 serde_json::json!({"kind":"chunk","channel":channel,"start":start,"end":end,"closed":closed})
             );
-            let text = transcribe_chunk(&config, &samples, "").await?;
+            let text = transcribe_chunk(&config, &samples, "", None).await?;
             if !text.is_empty() {
                 print_line(&line(channel, start, end, text), None);
             }
@@ -541,7 +541,14 @@ async fn replay(
         return Ok(());
     }
 
-    let mut live = LiveTranscriber::connect_config_with(&config, SttHints { glossary }).await?;
+    let mut live = LiveTranscriber::connect_config_with(
+        &config,
+        SttHints {
+            glossary,
+            ..Default::default()
+        },
+    )
+    .await?;
     let block_samples = 3_200usize; // 100 ms of stereo 16 kHz (1,600 frames)
     let silence_f32 = vec![0.0_f32; block_samples];
     let silence_i16 = vec![0_i16; block_samples];
