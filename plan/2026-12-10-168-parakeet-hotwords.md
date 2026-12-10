@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 168
 spec: spec/2026-12-10-168-parakeet-hotwords.md
 tiers:
