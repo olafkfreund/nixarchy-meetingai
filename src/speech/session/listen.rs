@@ -58,6 +58,8 @@ pub struct SessionConfig {
     pub system_audio: bool,
     /// Monitor source identifier for system audio, or `None` for the default output.
     pub output_device: Option<String>,
+    /// Lower-cased application names left out of system audio (#141); empty records the sink.
+    pub capture_exclude: Vec<String>,
     /// Speech provider settings carried for the daemon's live stream.
     pub speech: Option<ProviderConfig>,
     /// Suppress system audio leaking into an un-cancelled microphone.
@@ -232,6 +234,13 @@ pub struct ListenSession {
     mic: Option<Microphone>,
     sys: Option<SystemAudio>,
     output_device: Option<String>,
+    capture_exclude: Vec<String>,
+    /// The fallback notice of per-stream capture is shown once per recording (#141).
+    exclude_notice_sent: bool,
+    /// Whole-sink samples for the echo gate while per-stream capture leaves apps out (#141).
+    reference: std::collections::VecDeque<f32>,
+    /// Whether the system recorder supplies that reference.
+    use_reference: bool,
     assembler: StereoAssembler,
     echo_gate: Option<EchoGate>,
     pending_audio: Option<(Vec<f32>, Vec<f32>)>,
@@ -272,7 +281,11 @@ impl ListenSession {
         let sys = if let Some(ref mic_handle) = mic
             && config.system_audio
         {
-            match SystemAudio::start(config.output_device.as_deref()) {
+            match SystemAudio::start(
+                config.output_device.as_deref(),
+                &config.capture_exclude,
+                config.echo_gate,
+            ) {
                 Ok(sys_handle) => {
                     events.push(SessionEvent::Started {
                         device: format_combined_device(
@@ -312,6 +325,10 @@ impl ListenSession {
             mic,
             sys,
             output_device: config.output_device.clone(),
+            capture_exclude: config.capture_exclude.clone(),
+            exclude_notice_sent: false,
+            reference: std::collections::VecDeque::new(),
+            use_reference: false,
             echo_gate,
             pending_audio: None,
             started_at: now,
@@ -376,7 +393,11 @@ impl ListenSession {
         &mut self,
         lock: Option<(&mut crate::audio::microphone::Transition, &Arc<PauseGate>)>,
     ) -> Vec<SessionEvent> {
-        match SystemAudio::start(self.output_device.as_deref()) {
+        match SystemAudio::start(
+            self.output_device.as_deref(),
+            &self.capture_exclude,
+            self.echo_gate.is_some(),
+        ) {
             Ok(sys_handle) => {
                 if let Some((t, gate)) = lock {
                     let (queue, hook) = sys_handle.pause_link(gate);
@@ -467,6 +488,12 @@ impl ListenSession {
         let mut events = Vec::new();
         if self.sys.as_ref().is_some_and(SystemAudio::take_swapped) {
             self.assembler.align_system();
+            self.reference.clear();
+        }
+        if let Some(notice) = self.sys.as_ref().and_then(SystemAudio::take_notice)
+            && !std::mem::replace(&mut self.exclude_notice_sent, true)
+        {
+            events.push(SessionEvent::Notice(notice));
         }
         if let Some(name) = self.sys.as_ref().and_then(SystemAudio::take_moved) {
             events.push(SessionEvent::Notice(format!(
@@ -488,6 +515,18 @@ impl ListenSession {
             .as_ref()
             .map(|s| s.take(MAX_CHANNEL_SAMPLES))
             .unwrap_or_default();
+        let reference = self
+            .sys
+            .as_ref()
+            .and_then(|s| s.take_reference(MAX_CHANNEL_SAMPLES));
+        self.use_reference = reference.is_some();
+        if let Some(reference) = reference {
+            self.reference.extend(reference);
+            let excess = self.reference.len().saturating_sub(MAX_CHANNEL_SAMPLES);
+            self.reference.drain(..excess);
+        } else {
+            self.reference.clear();
+        }
 
         events.extend(self.feed(Instant::now(), &mic_samples, &sys_samples));
 
@@ -524,6 +563,7 @@ impl ListenSession {
         let current_elapsed = now.duration_since(self.started_at);
         if self.paused {
             self.elapsed = current_elapsed;
+            self.reference.clear();
             return Vec::new();
         }
         let due_samples = Self::due_samples(current_elapsed);
@@ -536,6 +576,7 @@ impl ListenSession {
                 &mut self.echo_gate,
                 &mut self.pending_audio,
                 vec![0.0; FRAME * 2],
+                None,
             ) {
                 events.push(SessionEvent::Audio(ready));
             }
@@ -563,9 +604,13 @@ impl ListenSession {
                 break;
             };
             self.emitted_samples += FRAME;
-            if let Some(ready) =
-                Self::queue_audio(&mut self.echo_gate, &mut self.pending_audio, frame)
-            {
+            let reference = self.reference_frame();
+            if let Some(ready) = Self::queue_audio(
+                &mut self.echo_gate,
+                &mut self.pending_audio,
+                frame,
+                reference,
+            ) {
                 events.push(SessionEvent::Audio(ready));
             }
         }
@@ -605,9 +650,13 @@ impl ListenSession {
                 ));
             }
             while let Some(frame) = self.assembler.pull_finishing() {
-                if let Some(ready) =
-                    Self::queue_audio(&mut self.echo_gate, &mut self.pending_audio, frame)
-                {
+                let reference = self.reference_frame();
+                if let Some(ready) = Self::queue_audio(
+                    &mut self.echo_gate,
+                    &mut self.pending_audio,
+                    frame,
+                    reference,
+                ) {
                     events.push(SessionEvent::Audio(ready));
                 }
             }
@@ -632,16 +681,48 @@ impl ListenSession {
         self.assembler.configure_system(false);
     }
 
+    /// One frame of the echo gate's reference; None without a reference or a full frame of it,
+    /// so the gate then judges the mix rather than padding that would make the reference late.
+    /// A backlog beyond two frames is dropped from its oldest end, so it never lags the mic.
+    fn reference_frame(&mut self) -> Option<Vec<f32>> {
+        if !self.use_reference || self.echo_gate.is_none() || self.reference.len() < FRAME {
+            return None;
+        }
+        let excess = self.reference.len().saturating_sub(2 * FRAME);
+        self.reference.drain(..excess);
+        Some(self.reference.drain(..FRAME).collect())
+    }
+
+    /// With `reference` (#141), the gate judges the mic against that whole-sink signal and only
+    /// its mic decision is kept: the system channel the frame carries is never replaced.
     fn queue_audio(
         gate: &mut Option<EchoGate>,
         pending: &mut Option<(Vec<f32>, Vec<f32>)>,
         mut samples: Vec<f32>,
+        reference: Option<Vec<f32>>,
     ) -> Option<Vec<f32>> {
         let Some(gate) = gate else {
             return Some(samples);
         };
         let original = samples.clone();
-        gate.process(&mut samples);
+        match reference {
+            Some(reference) => {
+                let mut judged = samples.clone();
+                for (pair, sample) in judged.as_chunks_mut::<2>().0.iter_mut().zip(reference) {
+                    pair[1] = sample;
+                }
+                gate.process(&mut judged);
+                for (pair, decided) in samples
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(judged.as_chunks::<2>().0.iter())
+                {
+                    pair[0] = decided[0];
+                }
+            }
+            None => gate.process(&mut samples),
+        }
         let previous = pending.replace((samples, original));
         previous.map(|(mut gated, raw)| {
             if gate.protecting() {
@@ -674,6 +755,10 @@ impl ListenSession {
             mic: None,
             sys: None,
             output_device: None,
+            capture_exclude: Vec::new(),
+            exclude_notice_sent: false,
+            reference: std::collections::VecDeque::new(),
+            use_reference: false,
             assembler: StereoAssembler::new(false),
             echo_gate: echo_gate.then(EchoGate::default),
             pending_audio: None,
@@ -826,6 +911,24 @@ mod tests {
             .count();
         assert_eq!(frames, 2, "{events:?}");
         assert!(!events.iter().any(|e| matches!(e, SessionEvent::Failed(_))));
+    }
+
+    #[test]
+    fn the_capture_fallback_notice_shows_once_per_recording() {
+        let mut session = idle_session(true);
+        session.mic = Some(Microphone::running_for_test());
+        session.assembler.configure_system(true);
+        let notices = |events: Vec<SessionEvent>| {
+            events
+                .into_iter()
+                .filter(|event| matches!(event, SessionEvent::Notice(_)))
+                .count()
+        };
+        session.sys = Some(SystemAudio::fell_back_for_test());
+        assert_eq!(notices(session.pump()), 1);
+        // System capture turned off and on: a new recorder falls back again, but stays quiet.
+        session.sys = Some(SystemAudio::fell_back_for_test());
+        assert_eq!(notices(session.pump()), 0);
     }
 
     #[test]
@@ -1021,12 +1124,97 @@ mod tests {
         assert_eq!(frames_pulled, MAX_CHANNEL_SAMPLES / FRAME);
     }
 
+    /// Noise whose level changes every 10 ms, as the echo gate's own tests use (#141).
+    fn varying_noise(frames: usize, mut state: u32) -> Vec<f32> {
+        let mut level = 0.0;
+        (0..frames * FRAME)
+            .map(|i| {
+                if i % 160 == 0 {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    level = 0.2 + (state % 800) as f32 / 1_000.0;
+                }
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                level * (state as f32 / u32::MAX as f32 * 2.0 - 1.0)
+            })
+            .collect()
+    }
+
+    /// Frames whose mic hears the assistant (`reference`, at 0.55) and whose system channel is
+    /// the allowed mix (a constant 0.05); returns the emitted mic and system samples.
+    fn gate_with(reference: bool) -> (Vec<f32>, Vec<f32>) {
+        let assistant = varying_noise(40, 1);
+        let mut gate = Some(EchoGate::default());
+        let mut pending = None;
+        let mut emitted = Vec::new();
+        for chunk in assistant.as_chunks::<FRAME>().0 {
+            let frame: Vec<f32> = chunk.iter().flat_map(|&a| [0.55 * a, 0.05]).collect();
+            let r = reference.then(|| chunk.to_vec());
+            if let Some(out) = ListenSession::queue_audio(&mut gate, &mut pending, frame, r) {
+                emitted.extend(out);
+            }
+        }
+        if let Some((_, original)) = pending.take() {
+            emitted.extend(original);
+        }
+        let pairs = emitted.as_chunks::<2>().0;
+        (
+            pairs.iter().map(|p| p[0]).collect(),
+            pairs.iter().map(|p| p[1]).collect(),
+        )
+    }
+
+    fn zeroed_frames(mic: &[f32], from: usize) -> usize {
+        mic.as_chunks::<FRAME>().0[from..]
+            .iter()
+            .filter(|f| f.iter().all(|s| *s == 0.0))
+            .count()
+    }
+
+    #[test]
+    fn the_reference_lets_the_gate_see_the_assistant_and_never_reaches_the_system_channel() {
+        let (mic, system) = gate_with(true);
+        assert_eq!(mic.len(), 40 * FRAME);
+        // The emitted system channel is the allowed mix, sample for sample, flush included.
+        assert!(system.iter().all(|s| *s == 0.05));
+        assert!(
+            zeroed_frames(&mic, 10) >= 24,
+            "{} of 30 frames gated",
+            zeroed_frames(&mic, 10)
+        );
+        // Without the reference the gate compares the mic with the mix and keeps the assistant.
+        let (mic, system) = gate_with(false);
+        assert!(system.iter().all(|s| *s == 0.05));
+        assert_eq!(zeroed_frames(&mic, 10), 0);
+    }
+
+    #[test]
+    fn the_reference_is_cleared_on_a_swap_and_on_a_pause() {
+        let mut session = idle_session(true);
+        session.mic = Some(Microphone::running_for_test());
+        session.assembler.configure_system(true);
+        session.reference.extend([0.5; 1600]);
+        session.sys = Some(SystemAudio::moved_for_test("new output"));
+        let _ = session.pump();
+        assert!(
+            session.reference.is_empty(),
+            "a swap realigns the reference with the system queue"
+        );
+        session.reference.extend([0.5; 1600]);
+        session.paused = true;
+        let _ = session.feed(Instant::now(), &[], &[]);
+        assert!(session.reference.is_empty(), "a pause drops the reference");
+    }
+
     #[test]
     fn disabled_echo_gate_returns_frame_without_buffering() {
         let mut gate = None;
         let mut pending = None;
         let input: Vec<f32> = (0..(FRAME * 2)).map(|i| (i as f32) * 0.001).collect();
-        let out = ListenSession::queue_audio(&mut gate, &mut pending, input.clone());
+        let out = ListenSession::queue_audio(&mut gate, &mut pending, input.clone(), None);
         assert_eq!(out, Some(input));
         assert!(pending.is_none());
     }
@@ -1042,6 +1230,7 @@ mod tests {
             &mut session.echo_gate,
             &mut session.pending_audio,
             first.clone(),
+            None,
         );
         assert!(first_out.is_none());
 
@@ -1049,6 +1238,7 @@ mod tests {
             &mut session.echo_gate,
             &mut session.pending_audio,
             second.clone(),
+            None,
         );
         assert_eq!(second_out, Some(first));
 

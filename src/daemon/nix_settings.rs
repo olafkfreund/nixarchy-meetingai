@@ -71,6 +71,7 @@ fn valid(key: &str, value: &str) -> bool {
             "brief_minutes" => value.parse::<u32>().is_ok_and(|n| n <= 10),
             "audio_keep_hours" => value.parse::<u32>().is_ok_and(|n| (1..=168).contains(&n)),
             "text_scale" => value.parse::<u32>().is_ok_and(|n| (80..=160).contains(&n)),
+            "capture_exclude_apps" => value.chars().count() <= 500,
             _ => true,
         }
 }
@@ -195,6 +196,13 @@ mod tests {
         assert!(!valid("keep_audio", "yes"));
         assert!(valid("audio_keep_hours", "1") && valid("audio_keep_hours", "168"));
         assert!(!valid("audio_keep_hours", "0") && !valid("audio_keep_hours", "169"));
+    }
+
+    #[test]
+    fn capture_exclude_apps_is_bounded_text() {
+        assert!(valid("capture_exclude_apps", "Nixi, Spotify"));
+        assert!(valid("capture_exclude_apps", ""));
+        assert!(!valid("capture_exclude_apps", &"a".repeat(501)));
     }
 
     #[test]

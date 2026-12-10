@@ -190,6 +190,8 @@ pub struct Settings {
     pub input_device: String,
     /// Preferred system audio monitor device identifier.
     pub output_device: String,
+    /// Apps whose audio is left out of system capture, comma-separated (#141); empty: none.
+    pub capture_exclude_apps: String,
     /// Selected speech-to-text provider ID.
     pub speech_provider: String,
     /// Speech recognition model name.
@@ -273,6 +275,7 @@ impl Default for Settings {
             use_image_on_send: false,
             input_device: String::new(),
             output_device: String::new(),
+            capture_exclude_apps: "Nixi".into(),
             speech_provider: "parakeet-local".into(),
             speech_model: String::new(),
             speech_language: String::new(),
@@ -364,6 +367,15 @@ fn resolve_follow_up_prompt(stored: Option<&str>) -> String {
 }
 
 impl Settings {
+    /// `capture_exclude_apps` split on commas, trimmed and lower-cased, empty entries dropped.
+    pub fn capture_exclude(&self) -> Vec<String> {
+        self.capture_exclude_apps
+            .split(',')
+            .map(|a| a.trim().to_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect()
+    }
+
     /// Reads all stored settings from `database`, filling in defaults and clamping out-of-range values.
     pub fn load(database: &Database) -> Result<Self> {
         let map = store::all(database.connection())?;
@@ -394,6 +406,7 @@ impl Settings {
             use_image_on_send: flag("use_image_on_send", defaults.use_image_on_send),
             input_device: text("input_device", &defaults.input_device),
             output_device: text("output_device", &defaults.output_device),
+            capture_exclude_apps: text("capture_exclude_apps", &defaults.capture_exclude_apps),
             speech_provider: text("speech_provider", &defaults.speech_provider),
             speech_model: text("speech_model", &defaults.speech_model),
             speech_language: text("speech_language", &defaults.speech_language),
@@ -476,7 +489,7 @@ impl Settings {
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 51] {
+    fn pairs(&self) -> [(&'static str, String); 52] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -487,6 +500,7 @@ impl Settings {
             ("use_image_on_send", self.use_image_on_send.to_string()),
             ("input_device", self.input_device.clone()),
             ("output_device", self.output_device.clone()),
+            ("capture_exclude_apps", self.capture_exclude_apps.clone()),
             ("speech_provider", self.speech_provider.clone()),
             ("speech_model", self.speech_model.clone()),
             (
@@ -695,6 +709,7 @@ mod tests {
             use_image_on_send: true,
             input_device: "usb-mic".into(),
             output_device: "hdmi-sink".into(),
+            capture_exclude_apps: "Nixi, Spotify".into(),
             speech_provider: "deepgram".into(),
             speech_model: "nova-2".into(),
             speech_language: "nb".into(),
@@ -784,6 +799,28 @@ mod tests {
         assert_eq!(Settings::load(&database).unwrap().audio_keep_hours, 1);
         Settings::set(&database, "keep_audio", "true").unwrap();
         assert!(Settings::load(&database).unwrap().keep_audio);
+    }
+
+    #[test]
+    fn capture_exclude_apps_default_to_the_assistant_and_keep_an_empty_value() {
+        let database = database();
+        let loaded = Settings::load(&database).unwrap();
+        assert_eq!(loaded.capture_exclude_apps, "Nixi");
+        assert_eq!(loaded.capture_exclude(), ["nixi"]);
+        Settings::set(&database, "capture_exclude_apps", "").unwrap();
+        let loaded = Settings::load(&database).unwrap();
+        assert_eq!(loaded.capture_exclude_apps, "");
+        assert!(loaded.capture_exclude().is_empty());
+        Settings::set(
+            &database,
+            "capture_exclude_apps",
+            " Nixi ,  Spotify,,FireFox ",
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::load(&database).unwrap().capture_exclude(),
+            ["nixi", "spotify", "firefox"]
+        );
     }
 
     #[test]

@@ -59,6 +59,7 @@ let
     keep_audio = keepAudio;
     audio_keep_hours = audioKeepHours;
     export_folder = exportFolder;
+    capture_exclude_apps = captureExcludeApps;
     calendar_enabled = calendarEnabled;
     gmail_drafts = gmailDrafts;
     speech_provider = speechProvider;
@@ -308,6 +309,7 @@ in
       keepAudio = nullable bool "Keep meeting audio, encrypted, for a short time to transcribe again (off by default; about 230 MB per hour).";
       audioKeepHours = nullable (lib.types.ints.between 1 168) "Hours kept meeting audio lives after its meeting (default 24).";
       exportFolder = nullable str "Folder for exported meeting notes, screenshots and documents (plain files; readable by you only).";
+      captureExcludeApps = nullable str "Apps whose audio is left out of system capture, comma-separated (default: Nixi, the voice assistant); empty records all.";
       calendarEnabled = nullable bool "Name sessions from the calendar (read-only, through `gog`; off by default).";
       gmailDrafts = nullable bool "Offer to save a follow-up email as a Gmail draft through `gog`; never sent (off by default).";
       speechProvider = nullable str "Speech-to-text provider (`parakeet-local` (the default), `deepgram-stt`, or `openai-compatible-stt`).";

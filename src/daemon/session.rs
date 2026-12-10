@@ -4800,7 +4800,7 @@ impl Daemon {
         } else {
             false
         };
-        let (stop, speech, device, output_device, system, echo_gate) = {
+        let (stop, speech, device, output_device, system, echo_gate, capture_exclude) = {
             let mut guard = self.inner.lock();
             let g = &mut *guard;
             if g.finishing_meeting.is_some() && g.recording.is_none() {
@@ -4963,6 +4963,7 @@ impl Daemon {
                 Some(g.settings.output_device.clone()).filter(|d| !d.is_empty()),
                 g.system,
                 g.settings.echo_gate,
+                g.settings.capture_exclude(),
             )
         };
         struct RecordingSlot<'a> {
@@ -5004,6 +5005,7 @@ impl Daemon {
                 device,
                 system_audio: system,
                 output_device,
+                capture_exclude,
                 speech: speech.clone(),
                 echo_gate,
                 pause,
@@ -16984,6 +16986,10 @@ cat "$0.json"
             (
                 "settings.set",
                 json!({"key": "mcp_allow_record", "value": true}),
+            ),
+            (
+                "settings.set",
+                json!({"key": "capture_exclude_apps", "value": ""}),
             ),
             ("attachment.preview", json!({"path": "/etc/hostname"})),
             ("record.tap", json!({})),

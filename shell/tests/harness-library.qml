@@ -90,6 +90,7 @@ ShellRoot {
                 overlay.showLibrary("settings");   // the session list loads on a tab change
             } else if (root.phase === 5) {
                 root.out.writeLabel = root.visibleText(card, "Let AI agents change items and speaker names") !== "";   // the override, not the daemon's label
+                root.out.excludeLabel = root.visibleText(card, "Leave out these apps' audio") !== "";   // #141
                 root.out.gmailHint = root.visibleText(card, "Offer to save follow-up emails as Gmail drafts — gog is not installed or not signed in") !== "";   // #154
                 overlay.showLibrary("restore");
             } else if (root.phase === 7) {

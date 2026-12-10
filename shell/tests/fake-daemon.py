@@ -210,6 +210,7 @@ DATA = {
         {"key": "keep_audio", "label": "Keep audio", "value": False},   # the Library's label override names it (#131)
         {"key": "audio_keep_hours", "label": "Audio keep hours", "value": 24},
         {"key": "mcp_allow_write", "label": "Mcp allow write", "value": False},   # the Library's label override names it (#133)
+        {"key": "capture_exclude_apps", "label": "Capture exclude apps", "value": "Nixi"},   # #141, named by the override too
         {"key": "gmail_drafts", "label": "Gmail drafts", "value": True},   # on, with gog not ready: the hint shows (#154)
     ],
     "series.list": [],
