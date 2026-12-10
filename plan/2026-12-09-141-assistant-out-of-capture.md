@@ -270,6 +270,8 @@ database, ignored.
 - Diff review: the reference is used only while its recorder runs and has a full frame, its backlog is capped at two frames, and it is never zero-padded. The fallback sets `swapped`, so the session realigns.
 - Diff review: only `new` and `remove` sink-input events trigger a re-list.
 - Diff review: `spawn_recording` retries ETXTBSY briefly. Tests write fake scripts while other tests fork, and a stream recorder started by the mixer could otherwise see a busy file and fall back.
+- After merging main: a stream recorder that fails to start falls back only if its stream is still listed. A short sound, such as a notification, can end within the recorder's 200 ms start check; before this, one would make the rest of the recording capture the whole output. The capture tests found it under load.
+- After merging main: one ETXTBSY retry (`spawn_retrying_busy`, up to 2 s) covers the stream recorders and the `pactl subscribe` launch. Tests launch freshly written fake scripts while others fork, and the subscriber had no retry.
 
 ## Evidence
 
@@ -288,6 +290,9 @@ database, ignored.
 
 - 1: `timeout 900 nix develop -c cargo test --lib -- settings capture_exclude mcp_may_send` → 34 passed (default Nixi, an empty value survives, mixed-case list split and lower-cased, Nix bounded text, settings.set from mcp refused)
 - 1: `nix build .#checks.x86_64-linux.docs-match .#checks.x86_64-linux.hm-settings-file` → rc 0
+- 2: after merging main, `timeout 600 nix develop -c cargo test --lib -- system_audio` → 35 passed, 30 runs in a row
+- 2 red: without the still-listed check, the same command 30 times → 26 failed (a_stream_that_ends_is_let_go_without_a_fallback, left: (1, 1) right: (1, 0): the whole output was recorded after "stream 1: no audio server or parec recorder is available"); without the subscriber retry, change_events_do_not_relist_but_new_ones_do and an_excluded_stream_appearing_between_polls_is_never_recorded timed out after "Text file busy (os error 26)" on the fake subscriber
+- 2: `timeout 1800 nix develop -c cargo test` → lib 799 passed; the known flake refresh_failure_preserves_the_saved_row failed under load and passed alone; all integration suites ok; clippy clean
 
 ## Review triage
 

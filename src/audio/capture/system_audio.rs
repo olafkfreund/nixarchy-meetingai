@@ -126,6 +126,22 @@ fn spawn_stream_recorder(
     )
 }
 
+/// ETXTBSY: another fork held the program open for writing (a freshly written script, as in
+/// the tests; a busy host stretches it past half a second). Retry for up to 2 s.
+fn spawn_retrying_busy(spawn: impl Fn() -> std::io::Result<Child>) -> std::io::Result<Child> {
+    let mut started = spawn();
+    for _ in 0..80 {
+        match &started {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                thread::sleep(Duration::from_millis(25));
+                started = spawn();
+            }
+            _ => break,
+        }
+    }
+    started
+}
+
 fn spawn_recording(
     program: &str,
     target: &[&str],
@@ -145,18 +161,7 @@ fn spawn_recording(
             .stderr(Stdio::null())
             .spawn()
     };
-    // ETXTBSY: another fork briefly held the program open for writing (a fresh script); retry.
-    let mut started = spawn();
-    for _ in 0..20 {
-        match &started {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
-                thread::sleep(Duration::from_millis(25));
-                started = spawn();
-            }
-            _ => break,
-        }
-    }
-    let mut child = started.map_err(|error| {
+    let mut child = spawn_retrying_busy(spawn).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             SystemAudioError::NoServer
         } else {
@@ -937,6 +942,15 @@ impl MixCtx {
         self.restart_fallback(shared, &monitor, generation);
     }
 
+    /// Whether stream `index` is still playing on `sink`; a failed listing counts as yes.
+    fn still_listed(&self, index: u32, sink: u32) -> bool {
+        (self.ops.inputs)()
+            .and_then(|text| sink_inputs(&text))
+            .map_or(true, |inputs| {
+                inputs.iter().any(|i| i.index == index && i.sink == sink)
+            })
+    }
+
     fn restart_fallback(&self, shared: &Mutex<MixShared>, monitor: &str, generation: u64) {
         let started = spawn_recorder(&self.program, monitor, Arc::clone(&self.out), true);
         let mut s = lock(shared);
@@ -1051,6 +1065,9 @@ impl MixCtx {
                         restarted_at,
                     },
                 )),
+                // A short sound (a notification) can end before its recorder settles: only a
+                // stream that is still there is a failure.
+                Err(_) if !self.still_listed(index, sink.0) => {}
                 Err(e) => return self.fall_back(shared, &format!("stream {index}: {e}")),
             }
         }
@@ -1092,11 +1109,13 @@ impl Mix {
         let woke = Arc::new(AtomicBool::new(false));
         let mut subscriber = None;
         if let Some((cmd, args)) = ops.subscribe.as_ref()
-            && let Ok(mut child) = Command::new(cmd)
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
+            && let Ok(mut child) = spawn_retrying_busy(|| {
+                Command::new(cmd)
+                    .args(args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+            })
         {
             if let Some(stdout) = child.stdout.take() {
                 let woke = Arc::clone(&woke);
@@ -1855,6 +1874,7 @@ while :; do
   sleep 0.002
   i=$((i + 1))
   [ "$n" = '{die_late}' ] && [ $i -gt 100 ] && exit 0
+  [ -f "$d/end-$n" ] && exit 0
 done
 "#,
                 d = dir.display()
@@ -2031,11 +2051,13 @@ done
 
     #[test]
     fn a_stream_that_ends_is_let_go_without_a_fallback() {
-        let (script, dir) = fake_streams("ends", "", "1");
+        let (script, dir) = fake_streams("ends", "", "");
         let list = listing(&[input(1, 7, "Firefox"), input(2, 7, "Zoom")]);
         let audio = excluding(&script, &list, None, Duration::from_millis(100));
         wait_until(|| runs_of(&dir, "1") == 1);
+        // As when an app closes: the stream leaves the listing, and its recorder ends.
         *list.lock().unwrap() = Ok(format!("[{}]", input(2, 7, "Zoom")));
+        std::fs::write(dir.join("end-1"), "").unwrap();
         thread::sleep(Duration::from_millis(900));
         assert_eq!((runs_of(&dir, "1"), runs_of(&dir, "device")), (1, 0));
         assert!(audio.take_notice().is_none());
