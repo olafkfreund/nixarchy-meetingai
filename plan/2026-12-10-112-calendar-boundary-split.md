@@ -74,264 +74,289 @@ Carried from the approved spec.
 
 ## Decisions made while planning
 
-These refine the spec without changing it:
+These refine the spec. The plan review changed several of them (see
+Review triage).
 
-- **Times:** each boundary stores both:
-  - `t`: meeting seconds, the clock of `meeting_lines.start_time`,
-    `meeting_screenshots.taken_at` and `meeting_typed_notes.t`. It is
-    computed at T as `(T_ms − since_ms)/1000 − paused seconds so far`;
-  - `at_ms`: wall clock, for `messages.timestamp`.
-- **Moved rows are re-based** to the new meeting's start: `t` is
-  subtracted from line start and end, `taken_at` and typed `t`. Each
-  record therefore starts at 0, as a recording started at T would.
-- **Naming the new meeting at finish:** the daemon refetches the event by
-  its IDs with `calendar::fetch_raw`, for:
-  - its title;
-  - attendees and attendee emails (`calendar::attendees`,
-    `attendee_emails`);
-  - its recurrence, which auto-joins the series as `record_start` does at
-    `session.rs:5136-5142`.
+- **Time of the split.** At T, `t = g.meeting_offset + r.active().as_secs_f64()`:
+  - this is the clock lines, screenshots and typed notes use
+    (`session.rs:4028-4029`, `:3358`, `:4664`);
+  - `active()` (`session.rs:425`) handles a pause that has ended and one
+    still running;
+  - `meeting_offset` covers a resumed meeting.
 
-  If gog fails, the new meeting is called "Session · HH:MM" at T. It is
-  still split.
+  `at_ms = now_ms()` is used for `messages.timestamp`. Like screenshots
+  today, `t` runs late by the capture start-up delay (well under a
+  second), so a line said right at T may stay with the first meeting.
+- **Re-basing:** moved rows have `t` subtracted from line start and end,
+  `taken_at` and typed `t`, so each record starts at 0.
+- **Which next events count** (as in the spec): only events that start by
+  the current event's end + 15 minutes. Near the current event's end, the
+  task fetches `calendar::fetch_range(end − 5 min, end + 15 min)`.
+  - A meeting that runs long past its slot, into an event much later, is
+    not split.
+- **The current event** is `calendar::pick(json, since_ms)`, the event on
+  at the start or starting within 10 minutes (`calendar.rs:220-254`), so
+  joining a few minutes early still splits. After a boundary, the current
+  event is that boundary's event. With none, there is no boundary.
+- **A stored boundary** holds `{t, at_ms, calendar_id, event_id,
+  recurring_id, ambiguous}`, taken from the list fetched at T. It holds
+  IDs only, never the title.
+- **Applied once.** `split_at` lists pending boundaries only. Applying
+  them:
+  - clears `split_at`;
+  - marks every part with `split_from`: the first meeting's ID on the new
+    parts, and `''` on the first meeting;
+  - `is_split` = `split_from IS NOT NULL`.
+
+  After a split, `g.resume_meeting` names the last part, so Play
+  continues the meeting that was actually still going.
+- **Items are never extracted twice.** The split deletes
+  `meeting_note_chunks`. Before that, it reads the covered rowid
+  `c = max(last_line)` of those chunks (and the existing
+  `items_kept_through`). Each part's `items_kept_through` becomes the
+  highest rowid of its own lines that is ≤ c, as #174 does
+  (`recap.rs:856-916`). So Finalize does not extract the items the
+  rolling passes already made.
+- **Moved items** take the new meeting's `series_id`. `origin_item` is
+  kept.
+- **Rows of a resumed meeting are left alone:** `meeting_recaps` (it may
+  hold your edits), `meeting_exports`, `notes_fts`. Finalize updates them
+  as for any resumed meeting. The new parts start without them.
+  `cached_summaries` and `saved_notes` are unused in `src` and left
+  alone. `candidates` is out of scope (interviews never split).
 - **Copying the row:** the new meeting copies every `meetings` column from
-  the first (mode, language, signal, local flag and the rest), read with
-  `pragma_table_info`, then overrides:
-  - `id`;
-  - `title`;
-  - `started_at`, `ended_at`, `duration_seconds`;
+  the first, read through `pragma_table_info`, except the overrides:
+  - `id`, `title`, `started_at`, `ended_at`, `duration_seconds`;
   - attendees, attendee emails, recurrence, `series_id`;
-  - `items_kept_through` = 0;
-  - `split_at` = NULL;
-  - a new `split_from` = the first meeting's ID.
-- **Marking the first meeting:** it keeps its `split_at` list after the
-  split, which marks it as split. Transcribe again refuses when
-  `split_at IS NOT NULL OR split_from IS NOT NULL`.
-- **Speaker names** (`meeting_speakers`) are copied to the new meeting,
-  because the same `speaker_key` means the same person in one call.
-- **`meeting_exports`, `cached_summaries` and `notes_fts`** need nothing:
-  none exist for a meeting that has not been finalized. The split deletes
-  any rows for the first meeting so the Finalize run writes them fresh.
-- **Chat:** for each conversation in `meeting_conversations` of the first
-  meeting that has messages with `timestamp ≥ at_ms`:
-  - a new conversation (same title) is linked to the new meeting;
-  - those messages move to it.
-- **Finding the next event** is a task per call-owned recording, not the
-  5-minute loop, which looks at the calendar only for the signal while
-  recording (`daemon/mod.rs:85-95`). The task:
-  - starts when the recording becomes call-owned (`record_start` with
-    `for_call`, and `adopt_call`);
-  - fetches `[now, now + 4 h]` with `calendar::fetch_range`;
-  - waits until 60 s before the next candidate's start, refetches to
-    confirm it is still there and its time;
-  - at T, marks the boundary if the rule still holds, then looks for the
-    next one;
-  - ends when the recording stops.
-- **The current event** is the linked event covering `since_ms` (or the
-  previous boundary's event). With none, there is no boundary: the
-  intent covers one event ending and the next beginning.
+  - `items_kept_through` (above);
+  - `split_at` = NULL, and `split_from`.
+
+  If the first meeting's `signal` is still NULL (a deferred lookup), new
+  parts get `signal = 1`: a linked event overlaps them by definition.
+- **The new meeting's series and name:**
+  - **Recurrence:** stamped as `record_start` does (`session.rs:5121-5141`):
+    only in team-meeting mode, with no candidate, and `''` when the stored
+    boundary is `ambiguous`.
+  - **Series:** auto-joined by recurrence through
+    `items::series_by_recurrence`. With no recurrence or no match,
+    `series_id` is NULL. The first meeting's series is not inherited.
+  - **Title:** from `calendar::fetch_raw`. On failure it is
+    "Session · HH:MM" at T.
+  - **`named`** for `write_meeting_artifacts` is true when named from the
+    event and false for the fallback, so the model may title it.
+- **Speaker names** (`meeting_speakers`) are copied to the new meeting.
+- **Chat:** for each conversation of the first meeting that has messages
+  with `timestamp ≥ at_ms`, a new conversation (same title) is linked to
+  the new meeting and those messages move to it.
+- **Race with the rolling notes job:** the split runs while holding
+  `self.notes.lock().await` (`session.rs:722`, `:4184-4230`). It is taken
+  outside the parking_lot `inner` guard, so no rolling job reads or
+  writes meeting 1 mid-split.
+- **Finish order:** in `finish_recording`, after `finish_with_signal`
+  succeeds (`session.rs:6020-6031`):
+  1. read the boundaries;
+  2. outside `inner`, `fetch_raw` each event (up to 15 s each), then take
+     `self.notes`;
+  3. re-read the boundaries under `inner`, in case Keep as one removed one;
+  4. `split_at`;
+  5. register Finalize for the first meeting, then each new part.
+
+  `record.keep_together` refuses once `finishing_meeting` is set.
+- **Test seam:** a synchronous
+  `mark_boundary(&self, g: &mut Inner, meeting, &Event, at_ms) -> bool`
+  applies the rule and stores the boundary. Tests call it directly with
+  explicit times. The task is a thin loop (fetch, sleep, call
+  `mark_boundary`) with no logic of its own.
 
 ## Steps
 
-1. **`src/daemon/calendar.rs`: declined events and the next boundary.**
-   - Add `declined: bool` to `Event` (`calendar.rs:18-33`). It is true
-     when an attendee with `"self": true` has
-     `"responseStatus": "declined"`. Set it where events are built from
-     `events()` (`calendar.rs:134`).
+1. **`src/daemon/calendar.rs`: declined events and candidates.**
+   - Add `declined: bool` to `Event` (`calendar.rs:18-33`). Set it in
+     `event_of` (`calendar.rs:170`): true when an attendee with
+     `"self": true` has `"responseStatus": "declined"`.
    - Add a pure function:
      ```rust
-     pub fn next_boundary(json: &str, after_ms: i64, current_event: &str) -> Option<Event>
+     pub fn next_boundary(json: &str, current: &Event) -> Option<Event>
      ```
-     It returns the earliest event that is linked, not declined, has an
-     `event_id` other than `current_event`, and has `start > after_ms`.
-   - Add a pure function `current_at(json, at_ms) -> Option<Event>`: the
-     linked, non-declined event covering `at_ms`, the one that started
-     latest.
+     It returns the earliest event that is linked, not declined, has a
+     different `event_id`, and starts after `current.start` and by
+     `current.end + 15 min`.
    - Tests with JSON fixtures:
-     - declined, unlinked and same-ID events are skipped;
-     - the earliest qualifying event wins;
-     - nothing qualifies gives None;
-     - `current_at` returns the right event for overlapping events.
+     - declined, unlinked, same-ID and too-late events are skipped;
+     - the earliest wins;
+     - none gives None;
+     - joining early: `pick(json, since)` 5 minutes before the start
+       returns the event.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test --lib calendar
      ```
-   - **Traps:** fixtures use invented titles and names only (public
-     repo).
+   - **Traps:** invented titles and names only.
 
-2. **Database: `split_at`, `split_from` and `meetings::split_at`.**
+2. **Database: `split_at`, `split_from`, `meetings::split_at`.**
    - `src/db/mod.rs`: add `("meetings", "split_at", "TEXT")` and
      `("meetings", "split_from", "TEXT")` to the guarded column list
      (`db/mod.rs:~160-185`).
    - `src/db/repos/meetings.rs`: add
-     - `pub struct Boundary { t: f64, at_ms: i64, calendar_id: String, event_id: String }`,
-       serialised as JSON;
-     - `add_boundary(c, meeting, &Boundary)`;
-     - `boundaries(c, meeting) -> Vec<Boundary>`;
-     - `is_split(c, meeting) -> bool`.
+     - `Boundary` (serde JSON, fields as in "Decisions");
+     - `add_boundary` and `remove_boundary(c, meeting, event_id)`;
+     - `boundaries`, `is_split`.
    - Add
      ```rust
-     pub fn split_at(c, meeting, parts: &[(Boundary, NewMeeting)]) -> Result<Vec<String>>
+     split_at(c, meeting, parts: &[(Boundary, NewMeeting)]) -> Result<Vec<String>>
      ```
-     where `NewMeeting` holds title, attendees, emails, recurrence and
-     `series_id`. In one transaction, for the boundaries in time order
-     (each split works on the remainder):
-     1. insert the new meeting row by copying the remainder's row through
-        `pragma_table_info`, with the overrides from "Decisions";
-     2. update `meeting_id` and re-base `start_time` and `end_time` on
-        `meeting_lines` where `start_time ≥ t`;
-     3. update `line_bookmarks` whose `line_id` moved;
-     4. move typed notes (`t ≥ t_b`, re-based; a NULL `t` stays) and
-        screenshots (`taken_at ≥ t_b`, re-based);
-     5. move `meeting_items` whose `source_line` rowid now belongs to the
-        new meeting;
+     `NewMeeting` holds title, attendees, emails, recurrence and
+     `series_id`. In one transaction, with boundaries in time order, each
+     working on the remainder:
+     1. insert the new row;
+     2. move and re-base `meeting_lines` with `start_time ≥ t` (an
+        UPDATE, so rowids are kept);
+     3. move `line_bookmarks` by `line_id`;
+     4. move and re-base typed notes (`t ≥ t_b`; a NULL `t` stays) and
+        screenshots (`taken_at ≥ t_b`);
+     5. move `meeting_items` whose `source_line` moved, setting the new
+        `series_id`;
      6. copy `meeting_speakers`;
-     7. split chat messages by `at_ms` as in "Decisions";
-     8. delete `meeting_note_chunks`, `meeting_recaps`,
-        `cached_summaries` (kind meeting) and `notes_fts` for the
-        remainder;
+     7. split chat messages by `at_ms`;
+     8. compute and set `items_kept_through` per part, then delete the
+        chunks;
      9. set the remainder's `ended_at` and `duration_seconds` to T.
 
-     It returns the IDs of the new meetings.
-   - Keep a `FAIL_AFTER_SPLIT` test hook, as `FAIL_AFTER_DELETE`
+     Finally clear `split_at` and set `split_from` on every part. It
+     returns the new IDs.
+   - Keep a `FAIL_AFTER_SPLIT` hook, as `FAIL_AFTER_DELETE`
      (`meetings.rs:670`, `:762`).
    - Tests:
-     - `split_at_moves_each_table_by_time`: one row per table on each
-       side of `t`, including a line at `t − 0.001` and one at `t`; a
-       bookmark; a typed note with NULL `t`; an item anchored on each
-       side and one unanchored; a chat message on each side;
-     - `split_at_rebases_times_and_ends_the_first_meeting`;
-     - `split_at_three_parts` (two boundaries);
-     - `split_at_rollback_keeps_everything` with the hook;
-     - `split_meetings_refuse_retranscribe` (step 3 uses `is_split`).
+     - `split_at_moves_each_table_by_time`: a line at `t − 0.001` and one
+       at `t`; a bookmark; a typed note with NULL `t`; items on each
+       side and one unanchored; a chat message on each side; speakers.
+       It asserts chunks gone, the new series on moved items, and recaps
+       and exports of the first meeting untouched.
+     - `split_at_sets_items_kept_through_per_part`.
+     - `split_at_rebases_times_and_ends_the_first_meeting`.
+     - `split_at_three_parts`.
+     - `split_at_rollback_keeps_everything` (hook).
+     - `split_at_clears_pending_and_marks_parts`.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test --lib meetings
      ```
-   - **Red run:** with step 2's item move removed,
-     `split_at_moves_each_table_by_time` fails.
+   - **Red run:** remove the `items_kept_through` step, and
+     `split_at_sets_items_kept_through_per_part` fails.
    - **Traps:**
-     - `meeting_lines` has an implicit rowid that can be reused, and
-       `items.source_line` is a rowid. Moving keeps rowids, because it
-       updates rather than reinserts.
-     - Every `meeting_id` table in `src/db/schema/schema.sql` must be
-       handled or listed as not needing it. The test names each one.
-     - Copying the `meetings` row must not copy `id` or `split_at`.
+     - `meeting_lines` rowids can be reused, and `items.source_line` is a
+       rowid: move with UPDATE, never reinsert.
+     - Every `meeting_id` table in `schema.sql` is handled or listed in
+       "Decisions".
 
-3. **Daemon: find, mark and apply boundaries** (`src/daemon/session.rs`).
-   - **The boundary task.** A function `boundary_task(self: Arc<Self>, meeting: String, generation: u64)`,
-     spawned:
-     - from `record_start` (`session.rs:4820`) when `for_call`;
-     - from `adopt_call` (`session.rs:2555`) when it makes the recording
-       call-owned.
-
-     It keeps `Inner.boundary_gen` so a later spawn replaces it. It runs
-     the loop in "Decisions", using `calendar::fetch_range`,
-     `current_at` and `next_boundary` from step 1 and `self.gog_program`.
-     It returns when the recording stops, its generation changes or the
-     calendar is turned off.
-   - **At T,** under the lock, it re-checks the rule against
-     `g.recording`:
-     - same meeting;
-     - not stopped;
-     - `for_call`;
-     - not `kept`;
-     - no candidate;
+3. **Daemon** (`src/daemon/session.rs`).
+   - **`mark_boundary` (the seam).** It checks:
+     - same meeting, not stopped, `for_call`, not `kept`;
+     - `!Self::guarded(g)` (`session.rs:2879`: candidate or interviewer
+       mode);
      - not local;
-     - no `g.handoff`.
+     - no `g.handoff`;
+     - the event is not already stored.
 
-     If it holds, it:
-     1. computes `t` from `since_ms` and the pause time (`Recording.paused`
-        and `paused_at`, `session.rs:411-414`);
-     2. sets `g.split_pending = Some(SplitPending { gen, title, boundary })`;
-     3. emits state field `split: {gen, title}` (title in memory only,
-        never logged);
-     4. calls `meetings::add_boundary` straight away.
+     If the rule holds, it computes `t` and `at_ms` as in "Decisions",
+     calls `meetings::add_boundary`, sets
+     `g.split_pending = Some(SplitPending { gen, title, event_id })`
+     (title in memory only) and emits state `split: {gen, title}`.
+   - **`boundary_task(self: Arc<Self>, meeting, gen)`.** The loop:
+     1. fetch `[since − 10 min, since + 10 min]` and take the current event
+        with `pick`;
+     2. sleep until the current event's end − 5 min;
+     3. `fetch_range(end − 5 min, end + 15 min)`, then `next_boundary`;
+     4. sleep until 60 s before its start, refetch to confirm, sleep to T;
+     5. `mark_boundary`; the new current event is that boundary's event;
+        repeat.
 
-     Keep as one removes it again.
-   - **New command `record.keep_together {gen}`** (next to `record.keep`,
-     `session.rs:5274`). It removes the pending boundary from memory and
-     from `split_at` (`meetings::remove_boundary`, added in step 2's
-     file), clears `split`, and logs `event = "split_kept"` only.
-     - The notice stays actionable until the recording finishes or 10
-       minutes pass. After that, `split` is cleared from state, but the
-       boundary stays.
-   - **Finish.** In `finish_recording` (`session.rs:5969`), after
-     `finish_audio` and before `register_notes`:
-     1. read `meetings::boundaries`;
-     2. for each, fetch the event with `calendar::fetch_raw` (a failure
-        gives the "Session · HH:MM" fallback);
-     3. series by recurrence as at `session.rs:5136-5142`;
-     4. call `meetings::split_at`;
-     5. register a Finalize notes job for the first meeting and for each
-        new ID, in order.
+     It never holds `inner` across `.await` (snapshot, then release). It
+     exits when the recording stops, `g.boundary_gen != gen`, or the
+     calendar is off.
+   - **Spawning:**
+     - from `record_start` (`session.rs:4820`) when `for_call`;
+     - from `on_call_reading` after `Self::adopt_call` (`session.rs:2638`)
+       and after the call at `:5197`, when `for_call` changes from false
+       to true.
 
-     A `split_at` error logs `event = "split_failed"`, leaves the meeting
-     whole and still writes its notes.
-   - **Retranscribe** (`session.rs:10248` → `retranscribe`): refuse with
-     "This meeting was split from a longer recording, so it cannot be
-     transcribed again." when `meetings::is_split`.
-   - **Meeting detail** (`notes.get` and the Library's meeting payload):
-     add `split: true` when split.
-   - Tests (fake gog through `fake_gog`, `session.rs:20547`; fake
-     readings through `call_reading` and `classed_call`,
-     `session.rs:18605-18616`):
-     - `a_call_across_two_events_finishes_into_two_meetings`: synthetic
-       lines on both sides; each notes job's stub request holds only its
-       own lines; names, attendees and series come from the second event;
-     - `keep_together_cancels_the_split`;
-     - `no_split_when_kept_interview_local_or_declined`;
-     - `no_split_without_gog`;
-     - `split_fails_safe`: with `FAIL_AFTER_SPLIT`, one meeting with
-       notes;
+     A new spawn bumps `g.boundary_gen`.
+   - **`record.keep_together {gen}`** (next to `record.keep`,
+     `session.rs:5274`): refuses once `finishing_meeting` is set.
+     Otherwise it calls `meetings::remove_boundary`, clears
+     `split_pending` and `split`, and logs `event = "split_kept"`. The
+     `split` state field is cleared after 10 minutes; the boundary stays.
+   - **Finish:** in `finish_recording`, follow the order in "Decisions"
+     and set `g.resume_meeting` to the last part. A `split_at` error logs
+     `event = "split_failed"`, leaves the meeting whole and still writes
+     its notes.
+   - **Retranscribe** (`session.rs:10248`): refuse with "This meeting was
+     split from a longer recording, so it cannot be transcribed again."
+     when `is_split`.
+   - **Meeting detail** (`notes.get` and the Library meeting payload):
+     `split: true`.
+   - **`fake_gog`** (`session.rs:20547`) gains `calendar events` and
+     `calendar raw` answers from sidecar files.
+   - Tests:
+     - `mark_boundary_holds_only_for_an_owned_unkept_call`: not for a
+       hand-started recording, a kept call, interviewer mode, a candidate,
+       local, after a handoff, or an event already stored.
+     - `a_call_across_two_events_finishes_into_two_meetings`:
+       `mark_boundary` at an explicit time, synthetic lines on both
+       sides, finish. Each Finalize's stub request holds only its own
+       lines; the second meeting's name, attendees and series come from
+       the fake raw event; `resume_meeting` is the second.
+     - `three_events_give_three_meetings`.
+     - `keep_together_cancels_the_split` and
+       `keep_together_refused_while_finishing`.
+     - `resuming_a_split_meeting_does_not_split_again`.
+     - `no_duplicate_items_after_a_split` (rolling chunks with items
+       before the split).
+     - `split_fails_safe` (hook: one meeting, notes written).
+     - `no_split_without_gog`.
      - `retranscribe_refuses_a_split_meeting`.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test --lib split
+     timeout 1800 nix develop -c cargo test --lib boundary
      timeout 1800 nix develop -c cargo clippy --all-targets -- -D warnings
      ```
-   - **Red run:** with the rule's `kept` check removed,
-     `no_split_when_kept_…` fails.
+   - **Red runs:**
+     - with `kept` removed from `mark_boundary`,
+       `mark_boundary_holds_only_…` fails;
+     - with the `split_at` clear removed,
+       `resuming_a_split_meeting_does_not_split_again` fails.
    - **Traps:**
-     - The timer must not hold the lock across `.await`.
-     - A test's time must come from a fake clock or explicit timestamps,
-       never real waits longer than a second.
-     - Use `settings.chat_provider` directly in tests (`settings.set`
-       sweeps kept audio).
-     - Never log event titles or attendee names.
-     - The notes jobs run in sequence, one meeting after the other.
+     - no lock across `.await`;
+     - no real waits over 1 s in tests;
+     - set `settings.chat_provider` directly;
+     - never log titles or names.
 
-4. **Shell** (`shell/Service.qml`, `shell/Library.qml`, fake daemon,
-   smoke test).
-   - **Service.qml:** when `client.state.split.gen` changes, offer a
-     notification with the existing `offer(body, action, label, …)`
-     (`Service.qml:193`). Its body is "‹title› started. It will be saved
-     as a separate meeting." and its action is **Keep as one**, which
-     sends `record.keep_together {gen}`. Notify once per `gen`.
-   - **Library.qml:**
-     - for a meeting with `split: true`, show "Split from a longer
-       recording" under its header;
-     - do not show **Transcribe again…**; Delete audio stays.
-   - **Fake daemon:** a `split` state and a split meeting, plus
+4. **Shell.**
+   - **Service.qml:** when `client.state.split.gen` changes, call
+     `offer(body, "keep_together", "Keep as one", …)` (`Service.qml:193`).
+     It keeps the "Not now" button that `offer` adds. Add a
+     `keep_together` branch to `act()` (`Service.qml:139-168`) that sends
+     `record.keep_together {gen}`. Notify once per `gen`.
+   - **Library.qml:** for a meeting with `split: true`, show "Split from a
+     longer recording" and hide **Transcribe again…**.
+   - **Fake daemon:** `split` state, a split meeting,
      `record.keep_together`.
-   - **Smoke test:** the notice appears once and Keep as one sends the
-     command; the split meeting shows the label and no Transcribe again.
+   - **Smoke test:** the notice appears once; Keep as one sends the
+     command; the label shows and Transcribe again is hidden.
    - **Check:**
      ```bash
      nix develop .#shell -c bash shell/tests/smoke.sh
      ```
-     The shell lint stays at its warning count.
-   - **Traps:** the probes use `headless.sh` only; never start quickshell
-     directly.
+   - **Traps:** probes through `headless.sh` only.
 
 5. **Docs:** add a README paragraph under "After the meeting":
-   - back-to-back meetings in one app are saved separately at the
-     calendar boundary;
+   - the split at the calendar boundary, and only to an event starting by
+     the current one's end + 15 minutes;
    - Keep as one;
-   - no split without the calendar or for interviews;
+   - no split without the calendar, for interviews or for hand-started
+     recordings;
    - Transcribe again is not offered on split meetings.
-
-   Copy the README to the vault after merge.
    - **Check:** read it through, and `nix flake check`.
 
 ## Post-merge
@@ -367,3 +392,21 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- claude r1: 16 findings
+- claude r1 F1 [blocker] the split time omitted meeting_offset and a running pause, so lines before T would move => fixed (t = meeting_offset + active(), "Decisions › Time of the split")
+- claude r1 F2 [blocker] the kept split_at list would re-apply on a resumed meeting, and resume_meeting named the first part => fixed (split_at cleared when applied, split_from marks parts, resume_meeting = last part, test resuming_a_split_meeting_does_not_split_again)
+- claude r1 F3 [blocker] deleting chunks without items_kept_through duplicates items => fixed (per-part items_kept_through from the chunks' last_line, tests in steps 2 and 3)
+- claude r1 F4 [blocker] a rolling notes job can write a chunk spanning both meetings during the split => fixed (split under self.notes lock)
+- claude r1 F5 [blocker] deleting recaps and exports of a resumed meeting loses edits and export ownership => fixed (left alone; Finalize updates them)
+- claude r1 F6 [blocker] finish order: the split must follow finish_with_signal, fetch_raw must be outside inner, and Keep as one races the finish => fixed (order in Decisions; keep_together refused while finishing; boundaries re-read under the lock)
+- claude r1 F7 joining early gives no current event => fixed (current event from calendar::pick)
+- claude r1 F8 the 4 h candidate window departs from the spec's end+15 min => fixed (spec window kept: candidates start by current end + 15 min)
+- claude r1 F9 moved items kept the first meeting's series_id => fixed (they take the new series_id)
+- claude r1 F10 no test seam for the timer => fixed (synchronous mark_boundary; fake_gog gains calendar answers)
+- claude r1 F11 adopt_call has no self, so it cannot spawn => fixed (spawn from on_call_reading after adopt_call and at :5197)
+- claude r1 F12 recurrence stamping and ambiguity at finish, and series_id with no recurrence => fixed (recurring_id and ambiguous stored in the boundary; NULL series with no match)
+- claude r1 F13 missing tests: hand-started, handoff, three events at daemon level, chunks-dropped assertion => fixed (step 3 and step 2 tests)
+- claude r1 F14 the recheck missed interviewer mode => fixed (Self::guarded)
+- claude r1 F15 offer() and act() need a keep_together branch => fixed (step 4)
+- claude r1 F16 wrong declined site, the named flag unspecified, and a deferred signal on new parts => fixed (event_of; named rule; signal = 1 for new parts)
