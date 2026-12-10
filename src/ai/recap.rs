@@ -1132,6 +1132,7 @@ pub async fn generate(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // two call sites; the flags are independent
 pub(crate) async fn generate_attempt(
     path: &Path,
     id: &str,

@@ -237,9 +237,36 @@ Regenerate.
 
 ## Deviations
 
-None yet.
+- Step 1: "keeps every item" and "re-anchors items by time" are one test,
+  `replace_lines_keeps_every_item_and_reanchors_it_by_time`, since they
+  share the setup. The rollback test is named
+  `replace_lines_rollback_keeps_chunks_and_item_anchors`.
+- Step 2: the daemon test sets `chat_provider` directly instead of through
+  `settings.set`. `settings.set` sweeps kept audio while keeping is off,
+  so the meeting had no audio left to transcribe.
+- **Step 3 decision: no pause, so step 4 is not done.** The live p95 rose
+  by 0.90 s (rule: more than 1.0 s), and every live wait sat behind
+  exactly one batch piece (rule: more than one). This is close to the
+  threshold:
+  - a 5 s live chunk took up to 1.38 s instead of 0.48 s while Transcribe
+    again ran;
+  - the sample is 12 decodes on a host at load average about 25 from
+    other builds.
+
+  If a real call shows lag during Transcribe again, step 4's pause is the
+  follow-up.
 
 ## Evidence
+
+- 1: 06e8d64
+- 1: `timeout 1800 nix develop -c cargo test --lib replace_lines` → 6 passed
+- 1 red: `timeout 1800 nix develop -c cargo test --lib replace_lines` (new tests, before the change) → 3 failed: replace_lines_clears_note_chunks, replace_lines_carries_room_and_speakers_by_overlap, replace_lines_keeps_every_item_and_reanchors_it_by_time
+- 2: 41adbbe
+- 2: `timeout 1800 nix develop -c cargo test --lib retranscribe` → 3 passed; `cargo test --lib recap` → 32 passed
+- 2 red: `timeout 1800 nix develop -c cargo test --lib retranscribe_keeps_items` (before the flag) → FAILED: "no second copy", left: 2 (the old item plus a re-extracted "Send the figures again")
+- 3: examples/decode_contention.rs
+- 3: `NIXARCHY_MEETINGAI_PARAKEET_DIR=<daemon model> decode_contention --audio <80 #136 clips>` (one run, p620, nothing recording, load average about 25 from other builds) → alone p50 0.470 s, p95 0.483 s; with batch p50 0.793 s, p95 1.383 s; p95 increase 0.90 s; at most 1 batch piece per live wait (all 12 waits: 1). 12 samples, so p95 is close to the maximum.
+- 4: not applicable (step 3 rule: no pause)
 
 ## Review triage
 
