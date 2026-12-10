@@ -831,7 +831,6 @@ async fn chunk_pending(
     provider: &NotesProvider<'_>,
     language: &str,
     force: bool,
-    extract_items: bool,
     glossary: &Glossary,
 ) -> Result<(usize, Vec<Continuation>), String> {
     let owned = id.to_owned();
@@ -853,10 +852,11 @@ async fn chunk_pending(
     let (mut made, mut continued) = (0, Vec::new());
     loop {
         let owned = id.to_owned();
-        let (rows, names, read_at) = db(path, move |db| {
+        let (rows, names, read_at, kept) = db(path, move |db| {
             let last = meetings::chunks(db.connection(), &owned)?
                 .last()
                 .map_or(0, |c| c.last_line);
+            let kept = meetings::items_kept_through(db.connection(), &owned)?;
             let read_at = db.connection().query_row(
                 "SELECT strftime('%Y-%m-%d %H:%M:%f','now')",
                 [],
@@ -866,6 +866,7 @@ async fn chunk_pending(
                 meetings::lines_after(db.connection(), &owned, last)?,
                 meetings::speaker_names(db.connection(), &owned)?,
                 read_at,
+                kept,
             ))
         })
         .await?;
@@ -885,8 +886,6 @@ async fn chunk_pending(
             let hit = interview && guard::assessment(&body, &said).is_some();
             (if hit { WITHHELD_CHUNK.into() } else { body }, Vec::new())
         };
-        // After Transcribe again the meeting keeps its items: drop what this chunk found (#174).
-        let extracted = if extract_items { extracted } else { Vec::new() };
         let chunk = NoteChunk {
             t0: slice[0].start_time,
             t1: slice.iter().map(|l| l.end_time).fold(f64::MIN, f64::max),
@@ -911,6 +910,10 @@ async fn chunk_pending(
             let line = spoken_line
                 .and_then(|s| lines[..n].iter().position(|l| l.id == s.id))
                 .map(|p| ids[p]);
+            // Lines from Transcribe again already have the meeting's kept items (#174).
+            if line.unwrap_or(ids[n - 1]) <= kept {
+                continue;
+            }
             let earlier = continuation(&open, item.continues_item.as_deref()).map(|e| {
                 (
                     e.clone(),
@@ -1086,8 +1089,7 @@ pub(crate) async fn maybe_chunk_items_checked(
     language: &str,
 ) -> Result<(bool, Vec<Continuation>), String> {
     let glossary = snapshot(path, id).await?;
-    let (made, continued) =
-        chunk_pending(path, id, provider, language, false, true, &glossary).await?;
+    let (made, continued) = chunk_pending(path, id, provider, language, false, &glossary).await?;
     Ok((made > 0, continued))
 }
 
@@ -1126,13 +1128,11 @@ pub async fn generate(
         language,
         false,
         reconcile_items,
-        true,
         |_| {},
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)] // two call sites; the flags are independent
 pub(crate) async fn generate_attempt(
     path: &Path,
     id: &str,
@@ -1140,7 +1140,6 @@ pub(crate) async fn generate_attempt(
     language: &str,
     refresh: bool,
     reconcile_items: bool,
-    extract_items: bool,
     mut on_saved: impl FnMut(&'static str) + Send,
 ) -> Result<(), String> {
     let owned = id.to_owned();
@@ -1193,7 +1192,6 @@ pub(crate) async fn generate_attempt(
                         language,
                         false,
                         reconcile_items,
-                        extract_items,
                         glossary,
                     )
                     .await
@@ -1210,7 +1208,6 @@ pub(crate) async fn generate_attempt(
                 language,
                 team,
                 reconcile_items,
-                extract_items,
                 glossary,
             )
             .await
@@ -1274,7 +1271,6 @@ async fn notes(
     language: &str,
     team: bool,
     reconcile_items: bool,
-    extract_items: bool,
     glossary: &Glossary,
 ) -> Result<String, String> {
     let owned = id.to_owned();
@@ -1317,7 +1313,7 @@ async fn notes(
     }
     // Lines no chunk covers yet are summarised for the first time: keep their items, even on
     // Regenerate. Only re-summarised chunks (`refresh_chunks`) discard extracted items.
-    chunk_pending(path, id, provider, language, true, extract_items, glossary).await?;
+    chunk_pending(path, id, provider, language, true, glossary).await?;
     if team
         && reconcile_items
         && let Err(error) = consolidate_items(path, id, provider, glossary).await

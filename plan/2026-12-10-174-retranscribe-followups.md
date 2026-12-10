@@ -13,6 +13,7 @@ reviewers:
 files:
   - plan/2026-12-10-174-retranscribe-followups.md
   - src/db/repos/meetings.rs
+  - src/db/mod.rs
   - src/ai/recap.rs
   - src/daemon/session.rs
   - examples/decode_contention.rs
@@ -255,6 +256,20 @@ Regenerate.
 
   If a real call shows lag during Transcribe again, step 4's pause is the
   follow-up.
+- **Step 2's "no items" mechanism changed after the diff review.**
+  - **Replaced:** the `NotesJob.extract_items` flag covered only the one
+    notes run that Transcribe again starts. If that run failed, the next
+    Regenerate extracted every item again.
+  - **Now:** `replace_lines` stores the last new line's rowid in a new
+    column, `meetings.items_kept_through` (a guarded ALTER in
+    `src/db/mod.rs`, default 0). `chunk_pending` skips an extracted item
+    whose line is at or before it; an item with no line uses the chunk's
+    last line.
+  - **Coverage:** every later notes run is covered. Lines recorded later
+    (a resume) get higher rowids, so they still get items.
+  - **Files:** this adds `src/db/mod.rs`. The flag and the
+    `too_many_arguments` allow are gone. The spec's decision ("not
+    extracted twice") is unchanged.
 
 ## Evidence
 
@@ -268,7 +283,10 @@ Regenerate.
 - 3: `NIXARCHY_MEETINGAI_PARAKEET_DIR=<daemon model> decode_contention --audio <80 #136 clips>` (one run, p620, nothing recording, load average about 25 from other builds) → alone p50 0.470 s, p95 0.483 s; with batch p50 0.793 s, p95 1.383 s; p95 increase 0.90 s; at most 1 batch piece per live wait (all 12 waits: 1). 12 samples, so p95 is close to the maximum.
 - 4: not applicable (step 3 rule: no pause)
 - tests: `timeout 1800 nix develop -c cargo test --no-fail-fast` → all binaries pass except 3 known load flakes in the lib (database_daemon_lock_is_exclusive_until_released, refresh_failure_preserves_the_saved_row, concurrent_first_opens_share_one_key); each passes alone (1 passed)
-- clippy: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean after `#[allow(clippy::too_many_arguments)]` on generate_attempt (8 arguments with extract_items), as notes() already has
+- 2 (review fix): `timeout 1800 nix develop -c cargo test --lib retranscribe` → 4 passed, including retranscribe_then_a_later_regenerate_still_extracts_no_second_copy
+- 2 red: `timeout 1800 nix develop -c cargo test --lib retranscribe` with the items_kept_through check disabled (`if false && …`, restored afterwards) → 2 failed: "no second copy", left: 2, in both item tests
+- tests (after the review fix): `timeout 1800 nix develop -c cargo test --no-fail-fast` → all binaries pass except the known flake refresh_failure_preserves_the_saved_row (passes alone)
+- clippy: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean
 
 ## Review triage
 
@@ -282,3 +300,7 @@ Regenerate.
 - claude r1 F7 the measurement needs a no-recording check and announcement, since it shares the CPU with the daemon => fixed (step 3)
 - claude r1 F8 wrong crate path and model flag; 12-sample p95 is noisy => fixed (step 3: nixarchy_meetingai, the env var, noted in Evidence)
 - claude r1 F9 other readers of meeting_note_chunks and items checked; none break => rejected: no change needed (informational)
+- claude-diff r1: 3 findings (a fresh Claude reviewer in place of Codex, by the owner's choice; verdict READY)
+- claude-diff r1 F1 the no-items flag lasted one notes run; a failed run followed by Regenerate duplicated every item => fixed (stored meetings.items_kept_through marker; test retranscribe_then_a_later_regenerate_still_extracts_no_second_copy with a red run)
+- claude-diff r1 F2 carry copies any non-"them" who on channel 0 (tests store "mic") => rejected: production writes only me, them and room; keeping the old label is the intended behaviour
+- claude-diff r1 F3 the no-pause decision rests on one 12-sample run near the threshold => rejected: recorded openly in Deviations, with step 4 named as the follow-up

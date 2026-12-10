@@ -670,6 +670,18 @@ thread_local! {
     pub static FAIL_AFTER_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The last line rowid whose items the meeting already has from before Transcribe again (#174);
+/// 0 when it was never transcribed again.
+pub fn items_kept_through(c: &Connection, meeting: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT items_kept_through FROM meetings WHERE id=?1",
+        [meeting],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or(0))
+}
+
 /// An old line, read before [`replace_lines`] deletes it.
 struct OldLine {
     rowid: i64,
@@ -780,6 +792,13 @@ pub fn replace_lines(c: &Connection, meeting: &str, lines: &[NewLine]) -> Result
             params![item, line],
         )?;
     }
+    // The meeting keeps its items: no notes run, now or after a failure, extracts them again
+    // from these lines. Lines recorded later (a resume) get items as usual.
+    let through = placed.iter().map(|(_, rowid, _)| *rowid).max().unwrap_or(0);
+    tx.execute(
+        "UPDATE meetings SET items_kept_through=?2 WHERE id=?1",
+        params![meeting, through],
+    )?;
     tx.commit()?;
     Ok(())
 }
