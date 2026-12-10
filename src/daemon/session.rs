@@ -87,6 +87,40 @@ fn glossary(g: &crate::ai::glossary::Glossary) -> String {
     out
 }
 
+/// Hotword phrases for local Parakeet (#168): attendee names, corrected spans, then profile
+/// terms, whole, deduplicated, at most 40 of at most 4 words and 40 characters. Calendar text
+/// is untrusted: the characters sherpa-onnx reads as hotword syntax (`/` separator, `:` score,
+/// `#`) and control characters are removed, spaces collapsed, and an emptied phrase dropped.
+fn hotwords(g: &crate::ai::glossary::Glossary) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    g.names
+        .iter()
+        .chain(g.fixes.iter().map(|(_, fixed)| fixed))
+        .chain(&g.terms)
+        .map(|raw| {
+            raw.chars()
+                .map(|c| {
+                    if matches!(c, '/' | ':' | '#') || c.is_control() {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|p| {
+            !p.is_empty()
+                && p.split(' ').count() <= 4
+                && p.chars().count() <= 40
+                && seen.insert(p.to_lowercase())
+        })
+        .take(40)
+        .collect()
+}
+
 /// Suffix of a mode's `recap_prompt_*` setting key.
 fn recap_suffix(mode: MeetingMode) -> &'static str {
     match mode {
@@ -188,6 +222,7 @@ impl Options {
 type RecogniseHook = Arc<
     dyn Fn(
             Vec<f32>,
+            Option<Vec<String>>,
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
         + Send
@@ -1351,9 +1386,9 @@ fn speech_guard(speech: &ResolvedSpeech) -> Result<Option<String>, String> {
     }
 }
 
-fn preload_speech(id: &str) -> Result<(), String> {
+fn preload_speech(id: &str, hotwords: bool) -> Result<(), String> {
     match id {
-        "parakeet-local" => crate::speech::stt::parakeet::preload(false),
+        "parakeet-local" => crate::speech::stt::parakeet::preload(hotwords),
         _ => Ok(()),
     }
 }
@@ -4988,7 +5023,8 @@ impl Daemon {
             .filter(|id| *id == "parakeet-local")
         {
             let id = id.to_owned();
-            let loaded = tokio::task::spawn_blocking(move || preload_speech(&id))
+            let on = self.inner.lock().settings.parakeet_hotwords;
+            let loaded = tokio::task::spawn_blocking(move || preload_speech(&id, on))
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
@@ -5269,11 +5305,10 @@ impl Daemon {
         if let (Some(_), Some(config)) = (&session, &speech) {
             let hints = {
                 let g = self.inner.lock();
+                let terms = crate::ai::glossary::for_meeting(g.db.connection(), &meeting);
                 SttHints {
-                    glossary: glossary(&crate::ai::glossary::for_meeting(
-                        g.db.connection(),
-                        &meeting,
-                    )),
+                    glossary: glossary(&terms),
+                    hotwords: g.settings.parakeet_hotwords.then(|| hotwords(&terms)),
                 }
             };
             match LiveTranscriber::connect_config_with(config, hints).await {
@@ -5480,7 +5515,7 @@ impl Daemon {
     /// reports `retranscribe.progress` and then `retranscribe.done` (#131).
     fn retranscribe(self: &Arc<Self>, a: protocol::Retranscribe) -> Result<Value, String> {
         let m = a.meeting;
-        let (config, total) = {
+        let (config, total, phrases) = {
             let mut g = self.inner.lock();
             if g.recording.is_some() || g.finishing_meeting.is_some() {
                 return Err("Stop recording first.".into());
@@ -5534,15 +5569,19 @@ impl Daemon {
             });
             let config = config.ok_or("That speech engine is not set up.")?;
             let total = store.chunk_count(&m);
+            let phrases = g
+                .settings
+                .parakeet_hotwords
+                .then(|| hotwords(&crate::ai::glossary::for_meeting(c, &m)));
             g.retranscribing.insert(m.clone());
-            (config, total)
+            (config, total, phrases)
         };
         let me = self.clone();
         tokio::spawn(async move {
             // Its own task, so a panic still frees the meeting.
             let run = {
                 let (me, m) = (me.clone(), m.clone());
-                tokio::spawn(async move { me.retranscribe_run(&m, &config, total).await })
+                tokio::spawn(async move { me.retranscribe_run(&m, &config, total, phrases).await })
             };
             let outcome = run
                 .await
@@ -5565,8 +5604,22 @@ impl Daemon {
         m: &str,
         config: &ProviderConfig,
         total: usize,
+        phrases: Option<Vec<String>>,
     ) -> Result<Option<String>, String> {
         use crate::speech::stt::transcription::BatchChunks;
+        if config.id == "parakeet-local" {
+            // No recording is active (checked at start): switch the model's mode now, not mid-call.
+            let on = phrases.is_some();
+            #[cfg(test)]
+            let skip = self.recognise_hook.lock().is_some();
+            #[cfg(not(test))]
+            let skip = false;
+            if !skip {
+                tokio::task::spawn_blocking(move || preload_speech("parakeet-local", on))
+                    .await
+                    .map_err(|e| e.to_string())??;
+            }
+        }
         let store = self
             .audio
             .clone()
@@ -5601,7 +5654,7 @@ impl Daemon {
                 None => splitter.finish().into_iter().map(|p| (base, p)).collect(),
             };
             for (at, (channel, t0, t1, samples)) in pieces {
-                let text = self.recognise(config, samples).await?;
+                let text = self.recognise(config, samples, phrases.clone()).await?;
                 let text = text.trim();
                 if !text.is_empty() {
                     lines.push(meetings::NewLine {
@@ -5652,17 +5705,23 @@ impl Daemon {
         &self,
         config: &ProviderConfig,
         samples: Vec<f32>,
+        phrases: Option<Vec<String>>,
     ) -> Result<String, String> {
         #[cfg(test)]
         {
             let hook = self.recognise_hook.lock().clone();
             if let Some(hook) = hook {
-                return hook(samples).await;
+                return hook(samples, phrases).await;
             }
         }
-        crate::speech::stt::transcription::transcribe_chunk(config, &samples, "")
-            .await
-            .map_err(|e| e.to_string())
+        crate::speech::stt::transcription::transcribe_chunk(
+            config,
+            &samples,
+            "",
+            phrases.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())
     }
 
     /// Start keeping this recording's audio (#131) when the setting is on and the meeting is
@@ -6682,8 +6741,9 @@ impl Daemon {
             }
             if speech.id == "parakeet-local" {
                 // Warm the model while the user speaks; a failure shows when the text is transcribed.
-                let id = speech.id.clone();
-                tokio::task::spawn_blocking(move || preload_speech(&id));
+                // Never reloads: a recording may be decoding with the loaded model.
+                let on = g.settings.parakeet_hotwords;
+                tokio::task::spawn_blocking(move || crate::speech::stt::parakeet::warm(on));
             }
             (
                 meeting,
@@ -11015,7 +11075,40 @@ mod routing_tests {
 
 #[cfg(test)]
 mod glossary_tests {
-    use super::glossary;
+    use super::{glossary, hotwords};
+
+    #[test]
+    fn hotwords_keep_whole_phrases_in_order_and_strip_hotword_syntax() {
+        let g = Glossary {
+            names: vec![
+                "Kiran Rao".into(),
+                "Ines/Okafor :1.5 #team".into(),
+                "Line\nBreak\u{0}Here".into(),
+                "kiran rao".into(),
+                " : / # ".into(),
+                "One Two Three Four Five".into(),
+                "A".repeat(41),
+            ],
+            terms: vec!["Kafka".into()],
+            fixes: vec![("k eight s".into(), "k8s".into())],
+        };
+        assert_eq!(
+            hotwords(&g),
+            [
+                "Kiran Rao",
+                "Ines Okafor 1.5 team",
+                "Line Break Here",
+                "k8s",
+                "Kafka"
+            ]
+        );
+        assert!(hotwords(&Glossary::default()).is_empty());
+        let many = Glossary {
+            names: (0..60).map(|k| format!("Name{k}")).collect(),
+            ..Default::default()
+        };
+        assert_eq!(hotwords(&many).len(), 40);
+    }
     use crate::ai::glossary::Glossary;
 
     #[test]
@@ -15936,7 +16029,7 @@ cat "$0.json"
 
     /// The fake engine: the microphone's level says "hello from me", the call's "remote voice".
     fn fake_engine(d: &Daemon) {
-        *d.recognise_hook.lock() = Some(Arc::new(|samples: Vec<f32>| {
+        *d.recognise_hook.lock() = Some(Arc::new(|samples: Vec<f32>, _| {
             Box::pin(async move {
                 let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
                 Ok(if peak < 0.4 {
@@ -16037,6 +16130,42 @@ cat "$0.json"
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_passes_the_meetings_hotwords_only_when_the_setting_is_on() {
+        let d = daemon();
+        let (m, _) = retake_meeting(&d).await;
+        meetings::set_attendees(
+            d.inner.lock().db.connection(),
+            &m,
+            &["Kiran Rao".to_owned()],
+        )
+        .unwrap();
+        for on in [true, false] {
+            d.inner.lock().settings.parakeet_hotwords = on;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            *d.recognise_hook.lock() = Some(Arc::new(move |_, phrases| {
+                log.lock().push(phrases);
+                Box::pin(async move { Ok("words".to_owned()) })
+            }));
+            let mut events = d.subscribe();
+            d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+                .await
+                .unwrap();
+            retranscribed(&mut events).await;
+            let seen = seen.lock();
+            assert!(!seen.is_empty());
+            // Attendees come first; the meeting's corrections follow them.
+            assert!(
+                seen.iter().all(|p| match p {
+                    Some(p) => on && p.first().map(String::as_str) == Some("Kiran Rao"),
+                    None => !on,
+                }),
+                "on={on}: {seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_failing_engine_or_no_speech_changes_nothing() {
         let d = daemon();
         let (m, late) = retake_meeting(&d).await;
@@ -16045,7 +16174,7 @@ cat "$0.json"
             (Err("engine down".to_owned()), "engine down"),
             (Ok(String::new()), "No speech found"),
         ] {
-            *d.recognise_hook.lock() = Some(Arc::new(move |_| {
+            *d.recognise_hook.lock() = Some(Arc::new(move |_, _| {
                 let reply = reply.clone();
                 Box::pin(async move { reply })
             }));
@@ -16090,7 +16219,7 @@ cat "$0.json"
         let (m, _) = retake_meeting(&d).await;
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let held = Arc::clone(&gate);
-        *d.recognise_hook.lock() = Some(Arc::new(move |_| {
+        *d.recognise_hook.lock() = Some(Arc::new(move |_, _| {
             let held = Arc::clone(&held);
             Box::pin(async move {
                 held.acquire().await.unwrap().forget();

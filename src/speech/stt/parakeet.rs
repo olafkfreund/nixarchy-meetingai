@@ -252,7 +252,7 @@ pub(crate) fn split_points(samples: &[f32], rate: usize) -> Vec<usize> {
 
 /// Decode `samples` (mono) piece by piece with `decode`, each piece with the same phrases.
 pub(crate) fn decode_pieces(
-    decode: &mut dyn FnMut(i32, &[f32], &[String]) -> String,
+    decode: &mut Decoder,
     rate: i32,
     samples: &[f32],
     phrases: &[String],

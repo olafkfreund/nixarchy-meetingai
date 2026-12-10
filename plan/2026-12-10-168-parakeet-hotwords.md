@@ -359,12 +359,29 @@ known load flakes pass when rerun alone.
 - **Separator:** `/` works. The 20 names per stream gave 41/156, the same
   as `hotwords_file`, with no encode-failure lines in stderr. `\n` was not
   needed.
+- **Steps 3 and 4 swapped:** the setting (step 4) was committed before the
+  plumbing (step 3), because step 3 reads `g.settings.parakeet_hotwords`.
+- **`hotwords` keeps corrections:** the corrected spans of earlier
+  transcript edits are also phrases (names, corrections, then terms, as
+  the plan orders them). The Transcribe-again test checks that the attendee
+  comes first rather than the whole list.
 
 ## Evidence
 
 - 1: examples/hotwords_eval.rs, tools/hotwords/distractors.txt
 - 1: `timeout 1800 nix develop -c cargo test --example hotwords_eval` → 10 passed
 - 1: `hotwords_eval --audio <80 #136 clips> --names tools/hotwords/names.txt --distractors tools/hotwords/distractors.txt --model-dir <daemon model>` (one run, p620, nothing recording) → no glossary: greedy 4.4% (long 3.4%), beam 1 4.4% (3.4%), beam 4 5.2% (3.8%); beam 1 lists: 5 names 0/38 (+0), 10+10 4/76 (+4, 5.0%, long 3.4%), 20+20 7/156 (+3, 5.0%); beam 4 lists: 5 names 4/38 (+11, 4.8%), 10+10 13/76 (+16, 4.8%, long 4.8%), 20+20 38/156 (+23, 5.7%); 20 names file 41/156 and per stream 41/156 (5.5%); distractors heard 0 and false names 0 everywhere; RTF p95 at most 0.104 (clips) and 0.096 (30 s); stderr has no "Cannot find ID" or "Encode hotwords failed" line
+
+- 2: 86c01f2
+- 2: `timeout 1800 nix develop -c cargo test --lib parakeet` → 11 passed (mode reload order, no reload in `ensure`, vocab, unspellable phrases dropped)
+- 2 red: `cargo test --lib speech::stt::parakeet` with the mode check in `reload` removed → `preload_reloads_only_on_a_mode_change_and_empties_the_slot_first` failed (left: [], right: ["dropped", "loaded"])
+- 4: src/core/models/settings.rs, src/daemon/nix_settings.rs, nix/hm-module.nix, tests/fixtures/nix-settings.json, shell/Library.qml
+- 4: `timeout 1800 nix develop -c cargo test --lib settings` → 38 passed
+- 4: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok
+- 3: `timeout 1800 nix develop -c cargo test --lib hotword` → 4 passed (phrase builder, setting, live batch phrases, Transcribe again on and off)
+- 3: `cargo clippy --all-targets -- -D warnings` → clean; `cargo test --no-fail-fast` → all pass except 4 load flakes (load average 45), each passing alone
+- 3 red: `cargo test --lib hotwords_keep_whole_phrases` with the `/ : #` strip removed → failed (left kept "Ines/Okafor :1.5 #team" and ": / #")
+- 3 red: `cargo test --lib retranscribe_passes_the_meetings_hotwords` with the hook given `None` → failed (on=true: [None, None, None])
 
 ## Review triage
 
