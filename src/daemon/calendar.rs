@@ -30,6 +30,8 @@ pub struct Event {
     pub recurring_id: String,
     /// Another linked event with a different id overlaps this one, so its recurrence is not trusted.
     pub ambiguous: bool,
+    /// You declined it (your own attendee entry says so); never a split boundary (#112).
+    pub declined: bool,
 }
 
 impl Event {
@@ -184,8 +186,43 @@ fn event_of(e: &Value) -> Option<Event> {
             .as_str()
             .unwrap_or_default()
             .to_string(),
+        declined: e["attendees"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|p| p["self"] == true && p["responseStatus"] == "declined")
+        }),
         ..Default::default()
     })
+}
+
+/// How long after the current event's end a next event still counts as back to back (#112).
+pub const BOUNDARY_SLACK_MS: i64 = 15 * 60_000;
+
+/// The next meeting a call running through `current` is split into (#112): the earliest linked,
+/// titled, not declined event with another id that starts after `current` starts and by its end
+/// plus [`BOUNDARY_SLACK_MS`]. `ambiguous` as in `next_linked`.
+pub fn next_boundary(json: &str, current: &Event) -> Option<Event> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let linked_all: Vec<&Value> = events(&root).iter().filter(|e| linked(e)).collect();
+    let mut next = linked_all
+        .iter()
+        .filter_map(|e| event_of(e))
+        .filter(|e| {
+            !e.declined
+                && e.event_id != current.event_id
+                && e.start > current.start
+                && e.start <= current.end + BOUNDARY_SLACK_MS
+        })
+        .min_by_key(|e| e.start)?;
+    next.ambiguous = linked_all.iter().any(|e| {
+        let (Some(start), Some(end)) = (moment(&e["start"]), moment(&e["end"])) else {
+            return false;
+        };
+        start < next.end
+            && next.start < end
+            && (e["id"].as_str().unwrap_or_default() != next.event_id || start != next.start)
+            && e["id"].as_str().unwrap_or_default() != current.event_id
+    });
+    Some(next)
 }
 
 /// The brief candidate (#130): the earliest linked, titled event within the window that has not
@@ -657,6 +694,40 @@ mod tests {
         // Lunch has no link, the all-day Zoom event is not timed.
         assert!(pick(FIXTURE, parse_time("2026-10-27T11:45:00+01:00").unwrap()).is_none());
         assert!(pick("not json", now).is_none());
+    }
+
+    #[test]
+    fn next_boundary_skips_declined_unlinked_same_and_late_events() {
+        let f = |m: i64| format_time(m * 60_000).replace('Z', "+00:00");
+        let ev = |id: &str, a: i64, b: i64| {
+            json!({"id": id, "summary": format!("Event {id}"), "hangoutLink": "https://meet.google.com/x",
+                   "start": {"dateTime": f(a)}, "end": {"dateTime": f(b)}})
+        };
+        let mut declined = ev("d", 25, 40);
+        declined["attendees"] =
+            json!([{"email": "a@example.org", "self": true, "responseStatus": "declined"}]);
+        let mut unlinked = ev("u", 26, 40);
+        unlinked.as_object_mut().unwrap().remove("hangoutLink");
+        let list = json!([
+            ev("cur", 0, 30),
+            declined,
+            unlinked,
+            ev("late", 46, 60),
+            ev("next", 30, 60),
+            ev("later", 35, 60)
+        ])
+        .to_string();
+        let current = pick(&list, 5 * 60_000).unwrap();
+        assert_eq!(current.event_id, "cur");
+        let next = next_boundary(&list, &current).unwrap();
+        assert_eq!(next.event_id, "next");
+        assert!(!next.declined);
+        // Only declined, unlinked or too late after the end: none.
+        let none = json!([ev("cur", 0, 30), ev("late", 46, 60)]).to_string();
+        assert!(next_boundary(&none, &current).is_none());
+        assert!(next_boundary("not json", &current).is_none());
+        // Joining five minutes early still finds the event the call is for.
+        assert_eq!(pick(&list, -5 * 60_000).unwrap().event_id, "cur");
     }
 
     #[test]

@@ -429,6 +429,18 @@ impl Recording {
     }
 }
 
+/// A calendar boundary marked while recording (#112). The title stays in memory, never logged.
+struct SplitPending {
+    generation: u64,
+    meeting: String,
+    event_id: String,
+    title: String,
+    at: Instant,
+}
+
+/// How long the shell may still answer Keep as one after a boundary.
+const SPLIT_KEEP_WINDOW: Duration = Duration::from_secs(600);
+
 /// Counts one running turn with a remote destination, until it ends or is aborted.
 struct RemoteTurn(Arc<AtomicUsize>);
 
@@ -581,6 +593,12 @@ struct Inner {
     /// Every linked event from the latest successful calendar fetch (not only the displayed one):
     /// at start and at finish, one that overlaps the recording is a signal.
     calendar_spans: Vec<(i64, i64)>,
+    /// The meeting a calendar-boundary task watches (#112), and its generation.
+    boundary_for: Option<String>,
+    boundary_gen: u64,
+    /// The last boundary marked in the recording, for the shell's Keep as one (#112).
+    split_pending: Option<SplitPending>,
+    split_seq: u64,
     deleting_meeting: Option<String>,
     /// Keep only the latest confirmation and its pinned filesystem handles.
     delete_preview: Option<DeletePreview>,
@@ -981,6 +999,17 @@ fn now_ms() -> i64 {
 fn clock() -> String {
     std::process::Command::new("date")
         .arg("+%H:%M")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// `clock()` for another moment (epoch ms), in local time.
+fn local_clock(at_ms: i64) -> String {
+    std::process::Command::new("date")
+        .args(["-d", &format!("@{}", at_ms / 1000), "+%H:%M"])
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -1836,6 +1865,10 @@ impl Daemon {
                 finishing_meeting: None,
                 lookups: BTreeMap::new(),
                 calendar_spans: Vec::new(),
+                boundary_for: None,
+                boundary_gen: 0,
+                split_pending: None,
+                split_seq: 0,
                 deleting_meeting: None,
                 delete_preview: None,
                 artifacts: BTreeMap::new(),
@@ -1941,6 +1974,7 @@ impl Daemon {
             "handoff": g.handoff.as_ref().filter(|h| g.recording.is_none() && g.finishing_meeting.is_none() && h.at.elapsed() < Duration::from_secs(120)).map(|h| h.token),
             // The old transcript is still draining. The shell waits for the handoff token.
             "handoff_pending": g.handoff.as_ref().is_some_and(|h| (g.recording.is_some() || g.finishing_meeting.is_some()) && h.at.elapsed() < Duration::from_secs(120)),
+            "split": g.split_pending.as_ref().filter(|p| g.recording.is_some() && p.at.elapsed() < SPLIT_KEEP_WINDOW).map(|p| json!({"gen": p.generation, "title": p.title})),
             "since": g.recording.as_ref().map_or(0, |r| r.since_ms),
             "paused": Self::paused(g),
             "audio_kept": g.audio_writer.is_some(),
@@ -2636,11 +2670,285 @@ impl Daemon {
             }
         }
         Self::adopt_call(&mut g, ended);
+        self.ensure_boundary_task(&mut g);
         if g.call.call == "call" {
             self.mark_signal(&mut g);
         }
         self.update_call_end(&mut g);
         self.emit_state(&g);
+    }
+
+    /// Start watching the calendar for a back-to-back boundary (#112) once the recording is
+    /// call-owned, once per meeting.
+    fn ensure_boundary_task(self: &Arc<Self>, g: &mut Inner) {
+        let Some(meeting) = g.meeting_id.clone() else {
+            return;
+        };
+        let owned = g
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.for_call && !r.stop.load(Ordering::Relaxed));
+        if !owned || !g.settings.calendar_enabled || g.boundary_for.as_deref() == Some(&meeting) {
+            return;
+        }
+        g.boundary_gen += 1;
+        g.boundary_for = Some(meeting.clone());
+        let (me, generation) = (self.clone(), g.boundary_gen);
+        tokio::spawn(async move { me.boundary_task(meeting, generation).await });
+    }
+
+    /// Whether the boundary task for `meeting` should keep going.
+    fn boundary_alive(&self, meeting: &str, generation: u64) -> Option<(String, i64)> {
+        let g = self.inner.lock();
+        let r = g.recording.as_ref()?;
+        (g.boundary_gen == generation
+            && g.meeting_id.as_deref() == Some(meeting)
+            && !r.stop.load(Ordering::Relaxed)
+            && g.settings.calendar_enabled)
+            .then(|| (self.gog_program.clone(), r.since_ms))
+    }
+
+    /// Sleep until `at_ms` in steps of at most 30 s; false once the task should end.
+    async fn boundary_wait(&self, meeting: &str, generation: u64, at_ms: i64) -> bool {
+        loop {
+            if self.boundary_alive(meeting, generation).is_none() {
+                return false;
+            }
+            let left = at_ms - now_ms();
+            if left <= 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(left.min(30_000) as u64)).await;
+        }
+    }
+
+    /// Follows one call-owned recording through the calendar (#112): finds the event it is for,
+    /// then each next event that starts by that one's end plus 15 minutes, and marks a boundary
+    /// at its start. All the rules live in [`Self::mark_boundary`]; this only fetches and waits.
+    async fn boundary_task(self: Arc<Self>, meeting: String, generation: u64) {
+        use super::calendar;
+        let Some((program, since)) = self.boundary_alive(&meeting, generation) else {
+            return;
+        };
+        let Some(mut current) = calendar::fetch(&program, since)
+            .await
+            .and_then(|json| calendar::pick(&json, since))
+        else {
+            return;
+        };
+        loop {
+            if !self
+                .boundary_wait(&meeting, generation, current.end - 5 * 60_000)
+                .await
+            {
+                return;
+            }
+            let window = (
+                current.end - 5 * 60_000,
+                current.end + calendar::BOUNDARY_SLACK_MS,
+            );
+            let Some(next) = calendar::fetch_range(&program, window.0, window.1)
+                .await
+                .and_then(|json| calendar::next_boundary(&json, &current))
+            else {
+                return;
+            };
+            if !self
+                .boundary_wait(&meeting, generation, next.start - 60_000)
+                .await
+            {
+                return;
+            }
+            // Still there at the same time? A moved or cancelled event is looked for again.
+            let confirmed = calendar::fetch_range(&program, window.0, window.1)
+                .await
+                .and_then(|json| calendar::next_boundary(&json, &current))
+                .filter(|e| e.event_id == next.event_id && e.start == next.start);
+            let Some(next) = confirmed else {
+                // Moved or cancelled: look again, but not in a tight loop when the times are past.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            };
+            if !self.boundary_wait(&meeting, generation, next.start).await {
+                return;
+            }
+            {
+                let mut g = self.inner.lock();
+                self.mark_boundary(&mut g, &meeting, &next, now_ms());
+            }
+            current = next;
+        }
+    }
+
+    /// Mark a calendar boundary in the running recording when the rule holds (#112): the same,
+    /// still running, call-owned and not kept recording, not an interview or local-only, with no
+    /// handoff, and the event not already marked. Stores it at once and offers Keep as one.
+    fn mark_boundary(
+        &self,
+        g: &mut Inner,
+        meeting: &str,
+        event: &super::calendar::Event,
+        at_ms: i64,
+    ) -> bool {
+        let Some(r) = g.recording.as_ref() else {
+            return false;
+        };
+        if g.meeting_id.as_deref() != Some(meeting)
+            || r.stop.load(Ordering::Relaxed)
+            || !r.for_call
+            || r.kept
+            || r.local
+            || Self::guarded(g)
+            || g.handoff.is_some()
+            || event.declined
+        {
+            return false;
+        }
+        let boundary = meetings::Boundary {
+            t: g.meeting_offset + r.active().as_secs_f64(),
+            at_ms,
+            calendar_id: event.calendar_id.clone(),
+            event_id: event.event_id.clone(),
+            recurring_id: event.recurring_id.clone(),
+            ambiguous: event.ambiguous,
+        };
+        match meetings::add_boundary(g.db.connection(), meeting, &boundary) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                tracing::warn!(event = "split_mark_failed", %error);
+                return false;
+            }
+        }
+        g.split_seq += 1;
+        g.split_pending = Some(SplitPending {
+            generation: g.split_seq,
+            meeting: meeting.to_owned(),
+            event_id: event.event_id.clone(),
+            title: event.title.clone(),
+            at: Instant::now(),
+        });
+        tracing::info!(event = "split_marked");
+        self.emit_state(g);
+        true
+    }
+
+    /// Keep as one (#112): drop the boundary just marked, while the recording still runs.
+    fn record_keep_together(&self, generation: u64) -> Result<Value, String> {
+        let mut g = self.inner.lock();
+        let live = g.recording.is_some() && g.finishing_meeting.is_none();
+        let Some(p) = g.split_pending.as_ref().filter(|p| {
+            live && p.generation == generation && g.meeting_id.as_deref() == Some(&p.meeting)
+        }) else {
+            return Err("There is no meeting split to undo now.".into());
+        };
+        let (meeting, event) = (p.meeting.clone(), p.event_id.clone());
+        meetings::remove_boundary(g.db.connection(), &meeting, &event)
+            .map_err(|e| e.to_string())?;
+        g.split_pending = None;
+        tracing::info!(event = "split_kept");
+        self.emit_state(&g);
+        Ok(json!({}))
+    }
+
+    /// Apply the finished meeting's boundaries (#112): name each part from its event, then split
+    /// under the notes lock so no rolling pass writes across the parts. Returns each new part
+    /// with whether it was named from its event. Leaves the meeting whole on any failure.
+    async fn apply_splits(self: &Arc<Self>, meeting: &str) -> Vec<(NotesJob, bool)> {
+        use super::calendar;
+        let (list, team) = {
+            let g = self.inner.lock();
+            let c = g.db.connection();
+            (
+                meetings::boundaries(c, meeting).unwrap_or_default(),
+                meetings::mode(c, meeting) == MeetingMode::TeamMeeting,
+            )
+        };
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let mut named = Vec::new();
+        for b in &list {
+            let raw = calendar::fetch_raw(&self.gog_program, &b.calendar_id, &b.event_id).await;
+            let title = raw
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                .and_then(|v| {
+                    v["summary"]
+                        .as_str()
+                        .map(|t| t.trim().chars().take(120).collect::<String>())
+                })
+                .filter(|t| !t.is_empty());
+            let recurrence = team.then(|| {
+                if b.ambiguous {
+                    String::new()
+                } else {
+                    b.recurring_id.clone()
+                }
+            });
+            named.push((
+                b.event_id.clone(),
+                title.is_some(),
+                meetings::NewMeeting {
+                    title: title.unwrap_or_else(|| format!("Session · {}", local_clock(b.at_ms))),
+                    attendees: raw.as_deref().map(calendar::attendees).unwrap_or_default(),
+                    attendee_emails: raw
+                        .as_deref()
+                        .map(calendar::attendee_emails)
+                        .unwrap_or_default(),
+                    recurrence: recurrence.filter(|r| !r.is_empty() || b.ambiguous),
+                    series_id: None,
+                },
+            ));
+        }
+        let _serial = self.notes.lock().await;
+        let mut g = self.inner.lock();
+        let c = g.db.connection();
+        // Keep as one may have removed one while the events were fetched.
+        let now = meetings::boundaries(c, meeting).unwrap_or_default();
+        let mut parts = Vec::new();
+        let mut flags = Vec::new();
+        for b in now {
+            if let Some((_, from_event, mut new)) =
+                named.iter().find(|(id, _, _)| *id == b.event_id).cloned()
+            {
+                new.series_id = new
+                    .recurrence
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .and_then(|r| items::series_by_recurrence(c, r).ok().flatten())
+                    .map(|s| s.id);
+                parts.push((b, new));
+                flags.push(from_event);
+            }
+        }
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        match meetings::split_at(c, meeting, &parts) {
+            Ok(ids) => {
+                tracing::info!(event = "split", parts = ids.len() + 1);
+                // Not when another meeting started while the events were fetched.
+                if g.recording.is_none() && g.resume_meeting.as_deref() == Some(meeting) {
+                    g.resume_meeting = ids.last().cloned();
+                }
+                // Registered under the same lock, so no record.start reopens a part first.
+                let jobs = ids
+                    .iter()
+                    .zip(flags)
+                    .filter_map(|(id, from_event)| {
+                        self.register_notes(&mut g, id, NotesJobKind::Finalize)
+                            .map(|job| (job, from_event))
+                    })
+                    .collect();
+                self.emit_state(&g);
+                jobs
+            }
+            Err(error) => {
+                tracing::warn!(event = "split_failed", %error);
+                Vec::new()
+            }
+        }
     }
 
     /// A call or calendar event was seen while recording: set the sticky flag and store it.
@@ -5239,6 +5547,7 @@ impl Daemon {
         };
         let me = self.clone();
         tokio::spawn(async move { me.recording_task(session, speech, stop, meeting).await });
+        self.ensure_boundary_task(&mut self.inner.lock());
         self.auto_timer();
         slot.armed = false;
         Ok(json!({}))
@@ -5522,6 +5831,12 @@ impl Daemon {
             }
             if g.retranscribing.contains(&m) {
                 return Err(RETRANSCRIBING.into());
+            }
+            let c = g.db.connection();
+            if meetings::is_split(c, &m)
+                || !meetings::boundaries(c, &m).unwrap_or_default().is_empty()
+            {
+                return Err("This meeting was split from a longer recording, so it cannot be transcribed again.".into());
             }
             if g.deleting_meeting.as_deref() == Some(m.as_str()) {
                 return Err("This meeting is being deleted.".into());
@@ -6051,6 +6366,8 @@ impl Daemon {
             g.recording = None;
             g.finishing_meeting = None;
             g.meeting_id = None;
+            g.boundary_for = None;
+            g.split_pending = None;
             g.ring = MicRing::new(VOICE_RING_SECONDS, audio::SAMPLE_RATE);
             // Retain the session so Play resumes the same meeting.
             g.resume_meeting = Some(meeting.to_owned());
@@ -6065,10 +6382,15 @@ impl Daemon {
             work
         };
         if let Some((job, named, language)) = work {
+            let jobs = self.apply_splits(meeting).await;
             let me = self.clone();
             tokio::spawn(async move {
                 me.write_meeting_artifacts(job, true, named, &language)
                     .await;
+                for (job, from_event) in jobs {
+                    me.write_meeting_artifacts(job, true, from_event, &language)
+                        .await;
+                }
             });
         }
     }
@@ -8989,6 +9311,7 @@ impl Daemon {
             "can_restore_generated": recap.as_ref().is_some_and(|r| r.edited_at.is_some() && r.generated.is_some()),
             "can_undo": recap.as_ref().is_some_and(|r| r.replaced_edit.is_some()),
             "audio": self.audio_info(g, meeting),
+            "split": meetings::is_split(c, meeting),
             "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}),
         )
     }
@@ -10005,6 +10328,11 @@ impl Daemon {
             "record.keep" => {
                 self.record_keep(args["gen"].as_u64().ok_or("record.keep needs gen")?, origin)
             }
+            "record.keep_together" => self.record_keep_together(
+                args["gen"]
+                    .as_u64()
+                    .ok_or("record.keep_together needs gen")?,
+            ),
             "record.stop" => {
                 let reason = args
                     .get("reason")
@@ -20569,6 +20897,378 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
         )
         .unwrap();
         gog
+    }
+
+    /// A `gog` that answers `calendar raw <cal> <event>` from `<gog>.raw.<event>` (#112).
+    fn raw_gog(d: &mut Arc<Daemon>) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let gog = d.db_path.parent().unwrap().join("raw-gog");
+        std::fs::write(
+            &gog,
+            "#!/bin/sh\nfor a; do last=$a; done\ncase \" $* \" in *\" raw \"*) cat \"$0.raw.$last\" ;; *) exit 1 ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gog, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Arc::get_mut(d).unwrap().gog_program = gog.to_str().unwrap().to_owned();
+        gog
+    }
+
+    fn raw_event(gog: &Path, event: &str, title: &str, attendee: &str) {
+        std::fs::write(
+            format!("{}.raw.{event}", gog.display()),
+            json!({"summary": title, "attendees": [{"displayName": attendee, "email": "a@example.test"}]})
+                .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// A call-owned recording at meeting time `offset`, with one line before it.
+    async fn owned_call(d: &Arc<Daemon>, offset: f64) -> String {
+        d.on_call_reading(classed_call("teams"));
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let mut g = d.inner.lock();
+        g.recording.as_mut().unwrap().for_call = true;
+        g.meeting_offset = offset;
+        let m = g.meeting_id.clone().unwrap();
+        meetings::add_line(
+            g.db.connection(),
+            &m,
+            "them",
+            None,
+            "before",
+            offset - 50.0,
+            offset - 49.0,
+        )
+        .unwrap();
+        m
+    }
+
+    fn next_event(id: &str) -> super::calendar::Event {
+        super::calendar::Event {
+            title: "Design review".into(),
+            calendar_id: "primary".into(),
+            event_id: id.into(),
+            start: now_ms(),
+            end: now_ms() + 1_800_000,
+            ..Default::default()
+        }
+    }
+
+    /// Mark a boundary at the current meeting time, then add a line just after it.
+    fn mark_at(d: &Arc<Daemon>, m: &str, id: &str, offset: f64) -> bool {
+        let mut g = d.inner.lock();
+        g.meeting_offset = offset;
+        let marked = d.mark_boundary(&mut g, m, &next_event(id), now_ms());
+        meetings::add_line(
+            g.db.connection(),
+            m,
+            "them",
+            None,
+            &format!("after {id}"),
+            offset + 10.0,
+            offset + 11.0,
+        )
+        .unwrap();
+        marked
+    }
+
+    fn meeting_count(d: &Daemon) -> i64 {
+        d.inner
+            .lock()
+            .db
+            .connection()
+            .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mark_boundary_holds_only_for_an_owned_unkept_call() {
+        type Setup = fn(&mut Inner);
+        let cases: [(&str, Setup); 8] = [
+            ("candidate", |g| g.candidate = Some("c1".into())),
+            ("handoff", |g| {
+                g.handoff = Some(Handoff {
+                    token: 1,
+                    at: Instant::now(),
+                })
+            }),
+            ("hand-started", |g| {
+                g.recording.as_mut().unwrap().for_call = false
+            }),
+            ("kept", |g| g.recording.as_mut().unwrap().kept = true),
+            ("interviewer", |g| {
+                g.settings.meeting_mode = MeetingMode::Interviewer
+            }),
+            ("local", |g| g.recording.as_mut().unwrap().local = true),
+            ("stopped", |g| {
+                g.recording
+                    .as_mut()
+                    .unwrap()
+                    .stop
+                    .store(true, Ordering::Relaxed)
+            }),
+            ("declined", |_| {}),
+        ];
+        for (name, setup) in cases {
+            let d = daemon();
+            let m = owned_call(&d, 100.0).await;
+            let mut g = d.inner.lock();
+            setup(&mut g);
+            let mut event = next_event("e2");
+            event.declined = name == "declined";
+            assert!(!d.mark_boundary(&mut g, &m, &event, now_ms()), "{name}");
+            assert!(
+                meetings::boundaries(g.db.connection(), &m)
+                    .unwrap()
+                    .is_empty(),
+                "{name}"
+            );
+        }
+        let d = daemon();
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        assert!(!mark_at(&d, &m, "e2", 120.0), "already stored");
+        let state = d.state_value(&d.inner.lock());
+        assert_eq!(state["split"]["title"], "Design review");
+        let b = meetings::boundaries(d.inner.lock().db.connection(), &m).unwrap();
+        assert_eq!(b.len(), 1);
+        assert!((b[0].t - 100.0).abs() < 1.0);
+    }
+
+    #[tokio::test]
+    async fn a_call_across_two_events_finishes_into_two_meetings() {
+        let mut d = daemon();
+        let gog = raw_gog(&mut d);
+        raw_event(&gog, "e2", "Design review", "Kiran Rao");
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        d.finish_recording(&m).await;
+        assert_eq!(meeting_count(&d), 2);
+        let second = d.inner.lock().resume_meeting.clone().unwrap();
+        assert_ne!(second, m);
+        assert_eq!(line_texts(&d, &m), ["before"]);
+        assert_eq!(line_texts(&d, &second), ["after e2"]);
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let title: String = c
+            .query_row("SELECT title FROM meetings WHERE id=?1", [&second], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(title, "Design review");
+        assert_eq!(meetings::attendees(c, &second).unwrap(), ["Kiran Rao"]);
+        assert!(
+            g.artifacts.contains_key(&second),
+            "Finalize registered for the new part"
+        );
+    }
+
+    #[tokio::test]
+    async fn three_events_give_three_meetings() {
+        let mut d = daemon();
+        let gog = raw_gog(&mut d);
+        raw_event(&gog, "e2", "Second", "Kiran Rao");
+        raw_event(&gog, "e3", "Third", "Ines Okafor");
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        assert!(mark_at(&d, &m, "e3", 200.0));
+        d.finish_recording(&m).await;
+        assert_eq!(meeting_count(&d), 3);
+        let last = d.inner.lock().resume_meeting.clone().unwrap();
+        assert_eq!(line_texts(&d, &last), ["after e3"]);
+        assert_eq!(line_texts(&d, &m), ["before"]);
+    }
+
+    #[tokio::test]
+    async fn split_without_gog_names_the_part_by_time() {
+        let mut d = daemon();
+        Arc::get_mut(&mut d).unwrap().gog_program = "/nonexistent/gog".into();
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        d.finish_recording(&m).await;
+        let second = d.inner.lock().resume_meeting.clone().unwrap();
+        let title: String = d
+            .inner
+            .lock()
+            .db
+            .connection()
+            .query_row("SELECT title FROM meetings WHERE id=?1", [&second], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(title.starts_with("Session · "), "{title}");
+    }
+
+    #[tokio::test]
+    async fn no_split_without_gog() {
+        let mut d = daemon();
+        Arc::get_mut(&mut d).unwrap().gog_program = "/nonexistent/gog".into();
+        let m = owned_call(&d, 100.0).await;
+        d.inner.lock().settings.calendar_enabled = true;
+        let generation = {
+            let mut g = d.inner.lock();
+            g.boundary_gen += 1;
+            g.boundary_gen
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            d.clone().boundary_task(m.clone(), generation),
+        )
+        .await
+        .unwrap();
+        assert!(
+            meetings::boundaries(d.inner.lock().db.connection(), &m)
+                .unwrap()
+                .is_empty()
+        );
+        d.finish_recording(&m).await;
+        assert_eq!(meeting_count(&d), 1);
+    }
+
+    #[tokio::test]
+    async fn keep_together_cancels_the_split() {
+        let d = daemon();
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        let generation = d.state_value(&d.inner.lock())["split"]["gen"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            d.handle("record.keep_together", json!({"gen": generation + 1}), None)
+                .await
+                .is_err()
+        );
+        d.handle("record.keep_together", json!({"gen": generation}), None)
+            .await
+            .unwrap();
+        assert_eq!(d.state_value(&d.inner.lock())["split"], Value::Null);
+        d.finish_recording(&m).await;
+        assert_eq!(meeting_count(&d), 1);
+        assert_eq!(line_texts(&d, &m), ["before", "after e2"]);
+    }
+
+    #[tokio::test]
+    async fn keep_together_refused_while_finishing() {
+        let d = daemon();
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        let generation = d.state_value(&d.inner.lock())["split"]["gen"]
+            .as_u64()
+            .unwrap();
+        d.inner.lock().finishing_meeting = Some(m.clone());
+        assert!(
+            d.handle("record.keep_together", json!({"gen": generation}), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            meetings::boundaries(d.inner.lock().db.connection(), &m)
+                .unwrap()
+                .len(),
+            1
+        );
+        d.inner.lock().finishing_meeting = None;
+    }
+
+    #[tokio::test]
+    async fn resuming_a_split_meeting_does_not_split_again() {
+        let d = daemon();
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        d.finish_recording(&m).await;
+        assert_eq!(meeting_count(&d), 2);
+        // No provider here, so the parts' notes never finish; resume the first anyway.
+        d.inner.lock().artifacts.clear();
+        d.handle("session.restore", json!({"id": m}), None)
+            .await
+            .unwrap();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert_eq!(d.inner.lock().meeting_id.as_deref(), Some(m.as_str()));
+        d.finish_recording(&m).await;
+        assert_eq!(meeting_count(&d), 2);
+    }
+
+    #[tokio::test]
+    async fn no_duplicate_items_after_a_split() {
+        let d = daemon();
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        let late = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let late: i64 = c
+                .query_row(
+                    "SELECT MAX(rowid) FROM meeting_lines WHERE meeting_id=?1",
+                    [&m],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // The rolling passes already took items from every line so far.
+            meetings::add_chunk(
+                c,
+                &m,
+                &meetings::NoteChunk {
+                    t0: 0.0,
+                    t1: 120.0,
+                    last_line: late,
+                    body: "x".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            late
+        };
+        d.finish_recording(&m).await;
+        let second = d.inner.lock().resume_meeting.clone().unwrap();
+        let c = d.inner.lock();
+        assert_eq!(
+            meetings::items_kept_through(c.db.connection(), &second).unwrap(),
+            late
+        );
+        assert!(meetings::chunks(c.db.connection(), &m).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_fails_safe() {
+        let d = daemon();
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        meetings::FAIL_AFTER_SPLIT.with(|f| f.set(true));
+        d.finish_recording(&m).await;
+        meetings::FAIL_AFTER_SPLIT.with(|f| f.set(false));
+        assert_eq!(meeting_count(&d), 1);
+        assert_eq!(line_texts(&d, &m), ["before", "after e2"]);
+        let g = d.inner.lock();
+        assert_eq!(g.resume_meeting.as_deref(), Some(m.as_str()));
+        assert!(g.artifacts.contains_key(&m), "its notes are still written");
+        drop(g);
+        d.inner.lock().artifacts.clear();
+        let err = d
+            .retranscribe(protocol::Retranscribe {
+                meeting: m.clone(),
+                engine: None,
+                language: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("split"), "a pending split also refuses: {err}");
+    }
+
+    #[tokio::test]
+    async fn retranscribe_refuses_a_split_meeting() {
+        let d = daemon();
+        let m = owned_call(&d, 100.0).await;
+        assert!(mark_at(&d, &m, "e2", 100.0));
+        d.finish_recording(&m).await;
+        let err = d
+            .retranscribe(protocol::Retranscribe {
+                meeting: m.clone(),
+                engine: None,
+                language: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("split"), "{err}");
+        let notes = d.notes_get_in(&d.inner.lock(), &m).unwrap();
+        assert_eq!(notes["split"], true);
     }
 
     fn draft_calls(gog: &Path) -> usize {

@@ -46,6 +46,7 @@ Item {
     property double deferredKey: 0   // a call (its start) deferred during ordinary capture finishing
     property double retriedKey: 0    // the call (its start) already retried once after transient finishing
     property double stopGen: 0       // the countdown (daemon gen, a u64) already notified
+    property double splitGen: 0      // the calendar boundary (daemon gen) already notified (#112)
     property bool chipShown: false   // the inactivity notification for this chip is up
 
     // One recording: a restart into the same meeting is a different recording
@@ -143,6 +144,8 @@ Item {
         } else if (what === "stop") {
             if (!(calls.call === "call" && (calls.since || 1) !== key) && client.recording && root.recId() === meeting)
                 client.send("record.stop", { reason: "notification" });
+        } else if (what === "keep_together") {   // #112: the daemon refuses a stale gen or a finishing meeting
+            client.send("record.keep_together", { gen: key });
         } else if (what === "keep") {
             client.send("record.keep", { gen: key });
             root.calledKey = 0;   // kept: the end of this call needs no "still recording" offer
@@ -239,7 +242,7 @@ Item {
             });
         }
         function onRecordingChanged() {
-            if (!client.recording) { root.stopGen = 0; root.chipShown = false; }
+            if (!client.recording) { root.stopGen = 0; root.splitGen = 0; root.chipShown = false; }
         }
         function onStateChanged() {
             root.checkHandoff();
@@ -249,6 +252,12 @@ Item {
                 root.stopGen = st.gen;
                 root.offer(st.reason === "call_end" ? "The call ended. Notes stop in " + st.in_s + " s." : "No sound for a while. Notes stop in " + st.in_s + " s.", "keep", "Keep recording", st.gen, root.recId(), 30000);
             } else if (!st) root.stopGen = 0;
+            var split = client.state.split;   // #112: the next calendar event started during this call
+            if (split && split.gen !== root.splitGen) {
+                root.splitGen = split.gen;
+                root.offer(String(split.title) + " started. It will be saved as a separate meeting.", "keep_together", "Keep as one", split.gen, root.recId());
+            }
+            else if (!split) root.splitGen = 0;   // the daemon's gen restarts with it
             var chip = client.state.inactivity_chip;
             if (chip && !root.chipShown) {
                 root.chipShown = true;

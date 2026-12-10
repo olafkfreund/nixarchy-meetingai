@@ -182,9 +182,15 @@ ShellRoot {
                 overlay.close();
                 root.out.inhibitOffIdle = !svc.inhibitSurface.visible && !svc.idleInhibitor.enabled;
                 tc.send("test.recording", { on: true });
+            } else if (root.phase === 55) {   // #112: one Keep as one notice per boundary, even when the state is sent again
+                tc.send("test.action", { id: "" }, function() {   // dismissed, so the state stays and is sent again
+                    tc.send("test.split", { split: { gen: 7, title: "Design review" } }, function() { tc.send("test.recording", { on: true }); });
+                });
             } else if (root.phase === 56) {
                 root.out.inhibitOnRecording = svc.inhibitSurface.visible && svc.idleInhibitor.enabled && svc.idleInhibitor.window === svc.inhibitSurface && !overlay.opened;
                 tc.send("test.recording", { on: false });
+            } else if (root.phase === 57) {   // #112: a new boundary; Keep as one sends its gen
+                tc.send("test.action", { id: "keep_together" }, function() { tc.send("test.split", { split: { gen: 8, title: "Planning" } }); });
             } else if (root.phase === 58) {
                 root.out.inhibitOffAfterStop = !svc.inhibitSurface.visible && !svc.idleInhibitor.enabled;
                 root.out.summoned = root.summoned.slice();   // the compact phases summon too
