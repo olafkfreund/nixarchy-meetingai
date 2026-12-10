@@ -61,7 +61,7 @@ Carried from the approved spec.
   attendees and joined to a series from its event.
 - **Moved by time:** lines, bookmarks, typed notes, screenshots and chat
   turns. Items follow their line.
-- **Dropped:** note chunks and live recap rows.
+- **Dropped:** note chunks; each part's `items_kept_through` keeps already-extracted items from repeating.
 - **Ends:** the first meeting ends at T.
 - **Notes:** a Finalize notes job runs for each meeting.
 
