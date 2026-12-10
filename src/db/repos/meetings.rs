@@ -670,9 +670,44 @@ thread_local! {
     pub static FAIL_AFTER_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Replace a meeting's transcript in one transaction (#131). Each bookmark moves to the new
-/// line whose start is nearest its old line's start. Any failure leaves the old lines and
-/// bookmarks as they were.
+/// An old line, read before [`replace_lines`] deletes it.
+struct OldLine {
+    rowid: i64,
+    who: String,
+    speaker: Option<i64>,
+    start: f64,
+    end: f64,
+}
+
+/// The `who` and speaker a new line takes from the old line on its channel that overlaps it
+/// most (#174). Channel 0 is `me`/`room`, channel 1 is `them`. A tie goes to the earlier old
+/// line; with no positive overlap the line keeps its own `who` and has no speaker.
+fn carry<'a>(old: &'a [OldLine], line: &'a NewLine) -> (&'a str, Option<i64>) {
+    let mine = |who: &str| (who == "them") == (line.who == "them");
+    let mut best: Option<(&OldLine, f64)> = None;
+    for o in old.iter().filter(|o| mine(&o.who)) {
+        let overlap = o.end.min(line.end) - o.start.max(line.start);
+        if overlap > 0.0
+            && best.is_none_or(|(b, most)| {
+                overlap > most || (overlap == most && o.start < b.start)
+            })
+        {
+            best = Some((o, overlap));
+        }
+    }
+    match best {
+        Some((o, _)) if line.who == "them" => ("them", o.speaker),
+        Some((o, _)) => (o.who.as_str(), None),
+        None => (line.who, None),
+    }
+}
+
+/// Replace a meeting's transcript in one transaction (#131). Bookmarks and items move to the
+/// new line whose start is nearest their old line's start; an item whose line is not one of
+/// the meeting's old lines loses its anchor, since rowids can be reused. New lines take `room`
+/// and speaker numbers from the old lines they overlap (#174). The rolling note chunks
+/// described the old lines, so they are deleted; Regenerate rebuilds them. Any failure leaves
+/// everything as it was.
 pub fn replace_lines(c: &Connection, meeting: &str, lines: &[NewLine]) -> Result<()> {
     let tx = c.unchecked_transaction()?;
     let marked: Vec<f64> = tx
@@ -682,7 +717,33 @@ pub fn replace_lines(c: &Connection, meeting: &str, lines: &[NewLine]) -> Result
         )?
         .query_map([meeting], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let old: Vec<OldLine> = tx
+        .prepare(
+            "SELECT rowid,who,speaker,start_time,end_time FROM meeting_lines
+             WHERE meeting_id=?1 ORDER BY start_time,rowid",
+        )?
+        .query_map([meeting], |r| {
+            Ok(OldLine {
+                rowid: r.get(0)?,
+                who: r.get(1)?,
+                speaker: r.get(2)?,
+                start: r.get(3)?,
+                end: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let anchored: Vec<(String, Option<f64>)> = tx
+        .prepare("SELECT id,source_line FROM meeting_items WHERE meeting_id=?1 AND source_line IS NOT NULL")?
+        .query_map([meeting], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)))?
+        .map(|row| {
+            row.map(|(id, line)| {
+                let at = old.iter().find(|o| o.rowid == line).map(|o| o.start);
+                (id, at)
+            })
+        })
+        .collect::<rusqlite::Result<_>>()?;
     tx.execute("DELETE FROM line_bookmarks WHERE meeting_id=?1", [meeting])?;
+    tx.execute("DELETE FROM meeting_note_chunks WHERE meeting_id=?1", [meeting])?;
     tx.execute("DELETE FROM meeting_lines WHERE meeting_id=?1", [meeting])?;
     #[cfg(test)]
     if FAIL_AFTER_DELETE.with(std::cell::Cell::get) {
@@ -690,21 +751,31 @@ pub fn replace_lines(c: &Connection, meeting: &str, lines: &[NewLine]) -> Result
     }
     let mut placed = Vec::with_capacity(lines.len());
     for line in lines {
-        let id = add_line(
-            &tx, meeting, line.who, None, &line.text, line.start, line.end,
-        )?;
-        placed.push((id, line.start));
+        let (who, speaker) = carry(&old, line);
+        let id = add_line(&tx, meeting, who, speaker, &line.text, line.start, line.end)?;
+        let rowid: i64 =
+            tx.query_row("SELECT rowid FROM meeting_lines WHERE id=?1", [&id], |r| r.get(0))?;
+        placed.push((id, rowid, line.start));
     }
-    for at in marked {
-        if let Some((id, _)) = placed
+    let nearest = |at: f64| {
+        placed
             .iter()
-            .min_by(|a, b| (a.1 - at).abs().total_cmp(&(b.1 - at).abs()))
-        {
+            .min_by(|a, b| (a.2 - at).abs().total_cmp(&(b.2 - at).abs()))
+    };
+    for at in marked {
+        if let Some((id, _, _)) = nearest(at) {
             tx.execute(
                 "INSERT OR IGNORE INTO line_bookmarks(line_id,meeting_id) VALUES(?1,?2)",
                 params![id, meeting],
             )?;
         }
+    }
+    for (item, at) in anchored {
+        let line = at.and_then(nearest).map(|(_, rowid, _)| *rowid);
+        tx.execute(
+            "UPDATE meeting_items SET source_line=?2 WHERE id=?1",
+            params![item, line],
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -951,6 +1022,195 @@ mod tests {
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].text, "near the end");
         assert_eq!(bookmarks(c, &other).unwrap()[0].id, kept);
+    }
+
+    fn rowid(c: &Connection, line: &str) -> i64 {
+        c.query_row("SELECT rowid FROM meeting_lines WHERE id=?1", [line], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    fn chunk(c: &Connection, m: &str, last_line: i64) {
+        add_chunk(
+            c,
+            m,
+            &NoteChunk {
+                t0: 0.0,
+                t1: 10.0,
+                last_line,
+                body: "old summary".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn item(c: &Connection, m: &str, text: &str, source_line: Option<i64>) -> String {
+        crate::db::items::insert(
+            c,
+            &crate::db::items::NewItem {
+                meeting_id: m,
+                series_id: None,
+                kind: "action",
+                text,
+                owner: None,
+                due: None,
+                source_line,
+                origin_item: None,
+                is_final: true,
+            },
+        )
+        .unwrap()
+    }
+
+    fn items_of(c: &Connection, m: &str) -> Vec<crate::db::items::ItemRecord> {
+        crate::db::items::list(c, crate::db::items::Scope::Meeting(m), None).unwrap()
+    }
+
+    #[test]
+    fn replace_lines_clears_note_chunks() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "Retake", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let other = start(c, "Other", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let line = add_line(c, &m, "me", None, "old", 1.0, 2.0).unwrap();
+        chunk(c, &m, rowid(c, &line));
+        chunk(c, &other, 0);
+        replace_lines(c, &m, &[new_line("me", "new", 1.0)]).unwrap();
+        assert!(chunks(c, &m).unwrap().is_empty());
+        assert_eq!(chunks(c, &other).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn replace_lines_keeps_every_item_and_reanchors_it_by_time() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "Retake", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let early = add_line(c, &m, "me", None, "early", 1.0, 2.0).unwrap();
+        let late = add_line(c, &m, "them", None, "late", 300.0, 301.0).unwrap();
+        let on_late = item(c, &m, "Ship the build", Some(rowid(c, &late)));
+        let on_early = item(c, &m, "Write the notes", Some(rowid(c, &early)));
+        let dangling = item(c, &m, "Dangling", Some(999_999));
+        let unanchored = item(c, &m, "Unanchored", None);
+        crate::db::items::update(
+            c,
+            &on_early,
+            &crate::db::items::ItemPatch {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        replace_lines(
+            c,
+            &m,
+            &[
+                new_line("them", "near the end", 295.0),
+                new_line("me", "at the start", 0.0),
+            ],
+        )
+        .unwrap();
+        let now = items_of(c, &m);
+        assert_eq!(now.len(), 4);
+        let by_id = |id: &str| now.iter().find(|i| i.id == id).unwrap();
+        let text_of = |line: &Option<String>| {
+            lines(c, &m)
+                .unwrap()
+                .into_iter()
+                .find(|l| Some(&l.id) == line.as_ref())
+                .map(|l| l.text)
+        };
+        assert_eq!(text_of(&by_id(&on_late).line).as_deref(), Some("near the end"));
+        assert_eq!(text_of(&by_id(&on_early).line).as_deref(), Some("at the start"));
+        assert_eq!(by_id(&on_early).status, "done");
+        assert_eq!(by_id(&on_late).text, "Ship the build");
+        assert_eq!(by_id(&dangling).source_line, None);
+        assert_eq!(by_id(&unanchored).source_line, None);
+    }
+
+    #[test]
+    fn replace_lines_carries_room_and_speakers_by_overlap() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "Retake", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        add_line(c, &m, "room", None, "aside", 10.0, 14.0).unwrap();
+        add_line(c, &m, "me", None, "mine", 14.0, 20.0).unwrap();
+        add_line(c, &m, "them", Some(2), "two", 0.0, 5.0).unwrap();
+        add_line(c, &m, "them", Some(3), "three", 5.0, 6.0).unwrap();
+        add_line(c, &m, "them", Some(4), "tie a", 30.0, 32.0).unwrap();
+        add_line(c, &m, "them", Some(5), "tie b", 32.0, 34.0).unwrap();
+        add_line(c, &m, "them", None, "unnamed", 50.0, 60.0).unwrap();
+        add_line(c, &m, "them", Some(7), "brief", 59.5, 61.0).unwrap();
+        let line = |who, start: f64, end: f64| NewLine {
+            who,
+            text: format!("{who} {start}"),
+            start,
+            end,
+        };
+        replace_lines(
+            c,
+            &m,
+            &[
+                // Mostly inside the room aside.
+                line("me", 11.0, 15.0),
+                // Mostly inside "mine".
+                line("me", 15.0, 19.0),
+                // Overlaps 2 by 4 s and 3 by 1 s.
+                line("them", 1.0, 6.0),
+                // Equal overlap with 4 and 5: the earlier line wins.
+                line("them", 31.0, 33.0),
+                // Overlaps the speakerless line most: no speaker.
+                line("them", 52.0, 60.5),
+                // Touches nothing; speaker 2's line is on the other channel's time only.
+                line("them", 100.0, 101.0),
+                // Overlaps only `them` lines: the me channel takes nothing from them.
+                line("me", 1.0, 4.0),
+                // Ends exactly where speaker 2's line starts: zero overlap.
+                line("them", -1.0, 0.0),
+            ],
+        )
+        .unwrap();
+        let got: Vec<(String, String, Option<i64>)> = lines(c, &m)
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.text, l.who, l.speaker))
+            .collect();
+        let want = |text: &str, who: &str, speaker: Option<i64>| {
+            (text.to_owned(), who.to_owned(), speaker)
+        };
+        let expected = [
+            want("them -1", "them", None),
+            want("them 1", "them", Some(2)),
+            want("me 1", "me", None),
+            want("me 11", "room", None),
+            want("me 15", "me", None),
+            want("them 31", "them", Some(4)),
+            want("them 52", "them", None),
+            want("them 100", "them", None),
+        ];
+        for row in expected {
+            assert!(got.contains(&row), "missing {row:?} in {got:?}");
+        }
+    }
+
+    #[test]
+    fn replace_lines_rollback_keeps_chunks_and_item_anchors() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "Retake", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let line = add_line(c, &m, "me", None, "original", 1.0, 2.0).unwrap();
+        let anchor = rowid(c, &line);
+        chunk(c, &m, anchor);
+        let kept = item(c, &m, "Keep me", Some(anchor));
+        FAIL_AFTER_DELETE.with(|f| f.set(true));
+        let failed = replace_lines(c, &m, &[new_line("me", "new", 0.0)]);
+        FAIL_AFTER_DELETE.with(|f| f.set(false));
+        assert!(failed.is_err());
+        assert_eq!(chunks(c, &m).unwrap().len(), 1);
+        let now = items_of(c, &m);
+        assert_eq!(now[0].id, kept);
+        assert_eq!(now[0].source_line, Some(anchor));
     }
 
     #[test]
