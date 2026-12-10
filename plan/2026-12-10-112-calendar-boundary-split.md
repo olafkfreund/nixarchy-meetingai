@@ -394,6 +394,10 @@ None yet.
 - 1: src/daemon/calendar.rs
 - 1: `timeout 1800 nix develop -c cargo test --lib calendar` → 24 passed (next_boundary skips declined, unlinked, same-id and too-late events; joining early picks the event)
 
+- 2: src/db/repos/meetings.rs, src/db/mod.rs
+- 2: `timeout 1800 nix develop -c cargo test --lib split_at` → 6 passed (each table by time, items_kept_through per part, re-based times and ends, three parts, rollback, pending cleared and parts marked); `cargo test --lib meetings` → 50 passed; clippy clean
+- 2 red: `cargo test --lib split_at_sets_items_kept_through` with the per-part items_kept_through neutralised → failed (left: 0, right: 1)
+
 ## Review triage
 
 - claude r1: 16 findings

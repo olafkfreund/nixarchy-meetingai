@@ -670,6 +670,216 @@ thread_local! {
     pub static FAIL_AFTER_DELETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// A calendar boundary inside one recording (#112): the next event started at meeting time `t`
+/// (the clock of line start times) and wall time `at_ms`. IDs only, never the event's title.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Boundary {
+    pub t: f64,
+    pub at_ms: i64,
+    pub calendar_id: String,
+    pub event_id: String,
+    pub recurring_id: String,
+    pub ambiguous: bool,
+}
+
+/// What the part of a split meeting from its boundary onward is called and linked to.
+#[derive(Clone, Debug, Default)]
+pub struct NewMeeting {
+    pub title: String,
+    pub attendees: Vec<String>,
+    pub attendee_emails: Vec<String>,
+    pub recurrence: Option<String>,
+    pub series_id: Option<String>,
+}
+
+/// The boundaries still to apply when the recording finishes.
+pub fn boundaries(c: &Connection, meeting: &str) -> Result<Vec<Boundary>> {
+    let json: Option<String> = c
+        .query_row(
+            "SELECT split_at FROM meetings WHERE id=?1",
+            [meeting],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(json
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default())
+}
+
+fn store_boundaries(c: &Connection, meeting: &str, list: &[Boundary]) -> Result<()> {
+    let json = (!list.is_empty())
+        .then(|| serde_json::to_string(list))
+        .transpose()
+        .map_err(|_| DbError::Storage("cannot encode the split"))?;
+    c.execute(
+        "UPDATE meetings SET split_at=?2 WHERE id=?1",
+        params![meeting, json],
+    )?;
+    Ok(())
+}
+
+/// Store a boundary unless one for the same event is already pending.
+pub fn add_boundary(c: &Connection, meeting: &str, b: &Boundary) -> Result<bool> {
+    let mut list = boundaries(c, meeting)?;
+    if list.iter().any(|o| o.event_id == b.event_id) {
+        return Ok(false);
+    }
+    list.push(b.clone());
+    store_boundaries(c, meeting, &list)?;
+    Ok(true)
+}
+
+/// Keep as one: drop the pending boundary for `event_id`.
+pub fn remove_boundary(c: &Connection, meeting: &str, event_id: &str) -> Result<()> {
+    let mut list = boundaries(c, meeting)?;
+    list.retain(|b| b.event_id != event_id);
+    store_boundaries(c, meeting, &list)
+}
+
+/// Whether the meeting is a part of a split recording (the first part or a later one).
+pub fn is_split(c: &Connection, meeting: &str) -> bool {
+    c.query_row(
+        "SELECT split_from IS NOT NULL FROM meetings WHERE id=?1",
+        [meeting],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fail `split_at` after its first move, to prove the transaction (tests only).
+    pub static FAIL_AFTER_SPLIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Split a finished recording into meetings at its boundaries (#112), in one transaction.
+/// Each part from a boundary onward gets a new meeting row copied from the first, with its own
+/// name, attendees, recurrence and series; lines (rowids kept), bookmarks, typed notes,
+/// screenshots, items and chat turns from the boundary on move to it, re-based to start at 0.
+/// Note chunks are dropped and each part's `items_kept_through` covers the lines the rolling
+/// passes already took items from, so Finalize extracts nothing twice. Recaps, exports and the
+/// search index of the first meeting are left for Finalize. Returns the new meetings' ids.
+pub fn split_at(
+    c: &Connection,
+    meeting: &str,
+    parts: &[(Boundary, NewMeeting)],
+) -> Result<Vec<String>> {
+    let tx = c.unchecked_transaction()?;
+    let covered: i64 = tx.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(last_line) FROM meeting_note_chunks WHERE meeting_id=?1),0),
+                items_kept_through) FROM meetings WHERE id=?1",
+        [meeting],
+        |r| r.get(0),
+    )?;
+    let columns: Vec<String> = tx
+        .prepare("SELECT name FROM pragma_table_info('meetings') WHERE name<>'id'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let columns = columns.join(",");
+    let mut ordered: Vec<&(Boundary, NewMeeting)> = parts.iter().collect();
+    ordered.sort_by(|a, b| a.0.t.total_cmp(&b.0.t));
+    let (mut rest, mut base) = (meeting.to_owned(), 0.0_f64);
+    let mut made = Vec::new();
+    for (b, new) in ordered {
+        let t = b.t - base;
+        let id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            &format!(
+                "INSERT INTO meetings(id,{columns}) SELECT ?2,{columns} FROM meetings WHERE id=?1"
+            ),
+            params![rest, id],
+        )?;
+        tx.execute(
+            "UPDATE meetings SET title=?2, started_at=datetime(?3/1000,'unixepoch'),
+               duration_seconds=MAX(duration_seconds-CAST(?4 AS INTEGER),0), series_id=?5,
+               attendees=NULL, attendee_emails=NULL, recurrence=?6, split_at=NULL,
+               signal=COALESCE(signal,1) WHERE id=?1",
+            params![id, new.title, b.at_ms, t, new.series_id, new.recurrence],
+        )?;
+        set_attendees(&tx, &id, &new.attendees)?;
+        set_attendee_emails(&tx, &id, &new.attendee_emails)?;
+        tx.execute(
+            "UPDATE meeting_lines SET meeting_id=?2, start_time=start_time-?3, end_time=end_time-?3
+             WHERE meeting_id=?1 AND start_time>=?3",
+            params![rest, id, t],
+        )?;
+        #[cfg(test)]
+        if FAIL_AFTER_SPLIT.with(std::cell::Cell::get) {
+            return Err(DbError::Storage("split failed (test)"));
+        }
+        tx.execute(
+            "UPDATE line_bookmarks SET meeting_id=?2
+             WHERE line_id IN (SELECT id FROM meeting_lines WHERE meeting_id=?2)",
+            params![rest, id],
+        )?;
+        tx.execute(
+            "UPDATE meeting_typed_notes SET meeting_id=?2, t=t-?3 WHERE meeting_id=?1 AND t>=?3",
+            params![rest, id, t],
+        )?;
+        tx.execute(
+            "UPDATE meeting_screenshots SET meeting_id=?2, taken_at=taken_at-?3
+             WHERE meeting_id=?1 AND taken_at>=?3",
+            params![rest, id, t],
+        )?;
+        tx.execute(
+            "UPDATE meeting_items SET meeting_id=?2, series_id=?3 WHERE meeting_id=?1
+               AND source_line IN (SELECT rowid FROM meeting_lines WHERE meeting_id=?2)",
+            params![rest, id, new.series_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO meeting_speakers(meeting_id,speaker_key,name,updated_at)
+             SELECT ?2,speaker_key,name,updated_at FROM meeting_speakers WHERE meeting_id=?1",
+            params![rest, id],
+        )?;
+        let chats: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT c.id, c.title FROM meeting_conversations mc JOIN conversations c ON c.id=mc.conversation_id
+                 WHERE mc.meeting_id=?1 AND EXISTS
+                   (SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.timestamp>=?2)",
+            )?
+            .query_map(params![rest, b.at_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        for (old, title) in chats {
+            let conv = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO conversations(id,title,created_at,updated_at) VALUES(?1,?2,?3,?3)",
+                params![conv, title, b.at_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO meeting_conversations(meeting_id,conversation_id) VALUES(?1,?2)",
+                params![id, conv],
+            )?;
+            tx.execute(
+                "UPDATE messages SET conversation_id=?2 WHERE conversation_id=?1 AND timestamp>=?3",
+                params![old, conv, b.at_ms],
+            )?;
+        }
+        tx.execute(
+            "UPDATE meetings SET ended_at=datetime(?2/1000,'unixepoch'),
+               duration_seconds=MIN(duration_seconds,CAST(?3 AS INTEGER)) WHERE id=?1",
+            params![rest, b.at_ms, t],
+        )?;
+        made.push(id.clone());
+        base = b.t;
+        rest = id;
+    }
+    tx.execute(
+        "DELETE FROM meeting_note_chunks WHERE meeting_id=?1",
+        [meeting],
+    )?;
+    for part in std::iter::once(meeting.to_owned()).chain(made.iter().cloned()) {
+        tx.execute(
+            "UPDATE meetings SET items_kept_through=COALESCE(
+               (SELECT MAX(rowid) FROM meeting_lines WHERE meeting_id=?1 AND rowid<=?2),0),
+               split_from=CASE WHEN id=?3 THEN '' ELSE ?3 END, split_at=NULL WHERE id=?1",
+            params![part, covered, meeting],
+        )?;
+    }
+    tx.commit()?;
+    Ok(made)
+}
+
 /// The last line rowid whose items the meeting already has from before Transcribe again (#174);
 /// 0 when it was never transcribed again.
 pub fn items_kept_through(c: &Connection, meeting: &str) -> Result<i64> {
@@ -1088,6 +1298,317 @@ mod tests {
 
     fn items_of(c: &Connection, m: &str) -> Vec<crate::db::items::ItemRecord> {
         crate::db::items::list(c, crate::db::items::Scope::Meeting(m), None).unwrap()
+    }
+
+    fn boundary(t: f64, event: &str) -> Boundary {
+        Boundary {
+            t,
+            at_ms: 1_800_000_000_000 + (t * 1000.0) as i64,
+            calendar_id: "cal".into(),
+            event_id: event.into(),
+            ..Default::default()
+        }
+    }
+
+    fn named(title: &str, series: Option<&str>) -> NewMeeting {
+        NewMeeting {
+            title: title.into(),
+            attendees: vec!["Kiran Rao".into()],
+            series_id: series.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn count(c: &Connection, sql: &str, m: &str) -> i64 {
+        if sql.contains("?1") {
+            c.query_row(sql, [m], |r| r.get(0)).unwrap()
+        } else {
+            c.query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+    }
+
+    #[test]
+    fn split_at_moves_each_table_by_time() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "First", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        c.execute(
+            "INSERT INTO series(id,name) VALUES('s2','Second series')",
+            [],
+        )
+        .unwrap();
+        let before = add_line(c, &m, "them", Some(2), "before", 99.999, 101.0).unwrap();
+        let after = add_line(c, &m, "them", Some(2), "after", 100.0, 102.0).unwrap();
+        set_bookmark(c, &after, true).unwrap();
+        crate::db::repos::typed_notes::add(c, &m, Some(50.0), "early note").unwrap();
+        crate::db::repos::typed_notes::add(c, &m, Some(130.0), "late note").unwrap();
+        crate::db::repos::typed_notes::add(c, &m, None, "added afterwards").unwrap();
+        crate::db::repos::screenshots::add(c, &m, 120.0, "q", "image/png", b"x").unwrap();
+        let stay = item(c, &m, "stays", Some(rowid(c, &before)));
+        let go = item(c, &m, "moves", Some(rowid(c, &after)));
+        let loose = item(c, &m, "no anchor", None);
+        c.execute(
+            "INSERT INTO meeting_speakers(meeting_id,speaker_key,name) VALUES(?1,'2','Ines')",
+            [&m],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO conversations(id,title,created_at,updated_at) VALUES('conv','Chat',0,0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO meeting_conversations(meeting_id,conversation_id) VALUES(?1,'conv')",
+            [&m],
+        )
+        .unwrap();
+        let at = boundary(100.0, "e2").at_ms;
+        for (id, ts) in [("m1", at - 1), ("m2", at)] {
+            c.execute(
+                "INSERT INTO messages(id,conversation_id,role,content,timestamp) VALUES(?1,'conv','user','hi',?2)",
+                params![id, ts],
+            )
+            .unwrap();
+        }
+        chunk(c, &m, rowid(c, &after));
+        c.execute(
+            "INSERT INTO meeting_recaps(meeting_id,content,status) VALUES(?1,'old notes','done')",
+            [&m],
+        )
+        .unwrap();
+        let made = split_at(
+            c,
+            &m,
+            &[(boundary(100.0, "e2"), named("Second", Some("s2")))],
+        )
+        .unwrap();
+        let n = &made[0];
+        let texts = |id: &str| {
+            lines(c, id)
+                .unwrap()
+                .into_iter()
+                .map(|l| (l.text, l.start_time))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&m), [("before".to_owned(), 99.999)]);
+        assert_eq!(texts(n), [("after".to_owned(), 0.0)]);
+        assert_eq!(rowid(c, &after), rowid(c, &after), "rowid kept");
+        assert_eq!(bookmarks(c, n).unwrap().len(), 1);
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM meeting_typed_notes WHERE meeting_id=?1",
+                &m
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                c,
+                "SELECT CAST(t AS INTEGER) FROM meeting_typed_notes WHERE meeting_id=?1",
+                n
+            ),
+            30
+        );
+        assert_eq!(
+            count(
+                c,
+                "SELECT CAST(taken_at AS INTEGER) FROM meeting_screenshots WHERE meeting_id=?1",
+                n
+            ),
+            20
+        );
+        let moved: Vec<String> = items_of(c, n).into_iter().map(|i| i.id).collect();
+        assert_eq!(moved, std::slice::from_ref(&go));
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM meeting_items WHERE meeting_id=?1 AND series_id='s2'",
+                n
+            ),
+            1
+        );
+        let kept: HashSet<String> = items_of(c, &m).into_iter().map(|i| i.id).collect();
+        assert_eq!(kept, HashSet::from([stay, loose]));
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM meeting_speakers WHERE meeting_id=?1",
+                n
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM messages WHERE conversation_id='conv'",
+                "x"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM messages m JOIN meeting_conversations mc ON mc.conversation_id=m.conversation_id WHERE mc.meeting_id=?1",
+                n
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM meeting_note_chunks WHERE meeting_id=?1",
+                &m
+            ),
+            0,
+            "chunks dropped"
+        );
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM meeting_recaps WHERE meeting_id=?1",
+                &m
+            ),
+            1,
+            "recap left for Finalize"
+        );
+        assert_eq!(attendees(c, n).unwrap(), ["Kiran Rao"]);
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM meetings WHERE id=?1 AND title='Second' AND series_id='s2'",
+                n
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn split_at_sets_items_kept_through_per_part() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "First", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let a = add_line(c, &m, "me", None, "a", 10.0, 11.0).unwrap();
+        let b = add_line(c, &m, "me", None, "b", 110.0, 111.0).unwrap();
+        let late = add_line(c, &m, "me", None, "c", 120.0, 121.0).unwrap();
+        // The rolling passes covered a and b, not c.
+        chunk(c, &m, rowid(c, &b));
+        let n = split_at(c, &m, &[(boundary(100.0, "e2"), named("Second", None))])
+            .unwrap()
+            .remove(0);
+        assert_eq!(items_kept_through(c, &m).unwrap(), rowid(c, &a));
+        assert_eq!(items_kept_through(c, &n).unwrap(), rowid(c, &b));
+        assert!(rowid(c, &late) > items_kept_through(c, &n).unwrap());
+    }
+
+    #[test]
+    fn split_at_rebases_times_and_ends_the_first_meeting() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "First", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        add_line(c, &m, "me", None, "late", 150.0, 155.0).unwrap();
+        finish_with_signal(c, &m, 200, Some(1)).unwrap();
+        let n = split_at(c, &m, &[(boundary(100.0, "e2"), named("Second", None))])
+            .unwrap()
+            .remove(0);
+        let line = &lines(c, &n).unwrap()[0];
+        assert_eq!((line.start_time, line.end_time), (50.0, 55.0));
+        assert_eq!(
+            count(c, "SELECT duration_seconds FROM meetings WHERE id=?1", &m),
+            100
+        );
+        assert_eq!(
+            count(c, "SELECT duration_seconds FROM meetings WHERE id=?1", &n),
+            100
+        );
+        let ended: String = c
+            .query_row("SELECT ended_at FROM meetings WHERE id=?1", [&m], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let started: String = c
+            .query_row("SELECT started_at FROM meetings WHERE id=?1", [&n], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(ended, started);
+    }
+
+    #[test]
+    fn split_at_three_parts() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "First", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        for t in [10.0, 110.0, 210.0] {
+            add_line(c, &m, "me", None, &format!("at {t}"), t, t + 1.0).unwrap();
+        }
+        let made = split_at(
+            c,
+            &m,
+            &[
+                (boundary(200.0, "e3"), named("Third", None)),
+                (boundary(100.0, "e2"), named("Second", None)),
+            ],
+        )
+        .unwrap();
+        let only = |id: &str| {
+            lines(c, id)
+                .unwrap()
+                .into_iter()
+                .map(|l| (l.text, l.start_time))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(only(&m), [("at 10".to_owned(), 10.0)]);
+        assert_eq!(only(&made[0]), [("at 110".to_owned(), 10.0)]);
+        assert_eq!(only(&made[1]), [("at 210".to_owned(), 10.0)]);
+    }
+
+    #[test]
+    fn split_at_rollback_keeps_everything() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "First", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let line = add_line(c, &m, "me", None, "late", 150.0, 151.0).unwrap();
+        chunk(c, &m, rowid(c, &line));
+        add_boundary(c, &m, &boundary(100.0, "e2")).unwrap();
+        FAIL_AFTER_SPLIT.with(|f| f.set(true));
+        let failed = split_at(c, &m, &[(boundary(100.0, "e2"), named("Second", None))]);
+        FAIL_AFTER_SPLIT.with(|f| f.set(false));
+        assert!(failed.is_err());
+        assert_eq!(lines(c, &m).unwrap().len(), 1);
+        assert_eq!(count(c, "SELECT COUNT(*) FROM meetings", "x"), 1);
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM meeting_note_chunks WHERE meeting_id=?1",
+                &m
+            ),
+            1
+        );
+        assert_eq!(boundaries(c, &m).unwrap().len(), 1);
+        assert!(!is_split(c, &m));
+    }
+
+    #[test]
+    fn split_at_clears_pending_and_marks_parts() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let m = start(c, "First", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        assert!(add_boundary(c, &m, &boundary(100.0, "e2")).unwrap());
+        assert!(
+            !add_boundary(c, &m, &boundary(101.0, "e2")).unwrap(),
+            "same event once"
+        );
+        assert!(add_boundary(c, &m, &boundary(200.0, "e3")).unwrap());
+        remove_boundary(c, &m, "e3").unwrap();
+        assert_eq!(boundaries(c, &m).unwrap(), [boundary(100.0, "e2")]);
+        let n = split_at(c, &m, &[(boundary(100.0, "e2"), named("Second", None))])
+            .unwrap()
+            .remove(0);
+        assert!(boundaries(c, &m).unwrap().is_empty());
+        assert!(is_split(c, &m) && is_split(c, &n));
+        let other = start(c, "Other", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        assert!(!is_split(c, &other));
     }
 
     #[test]

@@ -172,6 +172,8 @@ impl Database {
                 ("meeting_recaps", "replaced_edit", "TEXT"),
                 ("meeting_items", "filed", "TEXT"),
                 ("meetings", "recurrence", "TEXT"),
+                ("meetings", "split_at", "TEXT"),
+                ("meetings", "split_from", "TEXT"),
                 ("series", "recurrence", "TEXT"),
                 ("meetings", "signal", "INTEGER"),
             ] {
