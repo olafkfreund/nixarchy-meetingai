@@ -387,6 +387,8 @@ known load flakes pass when rerun alone.
 - 5: examples/hotwords_eval.rs
 - 5: `hotwords_eval ... --daemon-path` (one run, p620, nothing recording) → through `parakeet::preload` + `transcribe`: hotwords on 41/156 against the example's own beam 4 + 20 names 41/156 (other-word errors 5.5%); setting off identical to greedy on 80 of 80 clips; PASS; the vocab dir `$XDG_RUNTIME_DIR/nixarchy-meetingai` is mode 700
 
+- 6: docs/eval/2026-12-parakeet-hotwords.md, README.md (read through)
+
 ## Review triage
 
 - claude r1: 12 findings (a fresh Claude reviewer in place of Codex, by the owner's choice; Codex is out of quota until 2026-12-10 23:52 and its sandbox fails on the ~/.npmrc symlink)

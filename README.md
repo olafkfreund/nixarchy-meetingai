@@ -276,7 +276,12 @@ sync"); choose or create one before you record.
   invite's attendees (through `gog`), the selected profile's terms and
   your transcript corrections. The notes and items prompts get it, and
   owners are written in its spelling. The transcript itself is not
-  changed. Online speech engines get it as a hint; Parakeet does not.
+  changed. Online speech engines get it as a hint. Parakeet gets it as
+  hotwords only when **Help local transcription spell the meeting's
+  names** is on (off by default; Nix `parakeetHotwords`): names then come
+  out right more often (26% against 1% of invented names in our test) and
+  other words slightly less often (about 1 more error in 100 words). The
+  change applies from the next recording or Transcribe again.
 - **Series from the calendar.** A recurring calendar meeting with no
   series shows **Make series "‹name›"** (or **Join "‹name›"**) on its
   notes, with "Also add N earlier meetings" from the last 90 days. Later

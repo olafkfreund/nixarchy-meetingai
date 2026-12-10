@@ -99,6 +99,47 @@ bar [1, 3, 26, 39]
   few dozen names per meeting), and check the other-word cost on a longer
   generated conversation, before turning it on by default.
 
+## Glossary-shaped measurement (#168)
+
+Run on 2026-12-10, with the same 80 clips, `examples/hotwords_eval.rs`,
+score 1.5, and lists shaped like a meeting's glossary: 5 spoken names;
+10 spoken names and 10 distractors (invented names never said,
+`tools/hotwords/distractors.txt`); 20 and 20. Recall counts only the
+spoken names on the list, against greedy on the same mentions. "Long" is
+the clips joined into 30 s pieces, about 5 minutes in all.
+
+| Configuration | Recall on the list | Greedy | Gain | Distractors heard | Other-word errors (clips) | (long) | RTF p95 (clips) |
+|---|---|---|---|---|---|---|---|
+| greedy | – | – | – | – | 4.4% | 3.4% | 0.092 |
+| beam 1 | – | – | – | – | 4.4% | 3.4% | 0.091 |
+| beam 4 | – | – | – | – | 5.2% | 3.8% | 0.101 |
+| beam 1 + 5 names | 0/38 | 0/38 | +0 | 0 | 4.6% | – | 0.097 |
+| beam 1 + 10 + 10 | 4/76 | 1/76 | +4 | 0 | 5.0% | 3.4% | 0.095 |
+| beam 1 + 20 + 20 | 7/156 | 2/156 | +3 | 0 | 5.0% | – | 0.095 |
+| beam 4 + 5 names | 4/38 | 0/38 | +11 | 0 | 4.8% | – | 0.104 |
+| beam 4 + 10 + 10 | 13/76 | 1/76 | +16 | 0 | 4.8% | 4.8% | 0.104 |
+| beam 4 + 20 + 20 | 38/156 | 2/156 | +23 | 0 | 5.7% | – | 0.104 |
+| beam 4 + 20 names (file) | 41/156 | 2/156 | +25 | 0 | 5.5% | – | 0.102 |
+| beam 4 + 20 names (per stream) | 41/156 | 2/156 | +25 | 0 | 5.5% | – | 0.101 |
+
+- **Width:** beam 1 keeps the no-glossary errors at greedy's (4.4%) but
+  barely helps names (+3 to +4 points). Beam 4 helps names (+16 to +23)
+  at 0.4–1.3 more points of other-word errors on the clips and 1.4 on the
+  long run.
+- **No distractor was heard** and no false name appeared in any
+  configuration. sherpa-onnx logged no hotword encoding error.
+- **Per stream works:** phrases joined with `/` on each stream give the
+  same result as `hotwords_file`.
+- **The daemon's own path** (`--daemon-path`: `parakeet::preload` and
+  `transcribe`) matched the example's recogniser, 41/156 with the 20
+  names. With the setting off, all 80 transcripts were identical to
+  greedy.
+- **Decision (owner):** the spec's rule picked beam 1, which would have
+  shipped a switch that does almost nothing. The setting ships **off by
+  default, at beam 4** and score 1.5: `parakeet_hotwords`, labelled "Help
+  local transcription spell the meeting's names". It applies at the next
+  recording start or Transcribe again, never in the middle of one.
+
 ## Limits of this measurement
 
 - **Generated speech is cleaner than a call,** and the names are invented
