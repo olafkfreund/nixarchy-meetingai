@@ -242,7 +242,7 @@ Item {
             });
         }
         function onRecordingChanged() {
-            if (!client.recording) { root.stopGen = 0; root.chipShown = false; }
+            if (!client.recording) { root.stopGen = 0; root.splitGen = 0; root.chipShown = false; }
         }
         function onStateChanged() {
             root.checkHandoff();
@@ -257,6 +257,7 @@ Item {
                 root.splitGen = split.gen;
                 root.offer(String(split.title) + " started. It will be saved as a separate meeting.", "keep_together", "Keep as one", split.gen, root.recId());
             }
+            else if (!split) root.splitGen = 0;   // the daemon's gen restarts with it
             var chip = client.state.inactivity_chip;
             if (chip && !root.chipShown) {
                 root.chipShown = true;

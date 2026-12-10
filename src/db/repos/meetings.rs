@@ -850,6 +850,12 @@ pub fn split_at(
                 "INSERT INTO meeting_conversations(meeting_id,conversation_id) VALUES(?1,?2)",
                 params![id, conv],
             )?;
+            // The chat's saved profile, sources and language go with it.
+            tx.execute(
+                "INSERT INTO conversation_state(conversation_id,context_json)
+                 SELECT ?2,context_json FROM conversation_state WHERE conversation_id=?1",
+                params![old, conv],
+            )?;
             tx.execute(
                 "UPDATE messages SET conversation_id=?2 WHERE conversation_id=?1 AND timestamp>=?3",
                 params![old, conv, b.at_ms],
@@ -1362,6 +1368,16 @@ mod tests {
             [&m],
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO conversation_state(conversation_id,context_json) VALUES('conv','{}')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO meeting_exports(meeting_id,dir) VALUES(?1,'/x')",
+            [&m],
+        )
+        .unwrap();
         let at = boundary(100.0, "e2").at_ms;
         for (id, ts) in [("m1", at - 1), ("m2", at)] {
             c.execute(
@@ -1392,7 +1408,6 @@ mod tests {
         };
         assert_eq!(texts(&m), [("before".to_owned(), 99.999)]);
         assert_eq!(texts(n), [("after".to_owned(), 0.0)]);
-        assert_eq!(rowid(c, &after), rowid(c, &after), "rowid kept");
         assert_eq!(bookmarks(c, n).unwrap().len(), 1);
         assert_eq!(
             count(
@@ -1471,6 +1486,24 @@ mod tests {
             ),
             1,
             "recap left for Finalize"
+        );
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM meeting_exports WHERE meeting_id=?1",
+                &m
+            ),
+            1,
+            "export left for Finalize"
+        );
+        assert_eq!(
+            count(
+                c,
+                "SELECT COUNT(*) FROM conversation_state s JOIN meeting_conversations mc ON mc.conversation_id=s.conversation_id WHERE mc.meeting_id=?1",
+                n
+            ),
+            1,
+            "the chat's state goes with it"
         );
         assert_eq!(attendees(c, n).unwrap(), ["Kiran Rao"]);
         assert_eq!(

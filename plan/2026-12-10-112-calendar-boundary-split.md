@@ -392,6 +392,10 @@ no merge back.
 - Step 3: `split: true` is in the `notes.get` payload, which the Library detail view reads. There is no separate Library meeting payload.
 - Step 3: an extra test, `split_without_gog_names_the_part_by_time`, covers the "Session · HH:MM" fallback.
 
+- Step 3: the first meeting's Finalize is registered before the split, as before, not after it. While it is registered, `record.start` cannot reopen the first meeting during the calendar fetch. The new parts' Finalize jobs are registered inside `apply_splits`, under the same lock as the split.
+- Step 3 (diff review): `conversation_state` is copied with each chat that moves to a new part, so the chat keeps its saved profile, sources and language. Transcribe again also refuses a meeting whose boundaries are still pending after a failed split.
+- Step 4: the smoke steps live in `shell/tests/harness-desktop.qml` and `shell/tests/harness-lines.qml`, which the frontmatter's `files:` list does not name.
+
 ## Evidence
 
 - 1: src/daemon/calendar.rs
@@ -408,6 +412,9 @@ no merge back.
 
 - 4: shell/Service.qml, shell/Library.qml, shell/tests/fake-daemon.py, shell/tests/smoke.sh
 - 4: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (desktop: one Keep as one notice for gen 7 although the state is sent again, and `record.keep_together gen=7` sent once; lines: `splitShown` with Transcribe again hidden); `bash shell/tests/lint.sh` → exit 0
+
+- 3: after the diff review: `cargo test --lib -- split boundary keep_together` → 20 passed; clippy clean
+- 4: after the diff review: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok
 
 ## Review triage
 
@@ -428,3 +435,14 @@ no merge back.
 - claude r1 F14 the recheck missed interviewer mode => fixed (Self::guarded)
 - claude r1 F15 offer() and act() need a keep_together branch => fixed (step 4)
 - claude r1 F16 wrong declined site, the named flag unspecified, and a deferred signal on new parts => fixed (event_of; named rule; signal = 1 for new parts)
+- claude-diff r1: 10 findings
+- claude-diff r1 F1 shell splitGen is never reset, so a restarted daemon's gen 1 notice can be dropped => fixed (reset when `split` is null or recording stops; the fake daemon clears `split` when recording stops, as the daemon does)
+- claude-diff r1 F2 mark_boundary test lacks the candidate and handoff cases => fixed (both cases added)
+- claude-diff r1 F3 a self-comparing rowid assertion; exports not asserted untouched => fixed (assertion removed; exports asserted)
+- claude-diff r1 F4 the once-per-gen smoke check depends on message order => fixed (gen 7 is dismissed and the state sent again; Keep as one is tested on gen 8)
+- claude-diff r1 F5 the new parts' Finalize is registered after the lock is released, so record.start could reopen a part in between => fixed (registered inside apply_splits under the same lock; the first meeting's ordering recorded in Deviations)
+- claude-diff r1 F6 apply_splits overwrites resume_meeting while a new meeting records => fixed (set only when nothing records and resume_meeting is still the split meeting)
+- claude-diff r1 F7 pending boundaries after a skipped or failed split leave Transcribe again allowed => fixed (Transcribe again refuses while boundaries are pending; tested in split_fails_safe)
+- claude-diff r1 F8 conversation_state is not copied to the new part's chat => fixed (copied in split_at; asserted in split_at_moves_each_table_by_time)
+- claude-diff r1 F9 no retry after a calendar failure, and a tight loop after a failed confirmation => fixed (30 s sleep before looking again; no retry is kept on purpose: a failed lookup leaves one meeting, the safe outcome)
+- claude-diff r1 F10 two harness files are not in the plan's files list => rejected: the frontmatter is part of the approved plan; recorded in Deviations instead

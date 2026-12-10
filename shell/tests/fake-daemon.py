@@ -775,6 +775,8 @@ class Handler(socketserver.StreamRequestHandler):
                         f.write(str(a.get("id", "")))
                 elif cmd == "test.recording":
                     state["recording"] = bool(a.get("on"))
+                    if not state["recording"]:
+                        state["split"] = None   # as the daemon: a boundary is offered only while recording
                     cast({"event": "state", **state})
                 elif cmd == "test.brief_kind":   # series | oneoff | nohistory | stale
                     DESK["brief"] = str(a.get("kind"))

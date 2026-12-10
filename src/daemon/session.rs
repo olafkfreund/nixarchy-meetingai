@@ -2765,6 +2765,8 @@ impl Daemon {
                 .and_then(|json| calendar::next_boundary(&json, &current))
                 .filter(|e| e.event_id == next.event_id && e.start == next.start);
             let Some(next) = confirmed else {
+                // Moved or cancelled: look again, but not in a tight loop when the times are past.
+                tokio::time::sleep(Duration::from_secs(30)).await;
                 continue;
             };
             if !self.boundary_wait(&meeting, generation, next.start).await {
@@ -2852,7 +2854,7 @@ impl Daemon {
     /// Apply the finished meeting's boundaries (#112): name each part from its event, then split
     /// under the notes lock so no rolling pass writes across the parts. Returns each new part
     /// with whether it was named from its event. Leaves the meeting whole on any failure.
-    async fn apply_splits(self: &Arc<Self>, meeting: &str) -> Vec<(String, bool)> {
+    async fn apply_splits(self: &Arc<Self>, meeting: &str) -> Vec<(NotesJob, bool)> {
         use super::calendar;
         let (list, team) = {
             let g = self.inner.lock();
@@ -2926,10 +2928,21 @@ impl Daemon {
         match meetings::split_at(c, meeting, &parts) {
             Ok(ids) => {
                 tracing::info!(event = "split", parts = ids.len() + 1);
-                if let Some(last) = ids.last() {
-                    g.resume_meeting = Some(last.clone());
+                // Not when another meeting started while the events were fetched.
+                if g.recording.is_none() && g.resume_meeting.as_deref() == Some(meeting) {
+                    g.resume_meeting = ids.last().cloned();
                 }
-                ids.into_iter().zip(flags).collect()
+                // Registered under the same lock, so no record.start reopens a part first.
+                let jobs = ids
+                    .iter()
+                    .zip(flags)
+                    .filter_map(|(id, from_event)| {
+                        self.register_notes(&mut g, id, NotesJobKind::Finalize)
+                            .map(|job| (job, from_event))
+                    })
+                    .collect();
+                self.emit_state(&g);
+                jobs
             }
             Err(error) => {
                 tracing::warn!(event = "split_failed", %error);
@@ -5819,7 +5832,10 @@ impl Daemon {
             if g.retranscribing.contains(&m) {
                 return Err(RETRANSCRIBING.into());
             }
-            if meetings::is_split(g.db.connection(), &m) {
+            let c = g.db.connection();
+            if meetings::is_split(c, &m)
+                || !meetings::boundaries(c, &m).unwrap_or_default().is_empty()
+            {
                 return Err("This meeting was split from a longer recording, so it cannot be transcribed again.".into());
             }
             if g.deleting_meeting.as_deref() == Some(m.as_str()) {
@@ -6366,19 +6382,7 @@ impl Daemon {
             work
         };
         if let Some((job, named, language)) = work {
-            let parts = self.apply_splits(meeting).await;
-            let jobs: Vec<_> = {
-                let mut g = self.inner.lock();
-                let jobs = parts
-                    .into_iter()
-                    .filter_map(|(id, from_event)| {
-                        self.register_notes(&mut g, &id, NotesJobKind::Finalize)
-                            .map(|job| (job, from_event))
-                    })
-                    .collect();
-                self.emit_state(&g);
-                jobs
-            };
+            let jobs = self.apply_splits(meeting).await;
             let me = self.clone();
             tokio::spawn(async move {
                 me.write_meeting_artifacts(job, true, named, &language)
@@ -20980,7 +20984,14 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
     #[tokio::test]
     async fn mark_boundary_holds_only_for_an_owned_unkept_call() {
         type Setup = fn(&mut Inner);
-        let cases: [(&str, Setup); 6] = [
+        let cases: [(&str, Setup); 8] = [
+            ("candidate", |g| g.candidate = Some("c1".into())),
+            ("handoff", |g| {
+                g.handoff = Some(Handoff {
+                    token: 1,
+                    at: Instant::now(),
+                })
+            }),
             ("hand-started", |g| {
                 g.recording.as_mut().unwrap().for_call = false
             }),
@@ -21230,6 +21241,16 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
         let g = d.inner.lock();
         assert_eq!(g.resume_meeting.as_deref(), Some(m.as_str()));
         assert!(g.artifacts.contains_key(&m), "its notes are still written");
+        drop(g);
+        d.inner.lock().artifacts.clear();
+        let err = d
+            .retranscribe(protocol::Retranscribe {
+                meeting: m.clone(),
+                engine: None,
+                language: None,
+            })
+            .unwrap_err();
+        assert!(err.contains("split"), "a pending split also refuses: {err}");
     }
 
     #[tokio::test]
