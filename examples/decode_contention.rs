@@ -52,7 +52,7 @@ fn quantile(values: &[f64], q: f64) -> f64 {
 
 async fn timed(piece: Vec<f32>) -> Result<f64, String> {
     let began = Instant::now();
-    parakeet::transcribe(piece, RATE as i32).await?;
+    parakeet::transcribe(piece, RATE as i32, None).await?;
     Ok(began.elapsed().as_secs_f64())
 }
 
@@ -88,7 +88,7 @@ async fn run(dir: PathBuf) -> Result<serde_json::Value, String> {
         tokio::spawn(async move {
             let mut k = 0;
             while !stop.load(Ordering::Relaxed) {
-                if parakeet::transcribe(batch[k % batch.len()].clone(), RATE as i32)
+                if parakeet::transcribe(batch[k % batch.len()].clone(), RATE as i32, None)
                     .await
                     .is_ok()
                 {

@@ -398,6 +398,8 @@ known load flakes pass when rerun alone.
 
 - 6: docs/eval/2026-12-parakeet-hotwords.md, README.md (read through)
 
+- 3: `cargo clippy --all-targets -- -D warnings` after merging origin/main (#174's examples/decode_contention.rs updated to the three-argument `transcribe`) → clean; `cargo test --no-fail-fast` → 834 passed, 1 load flake (concurrent_first_opens_share_one_key) passing alone
+
 ## Review triage
 
 - claude r1: 12 findings (a fresh Claude reviewer in place of Codex, by the owner's choice; Codex is out of quota until 2026-12-10 23:52 and its sandbox fails on the ~/.npmrc symlink)
