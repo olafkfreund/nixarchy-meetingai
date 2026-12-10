@@ -223,6 +223,18 @@ audio. It is not offered for interviews, or when the audio does not cover
 the whole meeting (recorded partly without keeping). **Delete audio** removes
 the kept audio at once.
 
+**Back-to-back meetings.** With the calendar on, a recording that started
+for a call follows the calendar. When the next meeting with a Meet, Teams or
+Zoom link starts, and it starts no later than 15 minutes after the current
+one ends, a notification says "‹next meeting› started. It will be saved as a
+separate meeting." When you stop, the recording becomes one meeting per
+calendar event, each with its own title, invitees, series, notes and items.
+**Keep as one** on the notification cancels that split. Nothing is split
+without the calendar, in interviews, for a recording you started by hand or
+chose to keep recording, or for an event you declined. A split meeting is
+marked "Split from a longer recording" in the Library, and **Transcribe
+again** is not offered for it.
+
 **Ask across meetings.** Type a question in the Library's search field and
 press **Ask** (`Enter` still searches). It finds meetings that contain the
 question's words, across all meetings or, with a meeting selected, only its

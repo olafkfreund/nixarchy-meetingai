@@ -416,6 +416,9 @@ no merge back.
 - 3: after the diff review: `cargo test --lib -- split boundary keep_together` → 20 passed; clippy clean
 - 4: after the diff review: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok
 
+- 5: README.md
+- 5: `nix flake check` → all checks passed (x86_64-linux)
+
 ## Review triage
 
 - claude r1: 16 findings
