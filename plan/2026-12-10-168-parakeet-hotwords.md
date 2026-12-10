@@ -345,9 +345,26 @@ known load flakes pass when rerun alone.
 
 ## Deviations
 
-None yet.
+- **Step 1 decision: ship off by default at beam 4 (owner's choice,
+  2026-12-10).** Taken literally, the spec's rule picks beam 1: only beam 1
+  keeps no-glossary other-word errors within greedy + 0.3 (4.4% against
+  4.4%; beam 4 is 5.2%). But at beam 1 the 20-phrase recall gain is +4
+  points. Under the rule that means "off by default", with a switch that
+  does almost nothing. At beam 4 the gain is +16 (the 20-phrase list) to
+  +23 (the 40-phrase list), at +0.4 to +1.3 points of other-word errors on
+  the clips and +1.4 on the 5-minute run. Asked about this split, the owner
+  chose opt-in at beam 4:
+  - `parakeet_hotwords` defaults to `false`;
+  - when on, `modified_beam_search` with 4 paths at score 1.5.
+- **Separator:** `/` works. The 20 names per stream gave 41/156, the same
+  as `hotwords_file`, with no encode-failure lines in stderr. `\n` was not
+  needed.
 
 ## Evidence
+
+- 1: examples/hotwords_eval.rs, tools/hotwords/distractors.txt
+- 1: `timeout 1800 nix develop -c cargo test --example hotwords_eval` → 10 passed
+- 1: `hotwords_eval --audio <80 #136 clips> --names tools/hotwords/names.txt --distractors tools/hotwords/distractors.txt --model-dir <daemon model>` (one run, p620, nothing recording) → no glossary: greedy 4.4% (long 3.4%), beam 1 4.4% (3.4%), beam 4 5.2% (3.8%); beam 1 lists: 5 names 0/38 (+0), 10+10 4/76 (+4, 5.0%, long 3.4%), 20+20 7/156 (+3, 5.0%); beam 4 lists: 5 names 4/38 (+11, 4.8%), 10+10 13/76 (+16, 4.8%, long 4.8%), 20+20 38/156 (+23, 5.7%); 20 names file 41/156 and per stream 41/156 (5.5%); distractors heard 0 and false names 0 everywhere; RTF p95 at most 0.104 (clips) and 0.096 (30 s); stderr has no "Cannot find ID" or "Encode hotwords failed" line
 
 ## Review triage
 

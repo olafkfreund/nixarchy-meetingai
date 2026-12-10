@@ -1,11 +1,20 @@
-//! Measures sherpa-onnx hotwords for the Parakeet model (#136): greedy decoding (today),
-//! `modified_beam_search` without hotwords, and with the name list as hotwords at two scores.
-//! Prints one JSON line per configuration and a Markdown table.
-//! Usage: hotwords_eval --audio DIR --names FILE [--model-dir DIR] [--show N]
-//! DIR holds `<id>.wav` (16 kHz mono) with `<id>.txt` reference text (tools/hotwords/make_audio.sh).
+//! Measures sherpa-onnx hotwords for the Parakeet model (#136, #168).
 //!
-//! sherpa-onnx logs hotword encoding problems to stderr and still builds the recognizer, so a
-//! run only counts when its stderr has no "Cannot find ID" or "failed to encode" line.
+//! Without a glossary: greedy decoding (today) and `modified_beam_search` with 1 and 4 paths.
+//! With a glossary at score 1.5 (#168), at both widths, three lists shaped like a meeting's:
+//! 5 spoken names; 10 spoken names and 10 distractors (invented, never said); all 20 spoken
+//! names and 20 distractors. Recall counts only mentions of the spoken names on the list, and is
+//! compared with greedy on the same mentions. Two more runs check the per-stream hotword string
+//! against `hotwords_file` with the 20 names. The clips are also joined into 30 s pieces (about
+//! 5 minutes in all) for the long-conversation errors and RTF.
+//!
+//! Usage: hotwords_eval --audio DIR --names FILE --distractors FILE [--model-dir DIR] [--show N]
+//! DIR holds `<id>.wav` (16 kHz mono) with `<id>.txt` reference text (tools/hotwords/make_audio.sh).
+//! Prints one JSON line per configuration and a Markdown table.
+//!
+//! sherpa-onnx logs hotword encoding problems to stderr and still builds the recognizer, so
+//! each configuration writes a `== <label>` line to stderr first, and a configuration only
+//! counts when no "Cannot find ID" or "Encode hotwords failed" line follows its marker.
 
 use nixarchy_meetingai::speech::stt::parakeet;
 use serde_json::json;
@@ -17,35 +26,96 @@ const RATE: usize = 16_000;
 /// Seconds of audio per piece for the live-sized timing, as the daemon decodes.
 const PIECE_SECONDS: usize = 30;
 
-/// One configuration of the recognizer.
-struct Setup {
-    label: &'static str,
-    method: &'static str,
-    hotwords_score: Option<f32>,
+/// Which glossary a configuration decodes with.
+#[derive(Clone, Copy, PartialEq)]
+enum List {
+    None,
+    /// 5 spoken names.
+    Five,
+    /// 10 spoken names and 10 distractors.
+    Twenty,
+    /// All 20 spoken names and 20 distractors.
+    Forty,
+    /// The 20 spoken names only, for the separator check.
+    Names,
 }
 
-const SETUPS: [Setup; 4] = [
-    Setup {
-        label: "greedy (today)",
-        method: "greedy_search",
-        hotwords_score: None,
-    },
-    Setup {
-        label: "beam 4",
-        method: "modified_beam_search",
-        hotwords_score: None,
-    },
-    Setup {
-        label: "beam 4 + hotwords 1.5",
-        method: "modified_beam_search",
-        hotwords_score: Some(1.5),
-    },
-    Setup {
-        label: "beam 4 + hotwords 3.0",
-        method: "modified_beam_search",
-        hotwords_score: Some(3.0),
-    },
-];
+/// How the hotwords reach the recognizer.
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    File,
+    Stream,
+}
+
+/// One configuration of the recognizer.
+struct Setup {
+    /// `None` is greedy search; otherwise the number of active paths.
+    beam: Option<i32>,
+    list: List,
+    via: Via,
+    /// Also decode the 30 s pieces.
+    long: bool,
+}
+
+const SCORE: f32 = 1.5;
+/// The per-stream hotword separator under test (the C++ side splits on it).
+const SEPARATOR: &str = "/";
+
+fn setups() -> Vec<Setup> {
+    let s = |beam, list, via, long| Setup {
+        beam,
+        list,
+        via,
+        long,
+    };
+    let mut all = vec![
+        s(None, List::None, Via::File, true),
+        s(Some(1), List::None, Via::File, true),
+        s(Some(4), List::None, Via::File, true),
+    ];
+    for beam in [1, 4] {
+        for list in [List::Five, List::Twenty, List::Forty] {
+            all.push(s(Some(beam), list, Via::File, list == List::Twenty));
+        }
+    }
+    all.push(s(Some(4), List::Names, Via::File, false));
+    all.push(s(Some(4), List::Names, Via::Stream, false));
+    all
+}
+
+impl Setup {
+    fn label(&self) -> String {
+        let width = self.beam.map_or("greedy".into(), |b| format!("beam {b}"));
+        let list = match self.list {
+            List::None => return width,
+            List::Five => "5 names",
+            List::Twenty => "10 names + 10 distractors",
+            List::Forty => "20 names + 20 distractors",
+            List::Names => "20 names",
+        };
+        let via = if self.via == Via::Stream {
+            " per stream"
+        } else {
+            ""
+        };
+        format!("{width} + {list}{via}")
+    }
+
+    /// The hotword phrases, and which of them are spoken names.
+    fn phrases(&self, names: &[String], distractors: &[String]) -> (Vec<String>, Vec<String>) {
+        let (spoken, extra) = match self.list {
+            List::None => (0, 0),
+            List::Five => (5, 0),
+            List::Twenty => (10, 10),
+            List::Forty => (20, 20),
+            List::Names => (20, 0),
+        };
+        let spoken: Vec<String> = names.iter().take(spoken).cloned().collect();
+        let mut all = spoken.clone();
+        all.extend(distractors.iter().take(extra).cloned());
+        (all, spoken)
+    }
+}
 
 fn words(text: &str) -> Vec<String> {
     text.split_whitespace()
@@ -154,7 +224,7 @@ fn bpe_vocab(tokens: &str) -> String {
 fn recognizer(
     model: &Path,
     setup: &Setup,
-    hotwords: &Path,
+    hotwords: Option<&Path>,
     vocab: &Path,
 ) -> Option<OfflineRecognizer> {
     let path = |f: &str| Some(model.join(f).to_string_lossy().into_owned());
@@ -167,19 +237,27 @@ fn recognizer(
     config.model_config.tokens = path("tokens.txt");
     config.model_config.model_type = Some("nemo_transducer".into());
     config.model_config.num_threads = 4;
-    config.decoding_method = Some(setup.method.into());
-    config.max_active_paths = 4;
-    if let Some(score) = setup.hotwords_score {
-        config.hotwords_file = Some(hotwords.to_string_lossy().into_owned());
-        config.hotwords_score = score;
+    match setup.beam {
+        None => config.decoding_method = Some("greedy_search".into()),
+        Some(paths) => {
+            config.decoding_method = Some("modified_beam_search".into());
+            config.max_active_paths = paths;
+        }
+    }
+    if setup.list != List::None {
+        config.hotwords_file = hotwords.map(|h| h.to_string_lossy().into_owned());
+        config.hotwords_score = SCORE;
         config.model_config.modeling_unit = Some("bpe".into());
         config.model_config.bpe_vocab = Some(vocab.to_string_lossy().into_owned());
     }
     OfflineRecognizer::create(&config)
 }
 
-fn decode(rec: &OfflineRecognizer, samples: &[f32]) -> String {
-    let stream = rec.create_stream();
+fn decode(rec: &OfflineRecognizer, samples: &[f32], per_stream: Option<&str>) -> String {
+    let stream = match per_stream {
+        Some(hotwords) => rec.create_stream_with_hotwords(hotwords),
+        None => rec.create_stream(),
+    };
     stream.accept_waveform(RATE as i32, samples);
     rec.decode(&stream);
     stream.get_result().map(|r| r.text).unwrap_or_default()
@@ -197,25 +275,43 @@ fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
         .collect()
 }
 
-/// Clips joined with 0.3 s of silence into pieces of at most 30 s, to time decoding at the
-/// daemon's piece length.
-fn live_pieces(clips: &[(Vec<f32>, String)]) -> Vec<Vec<f32>> {
+/// Clips joined with 0.3 s of silence into pieces of at most 30 s, as the daemon decodes,
+/// each with its joined reference text.
+fn live_pieces(clips: &[(Vec<f32>, String)]) -> Vec<(Vec<f32>, String)> {
     let gap = vec![0.0; RATE * 3 / 10];
-    let mut pieces: Vec<Vec<f32>> = vec![Vec::new()];
-    for (samples, _) in clips {
-        let full = pieces.last().is_some_and(|p| {
+    let mut pieces: Vec<(Vec<f32>, String)> = vec![(Vec::new(), String::new())];
+    for (samples, reference) in clips {
+        let full = pieces.last().is_some_and(|(p, _)| {
             !p.is_empty() && p.len() + gap.len() + samples.len() > PIECE_SECONDS * RATE
         });
         if full {
-            pieces.push(Vec::new());
+            pieces.push((Vec::new(), String::new()));
         }
-        let last = pieces.last_mut().expect("one piece at least");
-        if !last.is_empty() {
-            last.extend_from_slice(&gap);
+        let (audio, text) = pieces.last_mut().expect("one piece at least");
+        if !audio.is_empty() {
+            audio.extend_from_slice(&gap);
+            text.push(' ');
         }
-        last.extend_from_slice(samples);
+        audio.extend_from_slice(samples);
+        text.push_str(reference.trim());
     }
     pieces
+}
+
+fn lines(path: &Path) -> Result<Vec<String>, String> {
+    Ok(std::fs::read_to_string(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Mentions of `phrases` heard in `hypothesis` (none of them is ever said).
+fn heard(hypothesis: &str, phrases: &[Vec<String>]) -> usize {
+    let h = words(hypothesis);
+    phrases.iter().map(|p| occurrences(&h, p).len()).sum()
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -231,33 +327,22 @@ fn main() -> Result<(), String> {
             .cloned()
     };
     let audio = PathBuf::from(arg("--audio").ok_or("--audio DIR is required")?);
-    let names_file = PathBuf::from(arg("--names").ok_or("--names FILE is required")?);
+    let name_lines = lines(Path::new(
+        &arg("--names").ok_or("--names FILE is required")?,
+    ))?;
+    let distractor_lines = lines(Path::new(
+        &arg("--distractors").ok_or("--distractors FILE is required")?,
+    ))?;
     let model = arg("--model-dir")
         .map(PathBuf::from)
         .or_else(parakeet::model_dir)
         .ok_or("no model directory")?;
     // --show N prints the first N transcripts per configuration, to check the scoring by eye.
     let show: usize = arg("--show").and_then(|n| n.parse().ok()).unwrap_or(0);
-    let name_lines: Vec<String> = std::fs::read_to_string(&names_file)
-        .map_err(|e| e.to_string())?
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let names: Vec<Vec<String>> = name_lines.iter().map(|n| words(n)).collect();
+    let all_names: Vec<Vec<String>> = name_lines.iter().map(|n| words(n)).collect();
     // A fresh directory of our own: create_dir fails rather than reuse one that exists.
     let scratch = std::env::temp_dir().join(format!("hotwords-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&scratch).map_err(|e| e.to_string())?;
-    let hotwords = scratch.join("hotwords.txt");
-    std::fs::write(
-        &hotwords,
-        name_lines
-            .iter()
-            .map(|n| n.clone() + "\n")
-            .collect::<String>(),
-    )
-    .map_err(|e| e.to_string())?;
     let vocab = scratch.join("bpe.vocab");
     let tokens = std::fs::read_to_string(model.join("tokens.txt")).map_err(|e| e.to_string())?;
     std::fs::write(&vocab, bpe_vocab(&tokens)).map_err(|e| e.to_string())?;
@@ -281,77 +366,101 @@ fn main() -> Result<(), String> {
         return Err(format!("no .wav files in {}", audio.display()));
     }
     let pieces = live_pieces(&clips);
+    let long_seconds: f64 = pieces.iter().map(|(p, _)| p.len() as f64).sum::<f64>() / RATE as f64;
     println!(
-        "| Configuration | Accepted | Name recall | False names | Other-word errors | Transcripts unlike beam 4 | RTF p95 (clips) | RTF median (30 s pieces) | RTF p95 (30 s pieces) |"
+        "| Configuration | Name recall (list) | Greedy on the same names | Gain | False names | Distractors heard | Other-word errors (clips) | Other-word errors (long) | RTF p95 (clips) | RTF p95 (30 s) |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|");
-    let mut beam: Option<Vec<String>> = None;
-    for setup in &SETUPS {
-        let Some(rec) = recognizer(&model, setup, &hotwords, &vocab) else {
-            println!("{}", json!({"setup": setup.label, "accepted": false}));
-            println!("| {} | no | | | | | | | |", setup.label);
+    println!("|---|---|---|---|---|---|---|---|---|---|");
+    let mut greedy: Vec<String> = Vec::new();
+    for setup in setups() {
+        let label = setup.label();
+        eprintln!("== {label}");
+        let (phrases, spoken) = setup.phrases(&name_lines, &distractor_lines);
+        let listed: Vec<Vec<String>> = spoken.iter().map(|n| words(n)).collect();
+        let distractors: Vec<Vec<String>> =
+            phrases[spoken.len()..].iter().map(|n| words(n)).collect();
+        let file = scratch.join("hotwords.txt");
+        std::fs::write(
+            &file,
+            phrases.iter().map(|n| n.clone() + "\n").collect::<String>(),
+        )
+        .map_err(|e| e.to_string())?;
+        let joined = phrases.join(SEPARATOR);
+        let (file_arg, per_stream) = match (setup.list, setup.via) {
+            (List::None, _) => (None, None),
+            (_, Via::File) => (Some(file.as_path()), None),
+            (_, Via::Stream) => (None, Some(joined.as_str())),
+        };
+        let Some(rec) = recognizer(&model, &setup, file_arg, &vocab) else {
+            println!("{}", json!({"setup": label, "accepted": false}));
+            println!("| {label} | not accepted | | | | | | | | |");
             continue;
         };
-        let mut total = Score::default();
-        let mut rtfs = Vec::new();
-        let mut texts = Vec::new();
-        for (samples, reference) in &clips {
+        let (mut said, mut hit, mut false_names, mut stray) = (0, 0, 0, 0);
+        let (mut other_errors, mut other_words) = (0, 0);
+        let (mut base_hit, mut rtfs, mut texts) = (0, Vec::new(), Vec::new());
+        for (k, (samples, reference)) in clips.iter().enumerate() {
             let start = Instant::now();
-            let text = decode(&rec, samples);
+            let text = decode(&rec, samples, per_stream);
             rtfs.push(start.elapsed().as_secs_f64() / (samples.len() as f64 / RATE as f64));
             if texts.len() < show {
-                eprintln!("{}: ref {:?} hyp {:?}", setup.label, reference.trim(), text);
+                eprintln!("{label}: ref {:?} hyp {:?}", reference.trim(), text);
             }
-            let s = score(reference, &text, &names);
-            total.names_said += s.names_said;
-            total.names_hit += s.names_hit;
-            total.false_names += s.false_names;
-            total.other_errors += s.other_errors;
-            total.other_words += s.other_words;
+            // Other-word errors always treat every spoken name as a name, so they compare
+            // across lists; recall counts only the names on this list.
+            let all = score(reference, &text, &all_names);
+            other_errors += all.other_errors;
+            other_words += all.other_words;
+            let on_list = score(reference, &text, &listed);
+            said += on_list.names_said;
+            hit += on_list.names_hit;
+            false_names += on_list.false_names;
+            stray += heard(&text, &distractors);
+            if let Some(g) = greedy.get(k) {
+                base_hit += score(reference, g, &listed).names_hit;
+            }
             texts.push(text);
         }
-        let mut piece_rtfs: Vec<f64> = pieces
-            .iter()
-            .map(|p| {
+        if setup.beam.is_none() {
+            greedy = texts.clone();
+            base_hit = hit;
+        }
+        let (mut long_errors, mut long_words, mut piece_rtfs) = (0, 0, Vec::new());
+        if setup.long {
+            for (samples, reference) in &pieces {
                 let start = Instant::now();
-                decode(&rec, p);
-                start.elapsed().as_secs_f64() / (p.len() as f64 / RATE as f64)
-            })
-            .collect();
+                let text = decode(&rec, samples, per_stream);
+                piece_rtfs
+                    .push(start.elapsed().as_secs_f64() / (samples.len() as f64 / RATE as f64));
+                let s = score(reference, &text, &all_names);
+                long_errors += s.other_errors;
+                long_words += s.other_words;
+            }
+        }
         rtfs.sort_by(f64::total_cmp);
         piece_rtfs.sort_by(f64::total_cmp);
-        let differ = beam
-            .as_ref()
-            .map(|b| b.iter().zip(&texts).filter(|(a, b)| a != b).count());
-        if setup.label == "beam 4" {
-            beam = Some(texts.clone());
-        }
-        let recall = total.names_hit as f64 / total.names_said.max(1) as f64;
-        let wer = total.other_errors as f64 / total.other_words.max(1) as f64;
-        let (p95, piece_median, piece_p95) = (
-            percentile(&rtfs, 0.95),
-            percentile(&piece_rtfs, 0.5),
-            percentile(&piece_rtfs, 0.95),
-        );
+        let pct = |a: usize, b: usize| a as f64 * 100.0 / b.max(1) as f64;
+        let recall = pct(hit, said);
+        let base = pct(base_hit, said);
+        let wer = pct(other_errors, other_words);
+        let long_wer = setup.long.then(|| pct(long_errors, long_words));
+        let piece_p95 = (!piece_rtfs.is_empty()).then(|| percentile(&piece_rtfs, 0.95));
         println!(
             "{}",
-            json!({"setup": setup.label, "accepted": true, "files": clips.len(), "pieces": pieces.len(),
-                   "names_said": total.names_said, "names_hit": total.names_hit,
-                   "false_names": total.false_names, "other_word_error_rate": wer,
-                   "differ_from_beam": differ, "rtf_p95_clips": p95, "rtf_median_pieces": piece_median, "rtf_p95_pieces": piece_p95})
+            json!({"setup": label, "accepted": true, "files": clips.len(),
+                   "long_seconds": long_seconds, "pieces": pieces.len(),
+                   "names_said": said, "names_hit": hit, "greedy_hit": base_hit,
+                   "false_names": false_names, "distractors_heard": stray,
+                   "other_word_error_pct": wer, "long_other_word_error_pct": long_wer,
+                   "rtf_p95_clips": percentile(&rtfs, 0.95), "rtf_p95_pieces": piece_p95})
         );
+        let or_dash = |v: Option<String>| v.unwrap_or_else(|| "–".into());
         println!(
-            "| {} | yes | {}/{} ({:.0}%) | {} | {:.1}% | {} | {:.3} | {:.3} | {:.3} |",
-            setup.label,
-            total.names_hit,
-            total.names_said,
-            recall * 100.0,
-            total.false_names,
-            wer * 100.0,
-            differ.map_or("–".into(), |n| format!("{n}/{}", clips.len())),
-            p95,
-            piece_median,
-            piece_p95
+            "| {label} | {hit}/{said} ({recall:.0}%) | {base_hit}/{said} ({base:.0}%) | {:+.0} | {false_names} | {stray} | {wer:.1}% | {} | {:.3} | {} |",
+            recall - base,
+            or_dash(long_wer.map(|w| format!("{w:.1}%"))),
+            percentile(&rtfs, 0.95),
+            or_dash(piece_p95.map(|r| format!("{r:.3}"))),
         );
     }
     let _ = std::fs::remove_dir_all(&scratch);
@@ -431,6 +540,38 @@ mod tests {
     }
 
     #[test]
+    fn lists_mix_spoken_names_and_distractors() {
+        let names: Vec<String> = (0..20).map(|k| format!("N{k}")).collect();
+        let extra: Vec<String> = (0..20).map(|k| format!("D{k}")).collect();
+        let shape = |list| {
+            let setup = Setup {
+                beam: Some(1),
+                list,
+                via: Via::File,
+                long: false,
+            };
+            let (all, spoken) = setup.phrases(&names, &extra);
+            (
+                all.len(),
+                spoken.len(),
+                all.iter().filter(|p| p.starts_with('D')).count(),
+            )
+        };
+        assert_eq!(shape(List::Five), (5, 5, 0));
+        assert_eq!(shape(List::Twenty), (20, 10, 10));
+        assert_eq!(shape(List::Forty), (40, 20, 20));
+        assert_eq!(shape(List::Names), (20, 20, 0));
+        assert_eq!(shape(List::None), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_distractor_heard_is_counted() {
+        let d = vec![words("Corvina Haldane")];
+        assert_eq!(heard("ask corvina haldane and Corvina Haldane", &d), 2);
+        assert_eq!(heard("ask the team", &d), 0);
+    }
+
+    #[test]
     fn the_vocab_keeps_pieces_and_drops_special_tokens() {
         let v = bpe_vocab("<unk> 0\n▁K 430\nira 7\n<|en|> 9\n");
         assert_eq!(v, "▁K\t-1\nira\t-1\n");
@@ -438,9 +579,10 @@ mod tests {
 
     #[test]
     fn clips_join_into_pieces_of_at_most_thirty_seconds() {
-        let clip = (vec![0.0; RATE * 10], String::new());
+        let clip = (vec![0.0; RATE * 10], "Hello there.\n".to_owned());
         let pieces = live_pieces(&[clip.clone(), clip.clone(), clip.clone(), clip]);
         assert_eq!(pieces.len(), 2);
-        assert!(pieces.iter().all(|p| p.len() <= PIECE_SECONDS * RATE));
+        assert!(pieces.iter().all(|(p, _)| p.len() <= PIECE_SECONDS * RATE));
+        assert_eq!(pieces[0].1, "Hello there. Hello there.");
     }
 }
