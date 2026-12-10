@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 168
 intent: intent/2026-12-10-168-parakeet-hotwords.md
 ---
@@ -19,11 +19,15 @@ measure the no-glossary path in the modes it could run:
 - `modified_beam_search` with 1 path;
 - `modified_beam_search` with 4 paths.
 
-**Glossary shapes,** at hotword score 1.5:
-- 5, 20 and 40 phrases;
-- in each, only some phrases are spoken, and the rest are distractors.
-  Distractors are invented names that are never said, and they may wrongly
-  pull words.
+**Glossary shapes,** at hotword score 1.5. Each list mixes names that are
+spoken with distractors: invented names that are never said and may wrongly
+pull words.
+- **5 phrases:** 5 spoken names.
+- **20 phrases:** 10 spoken names and 10 distractors.
+- **40 phrases:** all 20 spoken names and 20 distractors.
+
+Recall is scored only over mentions of the spoken names on that list, and
+compared with greedy on the same mentions.
 
 **Longer conversation:** the clips joined into about 5 minutes and decoded
 in the daemon's 30 s pieces. This measures RTF and other-word errors.
@@ -31,18 +35,25 @@ in the daemon's 30 s pieces. This measures RTF and other-word errors.
 **Measures:** as #136 (name recall, false names, other-word errors, RTF),
 plus false names from distractors.
 
-**Default rule.** On by default only if, at the chosen beam width, all of
-these hold:
+**Beam width.** Use the narrower of 1 and 4 paths that passes the
+no-glossary criterion below. #136 already shows 4 paths fails it: 5.2%
+against 4.4%.
+
+**Default rule.** On by default only if, at that width, all of these hold:
 - with no glossary, other-word errors are no more than greedy + 0.3
   points;
-- with 20 phrases, other-word errors are no more than greedy + 1.5
+- with the 20-phrase list, other-word errors are no more than greedy + 1.5
   points;
-- name recall gains at least 15 points;
-- no distractor shows up as a false name more than once in the 80 clips;
+- with the 20-phrase list, name recall gains at least 15 points over
+  greedy;
+- no distractor is heard as a false name more than once in the 80 clips;
 - the 30 s piece RTF p95 is under 0.15.
 
-Otherwise it ships **off by default**. If recall gains under 10 points, it
-does not ship; the eval doc records why and #168 closes.
+**Otherwise:**
+- if neither width passes the no-glossary criterion, or another criterion
+  fails, it ships **off by default**;
+- if the recall gain on the 20-phrase list is under 10 points at both
+  widths, it does not ship: the eval doc records why, and #168 closes.
 
 Results go in `docs/eval/2026-12-parakeet-hotwords.md`, as a new section.
 
@@ -55,17 +66,31 @@ Results go in `docs/eval/2026-12-parakeet-hotwords.md`, as a new section.
   - `modeling_unit = "bpe"` and `bpe_vocab` pointing at a file generated
     at load from `tokens.txt`. Use the eval's `bpe_vocab`, moved into
     `parakeet.rs` and used by both.
-  - The vocab is written to the daemon's runtime directory, never next to
-    the read-only model in the Nix store.
+  - The vocab is written under the daemon's `XDG_RUNTIME_DIR`, which the
+    daemon already requires. It is never written next to the read-only
+    model in the Nix store, and never to a fixed path in `/tmp`.
 - **Per decode:**
   - with hotwords, use `create_stream_with_hotwords(phrases)`;
   - with none, use `create_stream()`.
   - One recognizer and one model in memory; nothing is reloaded per
     meeting.
-- **If the setting is off,** the recognizer stays greedy, exactly as
-  today, and no vocab is written. Turning the setting on or off drops the
-  loaded decoder, so the next decode loads the right one, about 2.5 s,
-  never during a recording.
+- **The hotword score** is set on the recogniser, `hotwords_score = 1.5`.
+  The crate default is 0, which would boost nothing.
+- **If the setting is off,** the recogniser stays greedy, exactly as
+  today, and no vocab is written.
+- **When a setting change takes effect:**
+  - the wanted mode is read from the settings when it is needed, and
+    passed in; there is no global copy kept in sync;
+  - the recogniser is reloaded for a changed mode only at recording start
+    (before live decoding begins) and at the start of Transcribe again
+    (which runs only with no recording active);
+  - the old recogniser is dropped before the new one loads, so the two are
+    never in memory together;
+  - a first load uses the current setting;
+  - every other path, such as live chunks or the dictation warm-up, uses
+    whatever is loaded and never reloads, so live decoding never waits
+    for a reload;
+  - a change made during a recording applies at the next recording.
 
 ### 3. The phrases
 
@@ -80,8 +105,13 @@ Results go in `docs/eval/2026-12-parakeet-hotwords.md`, as a new section.
   - at most 40 phrases, each at most 4 words and 40 characters.
 - **Sanitising:** phrases come from calendar invitations, so they are
   untrusted data. Characters sherpa-onnx treats as syntax in a hotword
-  string are removed, and the plan names them from the crate's docs: the
-  separator, `:score` and `#` boost. Control characters are removed too.
+  string are removed: the separator, `:` (score) and `#`. Control
+  characters are removed too, including NUL, which would panic the
+  crate's `CString`.
+- **Characters with no token:** a phrase with a character the model
+  cannot encode (an emoji, a script it lacks) may make sherpa-onnx skip
+  the hotwords. So phrases keep only characters found in `tokens.txt`, and
+  a phrase that loses any of its characters is dropped.
 - **`SttHints`** (`transcription.rs:403`) gains `hotwords: Vec<String>`,
   filled where `glossary` is filled (`session.rs:5273`). It is passed down
   the batch path to `transcribe_in_process`, then to
