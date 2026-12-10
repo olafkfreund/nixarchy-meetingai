@@ -182,6 +182,10 @@ ShellRoot {
                 overlay.close();
                 root.out.inhibitOffIdle = !svc.inhibitSurface.visible && !svc.idleInhibitor.enabled;
                 tc.send("test.recording", { on: true });
+            } else if (root.phase === 55) {   // #112: one Keep as one notice per boundary, even when the state is sent again
+                tc.send("test.action", { id: "keep_together" }, function() {
+                    tc.send("test.split", { split: { gen: 7, title: "Design review" } }, function() { tc.send("test.recording", { on: true }); });
+                });
             } else if (root.phase === 56) {
                 root.out.inhibitOnRecording = svc.inhibitSurface.visible && svc.idleInhibitor.enabled && svc.idleInhibitor.window === svc.inhibitSurface && !overlay.opened;
                 tc.send("test.recording", { on: false });

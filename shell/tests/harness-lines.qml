@@ -513,9 +513,11 @@ ShellRoot {
                 if (c) c.send("test.audio", { meeting: "3", audio: { kept: true, complete: false } });
             } else if (root.phase === 70) {
                 root.out.incompleteNote = root.visibleText(card, "Audio was not kept for the whole meeting") !== "" && !root.find(card, "retranscribe") && !!root.find(card, "deleteAudio");
+                if (c) c.send("test.audio", { meeting: "3", audio: { kept: true, complete: true }, split: true });   // #112
                 if (c) c.send("test.audio_chip", { on: true });
             } else if (root.phase === 72) {
                 root.out.audioChip = !!root.find(card, "audioKept");
+                root.out.splitShown = root.visibleText(card, "Split from a longer recording") !== "" && !root.find(card, "retranscribe") && !!root.find(card, "deleteAudio");
                 if (c) c.send("test.audio_chip", { on: false });
                 if (c) c.setSetting("keep_audio", true);
                 overlay.showLibrary("settings");

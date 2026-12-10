@@ -783,6 +783,9 @@ class Handler(socketserver.StreamRequestHandler):
                     cast({"event": "state", **state})
                 elif cmd == "test.now":   # #154: what now.get answers to a fresh client
                     DESK["now"] = a
+                elif cmd == "test.split":   # #112: a calendar boundary was marked in the recording
+                    state["split"] = a.get("split")
+                    cast({"event": "state", **state})
                 elif cmd == "test.series":   # the session's series, so a team overlay asks last_time.get
                     state["series"] = a.get("id")
                     cast({"event": "state", **state})
@@ -929,6 +932,16 @@ class Handler(socketserver.StreamRequestHandler):
                 SHOTS[:] = [r for r in SHOTS if r["id"] != req.get("args", {}).get("id")]
                 DELETES[0] += 1
                 self.send({"id": req["id"], "ok": True, "data": {"export_error": "Export folder is read-only."} if DELETES[0] == 1 else {}})
+                continue
+            if cmd == "record.keep_together":   # #112: only the boundary just offered
+                gen = req.get("args", {}).get("gen")
+                log(f"payload record.keep_together gen={gen}")
+                if not state.get("split") or state["split"].get("gen") != gen:
+                    self.send({"id": req["id"], "ok": False, "error": "There is no meeting split to undo now."})
+                    continue
+                state["split"] = None
+                self.send({"id": req["id"], "ok": True, "data": {}})
+                cast({"event": "state", **state})
                 continue
             if cmd == "record.keep":
                 gen = req.get("args", {}).get("gen")
@@ -1338,6 +1351,7 @@ class Handler(socketserver.StreamRequestHandler):
                     cast({"event": "state", **state})
                 else:
                     LINE_NOTES["audio"] = a.get("audio", {"kept": False})
+                    LINE_NOTES["split"] = bool(a.get("split"))
                     cast({"event": "notes.updated", "meeting": m})
                 continue
             if lines_mode and cmd == "test.recap_ready":   # a fresh recap: nothing stale, no Retry

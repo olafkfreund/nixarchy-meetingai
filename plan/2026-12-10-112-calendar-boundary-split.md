@@ -406,6 +406,9 @@ no merge back.
 - 3 red: `cargo test --lib mark_boundary_holds` with `kept` removed from `mark_boundary` → failed ("kept")
 - 3 red: `cargo test --lib resuming_a_split` with the final `split_at=NULL` clear removed → failed (left: 3, right: 2)
 
+- 4: shell/Service.qml, shell/Library.qml, shell/tests/fake-daemon.py, shell/tests/smoke.sh
+- 4: `nix develop .#shell -c bash shell/tests/smoke.sh` → smoke ok (desktop: one Keep as one notice for gen 7 although the state is sent again, and `record.keep_together gen=7` sent once; lines: `splitShown` with Transcribe again hidden); `bash shell/tests/lint.sh` → exit 0
+
 ## Review triage
 
 - claude r1: 16 findings

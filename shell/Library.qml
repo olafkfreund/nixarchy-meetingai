@@ -45,6 +45,7 @@ Item {
     property bool notesEdited: false      // notes.get edited: the owner changed the final notes (#151)
     property bool notesCanRevert: false   // notes.get can_restore_generated
     property bool notesCanUndo: false     // notes.get can_undo: a regenerate replaced an edit
+    property bool notesSplit: false   // notes.get: split from a longer recording at a calendar boundary (#112)
     property var notesAudio: ({ kept: false })   // notes.get audio: kept audio for Transcribe again (#131)
     property string retranscribeStatus: ""   // progress or the result of Transcribe again, for the shown meeting
     property string editingMeeting: ""    // the meeting whose notes are being edited; a draft belongs to it
@@ -326,6 +327,7 @@ Item {
             root.notesCanRevert = r.ok && !!r.data && r.data.can_restore_generated === true;
             root.notesCanUndo = r.ok && !!r.data && r.data.can_undo === true;
             root.notesAudio = r.ok && r.data && r.data.audio ? r.data.audio : ({ kept: false });
+            root.notesSplit = r.ok && !!r.data && r.data.split === true;
             root.notesPhase = !r.ok ? "error" : (root.notes === "" ? "empty" : "ready");
         });
     }
@@ -1294,7 +1296,7 @@ Item {
                             }
                             IconButton {
                                 objectName: "retranscribe"
-                                visible: root.editingMeeting === "" && root.notesAudio.kept === true && root.notesAudio.complete === true
+                                visible: root.editingMeeting === "" && root.notesAudio.kept === true && root.notesAudio.complete === true && !root.notesSplit
                                 ts: root.theme.ts
                                 text: "Transcribe again…"
                                 bordered: true
@@ -1313,6 +1315,15 @@ Item {
                                 opacity: enabled ? 1 : 0.5
                                 tooltipText: root.notesAudio.expires_at ? "Kept until " + new Date(Number(root.notesAudio.expires_at) * 1000).toLocaleString() + "; delete it now" : "Delete this meeting's kept audio now"
                                 onClicked: { var meeting = root.selectedId; root.confirmRequested("Delete this meeting's kept audio? It cannot be transcribed again afterwards.", "Delete audio", function() { root.deleteAudio(meeting); }, null); }
+                            }
+                            UiText {
+                                objectName: "splitNote"
+                                visible: root.notesSplit
+                                height: Math.max(root.theme.ctl, implicitHeight)
+                                verticalAlignment: Text.AlignVCenter
+                                textFormat: Text.PlainText
+                                text: "Split from a longer recording"
+                                color: Commons.Color.popups.text
                             }
                             UiText {
                                 objectName: "audioNote"
