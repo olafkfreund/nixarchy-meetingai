@@ -267,6 +267,8 @@ Regenerate.
 - 3: examples/decode_contention.rs
 - 3: `NIXARCHY_MEETINGAI_PARAKEET_DIR=<daemon model> decode_contention --audio <80 #136 clips>` (one run, p620, nothing recording, load average about 25 from other builds) → alone p50 0.470 s, p95 0.483 s; with batch p50 0.793 s, p95 1.383 s; p95 increase 0.90 s; at most 1 batch piece per live wait (all 12 waits: 1). 12 samples, so p95 is close to the maximum.
 - 4: not applicable (step 3 rule: no pause)
+- tests: `timeout 1800 nix develop -c cargo test --no-fail-fast` → all binaries pass except 3 known load flakes in the lib (database_daemon_lock_is_exclusive_until_released, refresh_failure_preserves_the_saved_row, concurrent_first_opens_share_one_key); each passes alone (1 passed)
+- clippy: `nix develop -c cargo clippy --all-targets -- -D warnings` → clean after `#[allow(clippy::too_many_arguments)]` on generate_attempt (8 arguments with extract_items), as notes() already has
 
 ## Review triage
 
