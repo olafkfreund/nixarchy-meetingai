@@ -4,23 +4,24 @@ issue: 168
 spec: spec/2026-12-10-168-parakeet-hotwords.md
 tiers:
   1: "standard — extends an existing eval example; the measurement gates everything after it"
-  2: "heavy — the live recogniser's decoding mode and a process-global decoder swap; a wrong mode changes every transcript; red run required"
-  3: "heavy — untrusted calendar text enters a decoder's hotword syntax; sanitising needs a red run"
+  2: "heavy — the live recogniser's decoding mode and when it reloads; a wrong mode changes every transcript, a reload in the wrong place stalls live speech; red run required"
+  3: "heavy — untrusted calendar text enters the decoder's hotword syntax; sanitising needs a red run"
   4: "standard — one boolean setting through Rust, Nix, the fixture and the label, with the existing settings tests"
-  5: "light — README paragraph and the eval doc section, checked by reading and the diff review"
+  5: "standard — the real-model check of the daemon's own path, one run on p620"
+  6: "light — the eval doc section and a README paragraph, checked by reading and the diff review"
 reviewers:
-  - codex      # plan reviewer (manager is Claude); a fresh Claude reviewer by the owner's choice if Codex cannot run
-  - codex-diff # diff reviewer: a fresh review given only the plan, the diff and the contract; Claude in its place if Codex cannot run
+  - claude      # plan reviewer in place of Codex (out of quota until 2026-12-10 23:52, and its sandbox fails on the ~/.npmrc symlink), by the owner's choice
+  - claude-diff # diff reviewer: a fresh Claude review given only the plan, the diff and the contract, for the same reason
 files:
   - plan/2026-12-10-168-parakeet-hotwords.md
   - examples/hotwords_eval.rs
-  - tools/hotwords/make_audio.sh
-  - tools/hotwords/names.txt
   - tools/hotwords/distractors.txt
   - docs/eval/2026-12-parakeet-hotwords.md
   - src/speech/stt/parakeet.rs
   - src/speech/stt/transcription.rs
   - src/daemon/session.rs
+  - tests/parakeet_decode.rs
+  - examples/accuracy_replay.rs
   - src/core/models/settings.rs
   - src/daemon/nix_settings.rs
   - nix/hm-module.nix
@@ -28,7 +29,6 @@ files:
   - tests/fixtures/nix-settings.json
   - shell/Library.qml
   - shell/tests/fake-daemon.py
-  - examples/accuracy_replay.rs
   - README.md
 dependencies: []
 ---
@@ -38,209 +38,282 @@ dependencies: []
 All steps stay with the manager, in order.
 
 **Step 1 decides what ships:**
-- it does not ship: stop after step 5's doc part, and close #168 with the
-  reason;
-- it ships off by default: steps 2–5, with the default `false`;
-- it ships on by default: steps 2–5, with the default `true`.
+- **Does not ship:** do only step 6's doc part, then close #168 with the
+  reason.
+- **Ships off by default:** steps 2–6, with the default `false`.
+- **Ships on by default:** steps 2–6, with the default `true`.
 
 ## Approved decisions (from the spec)
 
-1. **Measure first,** in `examples/hotwords_eval.rs` with the #136 audio:
-   - **No glossary:** greedy, `modified_beam_search` with 1 path and with
-     4 paths.
-   - **Glossaries** of 5, 20 and 40 phrases at score 1.5, padded with
-     distractors (invented names that are never spoken).
-   - **A longer conversation:** about 5 minutes joined from the clips, in
-     30 s pieces, for RTF and other-word errors.
-   - **On by default** only if, at the chosen beam width, all of these
-     hold:
+1. **Measure first** in `examples/hotwords_eval.rs`, with the #136 audio.
+   - **Without a glossary:**
+     - greedy;
+     - `modified_beam_search` with 1 path;
+     - the same with 4 paths.
+   - **Glossary lists** at score 1.5:
+     - 5 phrases: 5 spoken names;
+     - 20 phrases: 10 spoken names and 10 distractors;
+     - 40 phrases: all 20 names and 20 distractors.
+   - **Recall** is scored over mentions of the spoken names on that list,
+     against greedy on the same mentions.
+   - **A long run:** about 5 minutes joined from the clips, decoded in
+     30 s pieces.
+   - **Beam width:** the narrower of 1 and 4 that passes the no-glossary
+     criterion.
+   - **On by default** only if all of these hold:
      - with no glossary, other-word errors are at most greedy + 0.3 points;
-     - with 20 phrases, other-word errors are at most greedy + 1.5 points;
-     - name recall gains at least 15 points;
-     - no distractor is heard as a false name more than once in the 80
-       clips;
-     - the 30 s piece RTF p95 is under 0.15.
+     - with the 20-phrase list, other-word errors are at most greedy + 1.5
+       points;
+     - with the 20-phrase list, recall gains at least 15 points;
+     - no distractor is heard more than once in the 80 clips;
+     - the 30 s RTF p95 is under 0.15.
+   - **Not shipped** if the 20-phrase recall gain is under 10 points at
+     both widths.
    - **Off by default** otherwise.
-   - **Not shipped** if recall gains under 10 points.
-   - The results go in a new section of
-     `docs/eval/2026-12-parakeet-hotwords.md`.
 2. **One recogniser.**
-   - With the setting on: `modified_beam_search`, the measured
-     `max_active_paths`, `modeling_unit = "bpe"`, and a `bpe_vocab`
-     generated at load from `tokens.txt`.
-   - The vocab is written to the runtime directory, never the Nix store.
-   - `create_stream_with_hotwords` when there are phrases, `create_stream`
-     when there are none.
-   - With the setting off: greedy exactly as today, and no vocab.
-3. **Phrases:** `hotwords(&Glossary) -> Vec<String>`.
-   - Order: attendee names, corrected spans, profile terms.
+   - **Setting on:**
+     - `modified_beam_search` at the chosen width;
+     - `hotwords_score = 1.5`;
+     - `modeling_unit = "bpe"`, with a `bpe_vocab` generated at load
+       under `XDG_RUNTIME_DIR`;
+     - `create_stream_with_hotwords` when there are phrases, otherwise
+       `create_stream`.
+   - **Setting off:** greedy exactly as today, with no vocab.
+3. **When a reload happens.**
+   - The mode is read from the settings and passed in, with no global
+     copy.
+   - A changed mode reloads only at recording start and at the start of
+     Transcribe again.
+   - The old recogniser is dropped first.
+   - A first load uses the current setting.
+   - Live chunks and the dictation warm-up never reload.
+4. **Phrases.**
+   - In order: attendee names, corrected spans, profile terms.
    - Deduplicated case-insensitively.
-   - At most 40 phrases, each at most 4 words and 40 characters.
-   - Sanitised of hotword syntax and control characters.
-   - Carried in `SttHints.hotwords` down the batch path to
-     `parakeet::transcribe`. **Transcribe again** passes them too.
-   - The online engines keep `glossary`.
-4. **Setting:** `parakeet_hotwords` (bool), in settings and the Nix module.
+   - At most 40, each at most 4 words and 40 characters.
+   - Strip `/`, `:` and `#`, plus control characters including NUL.
+   - Keep only characters found in `tokens.txt`; a phrase that loses
+     any character is dropped.
+   - Online engines keep `glossary`.
+   - Transcribe again passes the phrases too.
+5. **Setting:** `parakeet_hotwords` (bool) in settings and the Nix module.
    Its default comes from step 1.
 
 ## Plan-level decisions (the review should check them)
 
-- **The per-stream hotword string format is checked, not assumed.**
-  - `create_stream_with_hotwords(&str)` passes its string to sherpa-onnx's
-    C API.
-  - The C++ side is believed to split phrases on `/`, and each phrase may
-    end with ` :score`.
-  - Step 1 proves it: the eval gets a run with the 20 names given per
-    stream (joined with `/`) instead of `hotwords_file`. Recall must match
-    the file run within 2 mentions. If it does not, try `\n`, and record
-    the separator that works in Deviations.
-- **Sanitising:** remove `/`, `:`, `#`, `\n`, `\r` and every other control
-  character, then collapse spaces. A phrase left empty is dropped. This is
-  the syntax sherpa-onnx gives meaning to in a hotword line: the separator,
-  the score suffix, and the boost.
-- **When a mode change takes effect:**
-  - `parakeet.rs` holds the wanted mode (`static HOTWORDS: AtomicBool`) and
-    the loaded decoder's mode.
-  - `preload()` reloads when they differ. It runs at recording start
-    (`session.rs:4991`) and after a speech settings change
-    (`session.rs:6686`), off the recording path.
-  - `transcribe()` never reloads for a mode change; it uses whatever is
-    loaded. A change made during a recording takes effect at the next
-    preload, and never stalls live decoding.
-  - At daemon start, the wanted mode is set from settings before the first
-    preload.
+- **The mode travels with the phrases.**
+  - `SttHints.hotwords: Option<Vec<String>>`:
+    - `None` means the setting is off;
+    - `Some(list)` means it is on, and the list may be empty.
+  - `parakeet::transcribe(samples, rate, hotwords: Option<Vec<String>>)`:
+    - with an empty slot, it loads in the mode `hotwords.is_some()`, which
+      is the current setting;
+    - with a decoder loaded, it uses that decoder whatever its mode, and
+      never reloads;
+    - a beam decoder given `None` or an empty list uses `create_stream`;
+    - a greedy decoder ignores the phrases.
+  - `parakeet::preload(hotwords_on: bool)` reloads when the loaded mode
+    differs: it sets `*slot = None`, then loads.
+  - **Callers:**
+    - recording start, `preload_speech` at `session.rs:4991`, passes
+      `g.settings.parakeet_hotwords`;
+    - `retranscribe_run` calls `preload` on a blocking worker before its
+      first piece;
+    - the dictation warm-up at `session.rs:6686` calls a new
+      `parakeet::warm()`, which loads only into an empty slot, in the
+      current setting's mode, and never reloads.
+- **The hotword string format is checked in step 1, not assumed.**
+  - Phrases are joined with `/`, the believed C++ separator.
+  - Step 1 runs the 20 names per stream against `hotwords_file`. Recall
+    must match within 2 mentions, and stderr must have no `Cannot find ID`
+    or `Encode hotwords failed` line.
+  - If either check fails, try `\n` instead. The separator that works goes
+    in Deviations.
+- **Characters allowed in a phrase** are the set of characters found in
+  `tokens.txt` pieces, minus `▁`, plus the space. The set is built once
+  at load and kept with the decoder. A phrase containing any other
+  character is dropped, not trimmed, so a name is never half-encoded.
+- **The vocab file** is
+  `$XDG_RUNTIME_DIR/nixarchy-meetingai/bpe.vocab`, in a directory created
+  with mode 0700. There is no `/tmp` fallback: the daemon already refuses
+  to start without `XDG_RUNTIME_DIR` (`src/daemon/mod.rs:33`). A missing
+  variable is a load error.
+- **Eval access:** examples are a separate crate.
+  - `bpe_vocab` becomes `pub` in `parakeet.rs`, and the eval imports it
+    from `nixarchy_meetingai::speech::stt::parakeet`.
+  - The long run uses the eval's own `live_pieces` (`hotwords_eval.rs:202`),
+    not the `pub(crate)` `split_points`.
+- **The test hook carries the phrases.**
+  - `RecogniseHook` (`session.rs:188`) takes `(Vec<f32>,
+    Option<Vec<String>>)`.
+  - Its three users are updated: `session.rs:15939`, `16048` and `16093`.
+  - A fake decoder cannot show which stream type was used, so the
+    plain-stream case is covered by step 5's real-model check.
+- **Callers of the changed signatures**, all updated:
+  - `transcribe_chunk` and `transcribe_with_prompt` take `hotwords:
+    Option<&[String]>`:
+    - `transcription.rs:155`, `422`, `1240`, `1243` and `1844`;
+    - `session.rs:5663`;
+    - `examples/accuracy_replay.rs:524` and `536`.
+  - `parakeet::transcribe`: `tests/parakeet_decode.rs:20`, which passes
+    `None`.
+  - `SttHints { glossary }` at `examples/accuracy_replay.rs:544` gains
+    `..Default::default()`.
 - **The setting shows in the Library's generic settings list,** as every
-  setting does (`shell/Library.qml:25` label overrides). It gets a label
-  only. The spec's "no shell control" means no new control; the generic
-  row is unavoidable without hiding it, which would be new code.
-- **`transcribe_chunk` and `transcribe_with_prompt` gain a
-  `hotwords: &[String]` argument.** Every caller is updated:
-  - `transcription.rs:155`, `422`, `1240`, `1243` and `1844`;
-  - `session.rs:5663`;
-  - `examples/accuracy_replay.rs:524` and `536`.
-  - The examples and the non-Parakeet paths pass `&[]`.
+  setting does. It gets a label at `shell/Library.qml:25` and no new
+  control.
 
 ## Steps
 
-1. **Extend the eval** (`examples/hotwords_eval.rs`,
-   `tools/hotwords/distractors.txt`), then measure.
-   - Add the setups:
+1. **Extend the eval and measure** (`examples/hotwords_eval.rs`,
+   `tools/hotwords/distractors.txt`, which holds 20 invented never-spoken
+   names).
+   - **Setups:**
      - beam 1 with no hotwords;
-     - beam N (1 and 4) with 5, 20 and 40 phrases at 1.5, where the list
-       is the first k of the 20 names plus distractors to fill it;
+     - beam 1 and beam 4 with the 5, 20 and 40 lists at score 1.5;
      - beam 4 with the 20 names per stream (the separator check).
-   - Add a distractor false-name count: any distractor heard in a clip
-     counts.
-   - Add a "long" mode: join all clips into about 5 minutes, then decode
-     in 30 s pieces through `parakeet::split_points`. Report other-word
-     errors and RTF.
-   - Generate the audio in this session's scratch directory, with
-     `tools/hotwords/make_audio.sh` inside `nix shell nixpkgs#piper-tts
-     nixpkgs#sox`.
-   - Run once on p620.
-   - Apply the rule and record it:
-     - the decision and the chosen beam width in Deviations;
-     - the numbers in Evidence.
+   - **Scoring:**
+     - recall per list, over mentions of that list's spoken names;
+     - a distractor false-name count;
+     - the long run through `live_pieces` into 30 s pieces, for RTF and
+       other-word errors.
+   - **Run:**
+     - generate the audio in this session's scratch directory with
+       `tools/hotwords/make_audio.sh`, inside `nix shell
+       nixpkgs#piper-tts nixpkgs#sox`;
+     - run the eval once on p620, after checking that `ctl state.get`
+       shows no recording.
+   - **Record:**
+     - apply the rule;
+     - the decision, the width and the separator go in Deviations;
+     - the numbers go in Evidence.
    - **Check:**
      ```bash
+     timeout 1800 nix develop -c cargo test --example hotwords_eval
      nix develop -c cargo build --release --example hotwords_eval
      ```
      Then the single run.
    - **Traps:**
-     - no artificial load: one run;
+     - one run;
      - invented names only;
-     - the eval's existing unit tests still pass:
-       ```bash
-       timeout 1800 nix develop -c cargo test --example hotwords_eval
-       ```
+     - the stderr encode-failure check.
 
-2. **`src/speech/stt/parakeet.rs`: modes and per-stream hotwords.**
-   - Move `bpe_vocab` here as `pub(crate)`. The eval uses it through
-     `meetingai::speech::stt::parakeet`, which is made `pub` if needed.
-   - `Decoder` becomes `FnMut(i32, &[f32], &[String]) -> String`. The
-     fakes in tests are updated.
-   - `load(hotwords_on)`:
-     - when on, write `bpe.vocab` under `$XDG_RUNTIME_DIR/nixarchy-meetingai/`
-       (mode 0700 dir), falling back to `std::env::temp_dir()`;
-     - set the beam config;
-     - when a decode has phrases, join them with the verified separator
-       and call `create_stream_with_hotwords`.
-   - Add `set_hotwords(bool)`, `preload()` reloading on a mode mismatch,
-     and `transcribe(samples, rate, hotwords: Vec<String>)`.
-   - **Unit tests:**
-     - with a fake loader, `preload` reloads exactly when the mode changes
-       and `transcribe` does not;
-     - `bpe_vocab` (moved test).
-   - **Red run:** the mode-mismatch test fails before the reload logic.
+2. **`src/speech/stt/parakeet.rs`: modes, reload points and per-stream
+   hotwords.**
+   - The decoder signature becomes
+     `FnMut(i32, &[f32], Option<&[String]>) -> String`. The slot keeps the
+     loaded mode.
+   - `load(on)`:
+     - the vocab per the plan-level decision;
+     - the beam config with the chosen width and `hotwords_score = 1.5`;
+     - the allowed-character set.
+   - Add `preload(on)`, `warm()`, and the new `transcribe` signature.
+   - Make `bpe_vocab` `pub`, and remove the eval's copy.
+   - Move the eval's `bpe_vocab` unit test here.
+   - **Unit tests,** with fake loaders:
+     - `preload` reloads exactly on a mode change and empties the slot
+       first;
+     - `warm` and `transcribe` never reload;
+     - a first `transcribe` loads in the mode its argument implies.
+   - **Red run:** the mode-change test fails before the reload logic.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test parakeet
      ```
    - **Traps:**
-     - `DECODE` then `DECODER` lock order, as today;
-     - tests sharing the global fake decoder take `DECODER_TESTS`
+     - keep the `DECODE`-then-`DECODER` lock order;
+     - tests using the global fake take `DECODER_TESTS`
        (`transcription.rs:1835`).
 
 3. **Phrases and plumbing**
    (`src/daemon/session.rs`, `src/speech/stt/transcription.rs`,
-   `examples/accuracy_replay.rs`).
-   - Write `fn hotwords(g: &Glossary) -> Vec<String>` next to `glossary()`
-     (`session.rs:70`), with sanitising per the plan-level decision.
-   - Add `SttHints.hotwords`, filled at `session.rs:5272`.
-   - Add the `hotwords` argument through `queue_chunks`,
-     `transcribe_chunk`, `transcribe_with_prompt` and
-     `transcribe_in_process`, to `parakeet::transcribe`.
-   - In `retranscribe` (`session.rs:5481`), compute the meeting's phrases
-     under the lock and pass them through `retranscribe_run` to
-     `recognise`.
+   `tests/parakeet_decode.rs`, `examples/accuracy_replay.rs`).
+   - **`hotwords(g: &Glossary) -> Vec<String>`** goes next to `glossary()`
+     at `session.rs:70`. It applies the order, dedupe, caps and syntax
+     strip. The character check against `tokens.txt` runs in `parakeet.rs`
+     at decode, from the set kept with the decoder.
+   - **Live path:** fill `SttHints.hotwords` at `session.rs:5272`: `Some`
+     when `parakeet_hotwords` is on, otherwise `None`.
+   - **Signatures:** add the argument everywhere listed in the plan-level
+     decision.
+   - **Transcribe again:**
+     - compute the phrases under the lock in `retranscribe`;
+     - pass them through `retranscribe_run` to `recognise` and the hook;
+     - call `preload(on)` before the first piece.
+   - **Dictation warm-up:** `session.rs:6686` calls `warm()`.
    - **Tests:**
-     - `hotwords()`: order, dedupe, caps, a calendar name holding `/`,
-       `:1.5`, `#` and a newline is sanitised, and an empty glossary gives
-       `[]`;
-     - with a fake decoder, the live batch path and Transcribe again
-       deliver the meeting's phrases to the decoder;
-     - an empty glossary delivers `[]`.
+     - `hotwords()`:
+       - order, dedupe, caps;
+       - a calendar name containing `/`, `:1.5`, `#`, a newline and a NUL
+         is cleaned;
+       - an empty glossary gives `[]`.
+     - **Parakeet:** a phrase with an emoji or a CJK character is dropped
+       by the token-character check.
+     - **Live batch path:** the fake decoder receives `Some(phrases)` with
+       the setting on, and `None` with it off.
+     - **Transcribe again:** the hook receives the meeting's phrases.
    - **Red run:** the sanitising test fails against an unsanitised first
      version.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test hotwords
      timeout 1800 nix develop -c cargo test retranscribe
+     timeout 1800 nix develop -c cargo test --test parakeet_decode --no-run
+     nix develop -c cargo build --examples
      ```
    - **Traps:**
-     - attendee names in tests are invented;
+     - names in tests are invented;
      - never hold `inner` across `.await`.
 
-4. **Setting `parakeet_hotwords`.** Follow the `keep_audio` pattern of
-   commit 3da26d0:
-   - `src/core/models/settings.rs` (field, key, default from step 1, load
-     and save, tests);
-   - `src/daemon/nix_settings.rs` (boolean key, test);
-   - `nix/hm-module.nix` and `flake.nix` (option and check);
+4. **Setting `parakeet_hotwords`.** Follow commit 3da26d0's `keep_audio`
+   pattern:
+   - `src/core/models/settings.rs`: field, key, default from step 1, load,
+     save and tests;
+   - `src/daemon/nix_settings.rs`: boolean key and test;
+   - `nix/hm-module.nix` and `flake.nix`;
    - `tests/fixtures/nix-settings.json`;
-   - `shell/Library.qml` label override;
+   - the `shell/Library.qml` label;
    - `shell/tests/fake-daemon.py`.
-   - Call `parakeet::set_hotwords` at daemon start and in `settings_set`
-     (`session.rs:7910`) for this key.
+
+   The daemon reads it from `g.settings` where step 3 needs it. It applies
+   after `apply_nix_settings` because it is read at use, never cached.
    - **Check:**
      ```bash
      timeout 1800 nix develop -c cargo test settings
      nix flake check
      nix develop .#shell -c bash shell/tests/smoke.sh
      ```
-     The shell lint baseline stays at 14.
+     The shell lint stays at 14 warnings.
    - **Traps:**
-     - the settings pair counts in the existing tests change with the new
-       key; update them;
-     - merges with other settings branches keep both sides.
+     - update the settings pair counts in the existing tests;
+     - a merge with another settings branch keeps both sides.
 
-5. **Docs.**
+5. **A real-model check of the daemon's own path,** with one run on p620,
+   generated speech, and no recording active.
+   - Add a `--daemon-path` mode to the eval. It decodes the clips through
+     `parakeet::preload(true)`, then `transcribe(.., Some(20-phrase
+     list))`. Then it runs `preload(false)` and `transcribe(.., None)`.
+   - **Pass:**
+     - the hotword recall matches step 1's own recogniser at the same
+       width within 2 mentions;
+     - the setting-off transcripts are identical to step 1's greedy
+       transcripts.
+   - **Check:**
+     ```bash
+     nix develop -c cargo build --release --example hotwords_eval
+     ```
+     Then the single run. The numbers go in Evidence.
+   - **Traps:**
+     - one run;
+     - announce on the agent bus first.
+
+6. **Docs.**
    - Add a "Glossary-shaped measurement (#168)" section to
-     `docs/eval/2026-12-parakeet-hotwords.md` with the step 1 numbers and
-     the decision.
+     `docs/eval/2026-12-parakeet-hotwords.md`, with the step 1 numbers, the
+     step 5 check and the decision.
    - If it ships, add a README paragraph on what the setting does and its
      default.
-   - **Check:** read it through; the diff review.
+   - **Check:** read it through, plus the diff review.
 
 ## Post-merge
 
@@ -256,6 +329,7 @@ All steps stay with the manager, in order.
 ```bash
 timeout 1800 nix develop -c cargo test
 nix develop -c cargo clippy --all-targets -- -D warnings
+nix flake check
 nix develop .#shell -c bash shell/tests/smoke.sh
 nix develop .#shell -c bash shell/tests/lint.sh
 ```
@@ -265,8 +339,8 @@ known load flakes pass when rerun alone.
 
 ## Rollback
 
-- Turn `parakeet_hotwords` off in the Nix module: decoding is greedy, as
-  before.
+- Turn `parakeet_hotwords` off in the Nix module. The next recording
+  reloads greedy decoding, as before.
 - Or revert the merge commit.
 
 ## Deviations
@@ -276,3 +350,17 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- claude r1: 12 findings (a fresh Claude reviewer in place of Codex, by the owner's choice; Codex is out of quota until 2026-12-10 23:52 and its sandbox fails on the ~/.npmrc symlink)
+- claude r1 F1 tests/parakeet_decode.rs and accuracy_replay.rs:544 break on the signature changes => fixed (plan-level callers list, step 3 check builds both)
+- claude r1 F2 no step does the spec's real-model check of the daemon path => fixed (step 5)
+- claude r1 F3 the Transcribe again test cannot see phrases through recognise_hook => fixed (the hook carries the phrases; three users updated)
+- claude r1 F4 session.rs:6686 is the dictation warm-up, not a settings hook; a reload there stalls live decoding => fixed (spec reopened: reload only at recording start and Transcribe again; dictation uses warm())
+- claude r1 F5 examples cannot use pub(crate) items, and the crate path was wrong => fixed (bpe_vocab pub, long run uses live_pieces, nixarchy_meetingai path)
+- claude r1 F6 hotwords_score defaults to 0, so nothing would be boosted => fixed (spec and step 2: 1.5)
+- claude r1 F7 the default rule was not mechanical (width, baseline, list makeup) => fixed (spec reopened: exact lists, baseline and width rule)
+- claude r1 F8 untokenisable characters may drop the whole hotword set; NUL panics CString; the separator check needs the stderr condition => fixed (token-character filter, NUL in the sanitising test, stderr check in step 1)
+- claude r1 F9 the /tmp fallback is a fixed shared path => fixed (XDG_RUNTIME_DIR only)
+- claude r1 F10 the global mode flag would miss Nix-forced settings and other write paths => fixed (the mode is passed in with the phrases, no global)
+- claude r1 F11 a reload must empty the slot first, or two models are in memory => fixed (step 2 test)
+- claude r1 F12 a fake decoder cannot show which stream was used => fixed (stated; covered by step 5)
