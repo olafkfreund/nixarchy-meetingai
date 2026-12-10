@@ -1353,7 +1353,7 @@ fn speech_guard(speech: &ResolvedSpeech) -> Result<Option<String>, String> {
 
 fn preload_speech(id: &str) -> Result<(), String> {
     match id {
-        "parakeet-local" => crate::speech::stt::parakeet::preload(),
+        "parakeet-local" => crate::speech::stt::parakeet::preload(false),
         _ => Ok(()),
     }
 }

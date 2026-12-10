@@ -370,7 +370,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
 
     if parakeet::model_dir().is_some() {
-        parakeet::preload()?;
+        parakeet::preload(false)?;
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -443,7 +443,7 @@ async fn transcribe_in_process(id: &str, wav: Vec<u8>) -> Result<String, SttErro
         .map_err(|e| SttError::Encode(e.to_string()))?;
     let result = match id {
         "parakeet-local" => {
-            crate::speech::stt::parakeet::transcribe(samples, spec.sample_rate as i32).await
+            crate::speech::stt::parakeet::transcribe(samples, spec.sample_rate as i32, None).await
         }
         _ => return Err(SttError::NotConfigured),
     };
@@ -1837,7 +1837,7 @@ mod tests {
     #[tokio::test]
     async fn in_process_dispatch_ignores_prompt_and_keeps_parakeet() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
-        crate::speech::stt::parakeet::set_decoder(Box::new(|_, _| "parakeet".into()));
+        crate::speech::stt::parakeet::set_decoder(Box::new(|_, _, _| "parakeet".into()));
         let wav = to_wav(&[0.1; 16_000]).unwrap();
         let config = ProviderConfig::new("parakeet-local", "", "");
         assert_eq!(
@@ -1851,7 +1851,7 @@ mod tests {
     #[tokio::test]
     async fn parakeet_batch_keeps_channel_and_times_and_flushes_on_stop() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
-        crate::speech::stt::parakeet::set_decoder(Box::new(|_, samples| {
+        crate::speech::stt::parakeet::set_decoder(Box::new(|_, samples, _| {
             let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
             if peak < 0.3 {
                 "hello from the microphone"
@@ -1899,7 +1899,7 @@ mod tests {
     async fn stop_with_full_request_slots_keeps_every_line() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
         let mut said = 0;
-        crate::speech::stt::parakeet::set_decoder(Box::new(move |_, samples| {
+        crate::speech::stt::parakeet::set_decoder(Box::new(move |_, samples, _| {
             std::thread::sleep(Duration::from_millis(150));
             let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
             said += 1;
@@ -1947,7 +1947,7 @@ mod tests {
     #[tokio::test]
     async fn a_failing_chunk_becomes_a_notice_and_the_rest_still_come_out() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
-        crate::speech::stt::parakeet::set_decoder(Box::new(|_, samples| {
+        crate::speech::stt::parakeet::set_decoder(Box::new(|_, samples, _| {
             let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
             assert!(!(0.25..0.35).contains(&peak), "fake engine failure");
             format!("line level {peak:.1}")
@@ -2030,7 +2030,7 @@ mod tests {
     async fn a_slow_engine_with_ten_waiting_chunks_keeps_every_line_in_order() {
         let _one_at_a_time = DECODER_TESTS.lock().await;
         let mut said = 0;
-        crate::speech::stt::parakeet::set_decoder(Box::new(move |_, _| {
+        crate::speech::stt::parakeet::set_decoder(Box::new(move |_, _, _| {
             std::thread::sleep(Duration::from_millis(50));
             said += 1;
             format!("remark number {said}")

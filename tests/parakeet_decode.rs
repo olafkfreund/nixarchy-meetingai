@@ -17,7 +17,7 @@ async fn real_model_decodes_a_clip() {
         .map(|s| f32::from(s.unwrap()) / 32768.0)
         .collect();
     let started = std::time::Instant::now();
-    let text = parakeet::transcribe(samples, 16_000)
+    let text = parakeet::transcribe(samples, 16_000, None)
         .await
         .unwrap()
         .to_lowercase();

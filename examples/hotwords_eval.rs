@@ -209,18 +209,6 @@ fn score(reference: &str, hypothesis: &str, names: &[Vec<String>]) -> Score {
     s
 }
 
-/// A `bpe.vocab` for sherpa-onnx's hotword encoder, made from the model's `tokens.txt`: every
-/// piece at the same score, so encoding prefers the fewest, longest pieces. The shipped model
-/// has no vocab of its own, and sherpa-onnx refuses phrase hotwords without one.
-fn bpe_vocab(tokens: &str) -> String {
-    tokens
-        .lines()
-        .filter_map(|l| l.rsplit_once(' ').map(|(t, _)| t))
-        .filter(|t| !(t.starts_with('<') && t.ends_with('>')))
-        .map(|t| format!("{t}\t-1\n"))
-        .collect()
-}
-
 fn recognizer(
     model: &Path,
     setup: &Setup,
@@ -345,7 +333,7 @@ fn main() -> Result<(), String> {
     std::fs::create_dir(&scratch).map_err(|e| e.to_string())?;
     let vocab = scratch.join("bpe.vocab");
     let tokens = std::fs::read_to_string(model.join("tokens.txt")).map_err(|e| e.to_string())?;
-    std::fs::write(&vocab, bpe_vocab(&tokens)).map_err(|e| e.to_string())?;
+    std::fs::write(&vocab, parakeet::bpe_vocab(&tokens)).map_err(|e| e.to_string())?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(&audio)
         .map_err(|e| e.to_string())?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -569,12 +557,6 @@ mod tests {
         let d = vec![words("Corvina Haldane")];
         assert_eq!(heard("ask corvina haldane and Corvina Haldane", &d), 2);
         assert_eq!(heard("ask the team", &d), 0);
-    }
-
-    #[test]
-    fn the_vocab_keeps_pieces_and_drops_special_tokens() {
-        let v = bpe_vocab("<unk> 0\n▁K 430\nira 7\n<|en|> 9\n");
-        assert_eq!(v, "▁K\t-1\nira\t-1\n");
     }
 
     #[test]
