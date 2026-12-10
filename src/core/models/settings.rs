@@ -229,6 +229,10 @@ pub struct Settings {
     pub catch_up_minutes: u32,
     /// Minutes before a linked calendar meeting that its brief is offered, 0 (off) to 10 (#130).
     pub brief_minutes: u32,
+    /// Keep meeting audio, encrypted, for re-transcription (#131); off by default.
+    pub keep_audio: bool,
+    /// Hours kept audio lives after its meeting, 1 to 168.
+    pub audio_keep_hours: u32,
     /// Name sessions from the calendar (read-only, through `gog`).
     pub calendar_enabled: bool,
     /// Offer to save a follow-up email recipe answer as a Gmail draft through `gog` (#154).
@@ -294,6 +298,8 @@ impl Default for Settings {
             inactivity_stop_minutes: 10,
             catch_up_minutes: 5,
             brief_minutes: 5,
+            keep_audio: false,
+            audio_keep_hours: 24,
             calendar_enabled: false,
             gmail_drafts: false,
             chat_model: "sonnet".into(),
@@ -329,6 +335,8 @@ mod keys {
     pub const INACTIVITY_STOP_MINUTES: &str = "inactivity_stop_minutes";
     pub const CATCH_UP_MINUTES: &str = "catch_up_minutes";
     pub const BRIEF_MINUTES: &str = "brief_minutes";
+    pub const KEEP_AUDIO: &str = "keep_audio";
+    pub const AUDIO_KEEP_HOURS: &str = "audio_keep_hours";
     pub const CALENDAR_ENABLED: &str = "calendar_enabled";
     pub const GMAIL_DRAFTS: &str = "gmail_drafts";
     pub const CHAT_MODEL: &str = "chat_model";
@@ -452,6 +460,9 @@ impl Settings {
             catch_up_minutes: number(keys::CATCH_UP_MINUTES, defaults.catch_up_minutes)
                 .clamp(1, 60),
             brief_minutes: number(keys::BRIEF_MINUTES, defaults.brief_minutes).min(10),
+            keep_audio: flag(keys::KEEP_AUDIO, defaults.keep_audio),
+            audio_keep_hours: number(keys::AUDIO_KEEP_HOURS, defaults.audio_keep_hours)
+                .clamp(1, 168),
             calendar_enabled: flag(keys::CALENDAR_ENABLED, defaults.calendar_enabled),
             gmail_drafts: flag(keys::GMAIL_DRAFTS, defaults.gmail_drafts),
             chat_model: text(keys::CHAT_MODEL, &defaults.chat_model),
@@ -478,7 +489,7 @@ impl Settings {
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 50] {
+    fn pairs(&self) -> [(&'static str, String); 52] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -542,6 +553,11 @@ impl Settings {
                 self.catch_up_minutes.clamp(1, 60).to_string(),
             ),
             (keys::BRIEF_MINUTES, self.brief_minutes.min(10).to_string()),
+            (keys::KEEP_AUDIO, self.keep_audio.to_string()),
+            (
+                keys::AUDIO_KEEP_HOURS,
+                self.audio_keep_hours.clamp(1, 168).to_string(),
+            ),
             (keys::CALENDAR_ENABLED, self.calendar_enabled.to_string()),
             (keys::GMAIL_DRAFTS, self.gmail_drafts.to_string()),
             (keys::CHAT_MODEL, self.chat_model.clone()),
@@ -716,6 +732,8 @@ mod tests {
             inactivity_stop_minutes: 25,
             catch_up_minutes: 12,
             brief_minutes: 7,
+            keep_audio: true,
+            audio_keep_hours: 48,
             calendar_enabled: true,
             gmail_drafts: true,
             chat_model: "opus".into(),
@@ -767,6 +785,20 @@ mod tests {
         assert!(!Settings::load(&database).unwrap().mcp_allow_write);
         Settings::set(&database, "mcp_allow_write", "true").unwrap();
         assert!(Settings::load(&database).unwrap().mcp_allow_write);
+    }
+
+    #[test]
+    fn kept_audio_defaults_off_for_a_day_and_clamps_its_hours() {
+        let database = database();
+        let s = Settings::load(&database).unwrap();
+        assert!(!s.keep_audio);
+        assert_eq!(s.audio_keep_hours, 24);
+        Settings::set(&database, "audio_keep_hours", "500").unwrap();
+        assert_eq!(Settings::load(&database).unwrap().audio_keep_hours, 168);
+        Settings::set(&database, "audio_keep_hours", "0").unwrap();
+        assert_eq!(Settings::load(&database).unwrap().audio_keep_hours, 1);
+        Settings::set(&database, "keep_audio", "true").unwrap();
+        assert!(Settings::load(&database).unwrap().keep_audio);
     }
 
     #[test]

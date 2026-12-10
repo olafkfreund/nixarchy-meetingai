@@ -53,6 +53,8 @@ Item {
     property bool exportPromptAnswered: false
     signal notesUpdated(var meeting)
     signal notesTyped(var meeting)   // notes.typed.changed (#128)
+    signal retranscribeProgress(var meeting, int done, int total)   // retranscribe.progress (#131)
+    signal retranscribeDone(var meeting, string error, string notice)   // retranscribe.done (#131)
     signal recipesChanged()          // recipes.changed (#129)
     signal itemsChangedFor(var meeting)      // every items.updated, for the Library's selected meeting (#133)
     signal speakerRenamedFor(var meeting)    // every speakers.renamed (#133)
@@ -452,6 +454,8 @@ Item {
             if (ev.final === true && ev.status === "ready") root.notesReady(ev.meeting, ev.local);
             break;
         case "notes.typed.changed": root.notesTyped(ev.meeting); break;
+        case "retranscribe.progress": root.retranscribeProgress(ev.meeting, Number(ev.done || 0), Number(ev.total || 0)); break;
+        case "retranscribe.done": root.retranscribeDone(ev.meeting, String(ev.error || ""), String(ev.notice || "")); root.notesUpdated(ev.meeting); break;
         case "recipes.changed": root.recipesChanged(); break;
         case "brief.ready": root.briefReady(ev.start, String(ev.key || "")); break;
         case "notes.processing": root.notesProcessing(ev.meeting, ev.processing === true); break;

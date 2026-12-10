@@ -191,6 +191,8 @@
                 calendarEnabled = true;
                 gmailDrafts = false;
                 briefMinutes = 3;
+                keepAudio = false;
+                audioKeepHours = 24;
                 speechProvider = "parakeet-local";
                 speechModel = "parakeet-tdt-0.6b-v3";
                 speechLanguage = "en";

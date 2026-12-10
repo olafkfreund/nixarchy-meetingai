@@ -144,8 +144,9 @@ const MANAGED_SETTINGS: [&str; 13] = [
     "meeting_context",
 ];
 /// Settings the shell shows as numbers rather than strings.
-const NUMERIC_SETTINGS: [&str; 13] = [
+const NUMERIC_SETTINGS: [&str; 14] = [
     "inactivity_stop_minutes",
+    "audio_keep_hours",
     "catch_up_minutes",
     "brief_minutes",
     "capture_delay_seconds",
@@ -182,6 +183,18 @@ impl Options {
         })
     }
 }
+
+#[cfg(test)]
+type RecogniseHook = Arc<
+    dyn Fn(
+            Vec<f32>,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+const RETRANSCRIBING: &str = "This meeting is being transcribed again.";
 
 struct Entry {
     text: String,
@@ -549,6 +562,11 @@ struct Inner {
     pause_gen: u64,
     /// `record.tap` copy of the audio the transcriber receives.
     tap: Option<super::tap::Tap>,
+    /// This recording's kept audio (#131), while `keep_audio` is on and it is not local-only.
+    audio_writer: Option<super::audio_store::Writer>,
+    /// Meetings being transcribed again from kept audio (#131): resume, delete, audio.delete
+    /// and a second run refuse them.
+    retranscribing: std::collections::HashSet<String>,
     /// Last 30 s of microphone audio; time 0 is the start of the current recording.
     ring: MicRing,
     transcript: Vec<Entry>,
@@ -627,6 +645,8 @@ pub struct Daemon {
     db_path: PathBuf,
     vault: Vault,
     capture: bool,
+    /// Kept meeting audio (#131); None when its folder or key could not be opened.
+    audio: Option<Arc<super::audio_store::AudioStore>>,
     tx: broadcast::Sender<Value>,
     pub shutdown: Notify,
     /// Bumped by Cancel and a session reset: a `chat.send` still preparing (screenshot delay) drops out.
@@ -637,6 +657,9 @@ pub struct Daemon {
     remote_turns: Arc<AtomicUsize>,
     #[cfg(test)]
     auto_capture: Mutex<Option<AutoCapture>>,
+    /// Replaces the speech engine for re-transcription (tests only).
+    #[cfg(test)]
+    recognise_hook: Mutex<Option<RecogniseHook>>,
     #[cfg(test)]
     chat_capture: Mutex<Option<ChatCapture>>,
     #[cfg(test)]
@@ -1699,10 +1722,15 @@ impl Daemon {
             .flatten()
             .map(|p| p.id);
         let (tx, _) = broadcast::channel(1024);
+        let audio = super::audio_store::AudioStore::open(&options.vault_dir)
+            .map(Arc::new)
+            .map_err(|e| tracing::warn!(event = "audio_store_unavailable", error = %e))
+            .ok();
         Ok(Arc::new(Self {
             db_path: options.db_path,
             vault,
             capture: options.capture,
+            audio,
             tx,
             shutdown: Notify::new(),
             send_epoch: AtomicU64::new(0),
@@ -1711,6 +1739,8 @@ impl Daemon {
             remote_turns: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             auto_capture: Mutex::new(None),
+            #[cfg(test)]
+            recognise_hook: Mutex::new(None),
             #[cfg(test)]
             chat_capture: Mutex::new(None),
             #[cfg(test)]
@@ -1784,6 +1814,8 @@ impl Daemon {
                 speaker_offset: 0,
                 last_elapsed: 0.0,
                 tap: None,
+                audio_writer: None,
+                retranscribing: std::collections::HashSet::new(),
                 ring: MicRing::new(VOICE_RING_SECONDS, audio::SAMPLE_RATE),
                 transcript: Vec::new(),
                 cite: Vec::new(),
@@ -1876,6 +1908,7 @@ impl Daemon {
             "handoff_pending": g.handoff.as_ref().is_some_and(|h| (g.recording.is_some() || g.finishing_meeting.is_some()) && h.at.elapsed() < Duration::from_secs(120)),
             "since": g.recording.as_ref().map_or(0, |r| r.since_ms),
             "paused": Self::paused(g),
+            "audio_kept": g.audio_writer.is_some(),
             "cloud": self.cloud(g),
             "paused_ms": g.recording.as_ref().map_or(0, |r| r.paused.as_millis() as u64),
             "paused_at": g.recording.as_ref().and_then(|r| r.paused_at).map_or(0, |p| p.1),
@@ -4787,6 +4820,13 @@ impl Daemon {
             if self.enrolling.load(Ordering::Acquire) {
                 return Err("Wait for your voice sample to finish recording.".into());
             }
+            if !(new && g.resume_meeting.is_some())
+                && g.resume_meeting
+                    .as_ref()
+                    .is_some_and(|m| g.retranscribing.contains(m))
+            {
+                return Err(RETRANSCRIBING.into());
+            }
             if let Some(deleting) = &g.deleting_meeting
                 && !(new && g.resume_meeting.is_some())
                 && (g.resume_meeting.as_ref() == Some(deleting)
@@ -5117,6 +5157,7 @@ impl Daemon {
                         }
                     }
                     g.meeting_id = Some(id.clone());
+                    self.open_audio_writer(g, &id);
                     Self::adopt_call(g, false);
                     self.update_call_end(g);
                     let resumed = g.resume_meeting.as_deref() == Some(id.as_str());
@@ -5312,6 +5353,7 @@ impl Daemon {
                     SessionEvent::Audio(mut samples) => {
                         self.route_audio(&mut samples);
                         self.tap_audio(&samples);
+                        self.keep_audio(&samples);
                         let now = Instant::now();
                         {
                             let mut g = self.inner.lock();
@@ -5434,6 +5476,373 @@ impl Daemon {
         }
     }
 
+    /// `meetings.retranscribe`: check, reserve the meeting, and run recognition in a task that
+    /// reports `retranscribe.progress` and then `retranscribe.done` (#131).
+    fn retranscribe(self: &Arc<Self>, a: protocol::Retranscribe) -> Result<Value, String> {
+        let m = a.meeting;
+        let (config, total) = {
+            let mut g = self.inner.lock();
+            if g.recording.is_some() || g.finishing_meeting.is_some() {
+                return Err("Stop recording first.".into());
+            }
+            if g.retranscribing.contains(&m) {
+                return Err(RETRANSCRIBING.into());
+            }
+            if g.deleting_meeting.as_deref() == Some(m.as_str()) {
+                return Err("This meeting is being deleted.".into());
+            }
+            if g.artifacts.contains_key(&m) {
+                return Err("The meeting's notes are still processing. Try again shortly.".into());
+            }
+            let c = g.db.connection();
+            let record = meetings::get(c, &m)
+                .map_err(|e| e.to_string())?
+                .ok_or("This session no longer exists.")?;
+            if meetings::mode(c, &m) == MeetingMode::Interviewer
+                || candidates::for_meeting(c, &m)
+                    .map_err(|e| e.to_string())?
+                    .is_some()
+            {
+                return Err("Interviews cannot be transcribed again.".into());
+            }
+            let store = self
+                .audio
+                .as_ref()
+                .ok_or("No audio is kept for this meeting.")?;
+            if !store.has(&m) {
+                return Err("No audio is kept for this meeting.".into());
+            }
+            if !store.complete(&m) {
+                return Err("Audio was not kept for the whole meeting.".into());
+            }
+            // The meeting's own language, as when it was recorded.
+            let mut chosen = meeting_speech_settings(&g.settings, record.language.as_deref());
+            if let Some(engine) = a.engine.filter(|e| !e.trim().is_empty()) {
+                chosen.speech_provider = engine;
+            }
+            if let Some(language) = a.language {
+                chosen.speech_language = language;
+            }
+            let config = self.speech_config(&chosen, false);
+            // Tests have no installed model; their fake engine stands in.
+            #[cfg(test)]
+            let config = config.or_else(|| {
+                self.recognise_hook
+                    .lock()
+                    .is_some()
+                    .then(|| ProviderConfig::new("parakeet-local", "", ""))
+            });
+            let config = config.ok_or("That speech engine is not set up.")?;
+            let total = store.chunk_count(&m);
+            g.retranscribing.insert(m.clone());
+            (config, total)
+        };
+        let me = self.clone();
+        tokio::spawn(async move {
+            // Its own task, so a panic still frees the meeting.
+            let run = {
+                let (me, m) = (me.clone(), m.clone());
+                tokio::spawn(async move { me.retranscribe_run(&m, &config, total).await })
+            };
+            let outcome = run
+                .await
+                .unwrap_or_else(|_| Err("Transcribing again stopped unexpectedly.".into()));
+            me.inner.lock().retranscribing.remove(&m);
+            let reply = match outcome {
+                Ok(None) => json!({"meeting": m}),
+                Ok(Some(notice)) => json!({"meeting": m, "notice": notice}),
+                Err(error) => json!({"meeting": m, "error": error}),
+            };
+            me.emit("retranscribe.done", reply);
+        });
+        Ok(json!({"total": total}))
+    }
+
+    /// Recognise the kept audio, replace the lines, then regenerate the notes. Ok(Some) is a
+    /// notice that the lines were replaced but the notes were not.
+    async fn retranscribe_run(
+        self: &Arc<Self>,
+        m: &str,
+        config: &ProviderConfig,
+        total: usize,
+    ) -> Result<Option<String>, String> {
+        use crate::speech::stt::transcription::BatchChunks;
+        let store = self
+            .audio
+            .clone()
+            .ok_or("No audio is kept for this meeting.")?;
+        let rate = f64::from(crate::audio::SAMPLE_RATE);
+        let mut lines = Vec::new();
+        let mut splitter = BatchChunks::default();
+        // Where the splitter's time 0 is in the meeting, and how far it has been fed.
+        let (mut base, mut fed) = (0.0_f64, 0.0_f64);
+        let mut chunks = store.chunks(m).map_err(|e| e.to_string())?;
+        let mut done = 0;
+        loop {
+            let next = chunks.next().transpose().map_err(|e| e.to_string())?;
+            let pieces = match &next {
+                Some(chunk) => {
+                    let mut pieces = Vec::new();
+                    // A resume left a gap: close what is open and restart the clock there.
+                    if (chunk.offset - (base + fed)).abs() > 0.5 {
+                        pieces.extend(splitter.finish().into_iter().map(|p| (base, p)));
+                        splitter = BatchChunks::default();
+                        (base, fed) = (chunk.offset, 0.0);
+                    }
+                    let pcm: Vec<i16> = chunk
+                        .samples
+                        .iter()
+                        .map(|s| (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+                        .collect();
+                    fed += pcm.len() as f64 / 2.0 / rate;
+                    pieces.extend(splitter.push(&pcm).into_iter().map(|p| (base, p)));
+                    pieces
+                }
+                None => splitter.finish().into_iter().map(|p| (base, p)).collect(),
+            };
+            for (at, (channel, t0, t1, samples)) in pieces {
+                let text = self.recognise(config, samples).await?;
+                let text = text.trim();
+                if !text.is_empty() {
+                    lines.push(meetings::NewLine {
+                        who: if channel == 0 { "me" } else { "them" },
+                        text: text.to_owned(),
+                        start: at + t0,
+                        end: at + t1,
+                    });
+                }
+            }
+            if next.is_none() {
+                break;
+            }
+            done += 1;
+            self.emit(
+                "retranscribe.progress",
+                json!({"meeting": m, "done": done, "total": total}),
+            );
+        }
+        if lines.is_empty() {
+            return Err("No speech found".into());
+        }
+        lines.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let (job, language, open) = {
+            let mut g = self.inner.lock();
+            meetings::replace_lines(g.db.connection(), m, &lines)
+                .map_err(|e| format!("Could not replace the transcript: {e}"))?;
+            let open = g.resume_meeting.as_deref() == Some(m) && g.recording.is_none();
+            let job = self.register_notes(&mut g, m, NotesJobKind::Regenerate);
+            (job, g.settings.response_language.clone(), open)
+        };
+        self.emit("transcript.replaced", json!({"meeting": m}));
+        let notes_failed = "Transcribed again; the notes could not be regenerated";
+        let Some(job) = job else {
+            return Ok(Some(notes_failed.into()));
+        };
+        let written = self
+            .write_meeting_artifacts(job, false, false, &language)
+            .await;
+        if open {
+            // The session shows this meeting: load its new lines.
+            let _ = self.session_restore(m, false);
+        }
+        Ok((!written).then(|| notes_failed.to_owned()))
+    }
+
+    async fn recognise(
+        &self,
+        config: &ProviderConfig,
+        samples: Vec<f32>,
+    ) -> Result<String, String> {
+        #[cfg(test)]
+        {
+            let hook = self.recognise_hook.lock().clone();
+            if let Some(hook) = hook {
+                return hook(samples).await;
+            }
+        }
+        crate::speech::stt::transcription::transcribe_chunk(config, &samples, "")
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Start keeping this recording's audio (#131) when the setting is on and the meeting is
+    /// not local-only. Audio that will not cover the whole meeting is marked incomplete: a
+    /// meeting that already has lines but no audio, or a stretch recorded without keeping.
+    fn open_audio_writer(&self, g: &mut Inner, meeting: &str) {
+        if let Some(old) = g.audio_writer.take() {
+            self.finish_writer(old);
+        }
+        let Some(store) = &self.audio else {
+            return;
+        };
+        let kept = store.has(meeting);
+        if self.local_now(g) {
+            // Never kept for a local-only meeting, not even from before.
+            if kept {
+                self.delete_audio(meeting);
+            }
+            return;
+        }
+        if !g.settings.keep_audio {
+            if kept {
+                self.mark_incomplete(meeting);
+            }
+            return;
+        }
+        let earlier = meetings::has_lines(g.db.connection(), meeting).unwrap_or(true);
+        let opened = if earlier && !kept {
+            store.mark_incomplete(meeting)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| store.writer(meeting, g.meeting_offset));
+        match opened {
+            Ok(writer) => g.audio_writer = Some(writer),
+            Err(e) => tracing::warn!(event = "audio_keep_failed", error = %e),
+        }
+    }
+
+    fn keep_audio(&self, samples: &[f32]) {
+        let mut g = self.inner.lock();
+        if g.audio_writer.is_none() {
+            return;
+        }
+        // The transitions revoke at once; this is the second line.
+        if self.local_now(&g) {
+            if let Some(writer) = g.audio_writer.take() {
+                let meeting = writer.meeting().to_owned();
+                drop(writer);
+                self.delete_audio(&meeting);
+            }
+            return;
+        }
+        if let Some(writer) = g.audio_writer.as_mut()
+            && let Err(e) = writer.push(samples)
+        {
+            tracing::warn!(event = "audio_keep_failed", error = %e);
+            let meeting = writer.meeting().to_owned();
+            g.audio_writer = None;
+            self.mark_incomplete(&meeting);
+        }
+    }
+
+    /// Write the short last chunk after the recording drained.
+    fn finish_audio(&self, g: &mut Inner) {
+        if let Some(writer) = g.audio_writer.take() {
+            self.finish_writer(writer);
+        }
+    }
+
+    /// A last chunk that was not written leaves the audio short: mark it incomplete, so it
+    /// is never transcribed again in place of the whole meeting.
+    fn finish_writer(&self, writer: crate::daemon::audio_store::Writer) {
+        let meeting = writer.meeting().to_owned();
+        if let Err(e) = writer.finish() {
+            tracing::warn!(event = "audio_keep_failed", error = %e);
+            self.mark_incomplete(&meeting);
+        }
+    }
+
+    /// Marking failed too: delete the audio rather than keep it looking complete.
+    fn mark_incomplete(&self, meeting: &str) {
+        if let Some(store) = &self.audio
+            && store.mark_incomplete(meeting).is_err()
+        {
+            tracing::warn!(event = "audio_keep_failed", reason = "mark incomplete");
+            self.delete_audio(meeting);
+        }
+    }
+
+    /// Stop keeping `meeting`'s audio and delete what was kept. A failed delete is logged;
+    /// the sweep removes audio of meetings that no longer exist.
+    fn drop_audio(&self, g: &mut Inner, meeting: &str) {
+        if g.audio_writer
+            .as_ref()
+            .is_some_and(|w| w.meeting() == meeting)
+        {
+            g.audio_writer = None;
+        }
+        self.delete_audio(meeting);
+    }
+
+    fn delete_audio(&self, meeting: &str) {
+        if let Some(store) = &self.audio
+            && let Err(e) = store.delete(meeting)
+        {
+            tracing::warn!(event = "audio_delete_failed", error = %e);
+        }
+    }
+
+    /// `keep_audio` is off: stop keeping and delete every meeting's audio.
+    fn drop_all_audio(&self, g: &mut Inner) {
+        g.audio_writer = None;
+        if let Some(store) = &self.audio
+            && let Err(e) = store.delete_all()
+        {
+            tracing::warn!(event = "audio_delete_failed", error = %e);
+        }
+    }
+
+    /// Delete audio past its keep time, and audio of meetings that no longer exist (#131).
+    fn sweep_audio(&self) {
+        let Some(store) = &self.audio else {
+            return;
+        };
+        let g = self.inner.lock();
+        if !g.settings.keep_audio {
+            drop(g);
+            if let Err(e) = store.delete_all() {
+                tracing::warn!(event = "audio_delete_failed", error = %e);
+            }
+            return;
+        }
+        let live: std::collections::HashSet<String> = [
+            g.meeting_id.as_deref(),
+            g.finishing_meeting.as_deref(),
+            g.audio_writer.as_ref().map(|w| w.meeting()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+        let keep = Duration::from_secs(u64::from(g.settings.audio_keep_hours) * 3600);
+        let c = g.db.connection();
+        let swept = store.sweep(std::time::SystemTime::now(), keep, &live, |m| {
+            match meetings::ended_unix(c, m) {
+                Ok(None) => None,
+                Ok(Some(end)) => Some(
+                    end.and_then(|s| u64::try_from(s).ok())
+                        .map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s)),
+                ),
+                // Unreadable: keep it until the next sweep.
+                Err(_) => Some(Some(std::time::SystemTime::now())),
+            }
+        });
+        match swept {
+            Ok(gone) if !gone.is_empty() => {
+                tracing::info!(event = "audio_swept", meetings = gone.len());
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(event = "audio_delete_failed", error = %e),
+        }
+    }
+
+    /// At start-up and then every `every`: the kept-audio sweep. With `keep_audio` off (a Nix
+    /// setting forced it off, say), the first run deletes everything kept.
+    pub fn spawn_audio_sweep(self: &Arc<Self>, every: Duration) {
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(daemon) = me.upgrade() else {
+                    return;
+                };
+                daemon.sweep_audio();
+                drop(daemon);
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+
     fn tap_audio(&self, samples: &[f32]) {
         let mut g = self.inner.lock();
         // Local-only can begin mid-tap (interview start, candidate switch): close it at once.
@@ -5519,6 +5928,7 @@ impl Daemon {
             if let Some(tap) = g.tap.take() {
                 tap.finish();
             }
+            self.finish_audio(&mut g);
             if let Some(r) = &g.recording {
                 g.last_elapsed = g.meeting_offset + r.active().as_secs_f64();
             }
@@ -5898,7 +6308,7 @@ impl Daemon {
         export: bool,
         named: bool,
         fallback_language: &str,
-    ) {
+    ) -> bool {
         let meeting = job.meeting.as_str();
         let regenerate = job.kind == NotesJobKind::Regenerate;
         let _serial = self.notes.lock().await;
@@ -6002,6 +6412,7 @@ impl Daemon {
             },
         )
         .await;
+        let written = result.is_ok();
         if let Err(error) = result {
             self.meeting_error(
                 meeting,
@@ -6013,6 +6424,7 @@ impl Daemon {
         job.saved_status = saved_status;
         drop(_serial);
         drop(job);
+        written
     }
 
     // ----- owner voice ----------------------------------------------------
@@ -7262,6 +7674,9 @@ impl Daemon {
         if g.deleting_meeting.as_deref() == Some(id) {
             return Err("This meeting is already being deleted.".into());
         }
+        if g.retranscribing.contains(id) {
+            return Err(RETRANSCRIBING.into());
+        }
         if g.meeting_id.as_deref() == Some(id)
             || (g.recording.is_some()
                 && (g.resume_meeting.as_deref() == Some(id)
@@ -7284,6 +7699,7 @@ impl Daemon {
         }
         conversations::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         meetings::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
+        self.drop_audio(g, id);
         Ok(json!({}))
     }
 
@@ -7533,6 +7949,9 @@ impl Daemon {
             self.emit("notice", json!({"text": "Speech engine and language changes apply at the next recording start."}));
         }
         self.auto_stop_disallowed(g); // a mode change can take consent away
+        if !g.settings.keep_audio {
+            self.drop_all_audio(g);
+        }
         if g.settings.inactivity_stop_minutes == 0 {
             self.clear_inactivity(g, "off");
         }
@@ -8096,6 +8515,15 @@ impl Daemon {
         g.candidate = id;
         self.local_only.store(local, Ordering::Relaxed);
         if local {
+            // Nothing of a local-only meeting is kept: revoke now and delete what was kept.
+            let kept = [
+                g.audio_writer.as_ref().map(|w| w.meeting().to_owned()),
+                g.meeting_id.clone(),
+                g.finishing_meeting.clone(),
+            ];
+            for meeting in kept.into_iter().flatten() {
+                self.drop_audio(g, &meeting);
+            }
             self.autoshots_epoch.fetch_add(1, Ordering::AcqRel);
             let was_on = g.autoshots.as_ref().is_some_and(|a| !a.at_limit);
             g.autoshots = None;
@@ -8335,6 +8763,9 @@ impl Daemon {
     ) -> Result<Value, String> {
         let id = &candidate.id;
         candidates::delete_all(g.db.connection(), id).map_err(|e| e.to_string())?;
+        if let Some(meeting) = &candidate.meeting_id {
+            self.drop_audio(g, meeting);
+        }
         // The session may hold the interview's sources and chat (or its question bank in prompts).
         if g.candidate.as_deref() == Some(id)
             || (candidate.meeting_id.is_some() && g.resume_meeting == candidate.meeting_id)
@@ -8497,8 +8928,33 @@ impl Daemon {
             "edited": recap.as_ref().is_some_and(|r| r.edited_at.is_some()),
             "can_restore_generated": recap.as_ref().is_some_and(|r| r.edited_at.is_some() && r.generated.is_some()),
             "can_undo": recap.as_ref().is_some_and(|r| r.replaced_edit.is_some()),
+            "audio": self.audio_info(g, meeting),
             "error": recap.as_ref().filter(|r| r.status == "failed").map(|r| r.error.as_str())}),
         )
+    }
+
+    /// The Library's view of a meeting's kept audio (#131): whether it is kept, covers the whole
+    /// meeting, when it expires (Unix seconds; null while the meeting has no end), and whether
+    /// it is being transcribed again.
+    fn audio_info(&self, g: &Inner, meeting: &str) -> Value {
+        let Some(store) = self.audio.as_ref().filter(|s| s.has(meeting)) else {
+            return json!({"kept": false});
+        };
+        let hours = i64::from(g.settings.audio_keep_hours.clamp(1, 168));
+        let expires_at = meetings::ended_unix(g.db.connection(), meeting)
+            .ok()
+            .flatten()
+            .flatten()
+            .map(|end| end + hours * 3600);
+        // The engine "Transcribe again" would use, and whether the audio stays on this computer.
+        let id = resolve_speech(&g.settings).id;
+        let engine = SttProvider::by_id(&id).map_or(id.clone(), |p| p.name.to_owned());
+        let local = self
+            .speech_config(&g.settings, false)
+            .is_some_and(|c| stays_local(&c));
+        json!({"kept": true, "complete": store.complete(meeting), "expires_at": expires_at,
+            "retranscribing": g.retranscribing.contains(meeting),
+            "engine": engine, "engine_local": local})
     }
 
     fn bookmark_set(&self, args: protocol::BookmarkSet) -> Result<Value, String> {
@@ -9457,8 +9913,10 @@ impl Daemon {
                 self.elig_gen.fetch_add(1, Ordering::AcqRel);
                 let row = candidates::get(c, &a.id).map_err(|e| e.to_string())?;
                 if a.on
-                    && let Some(meeting) = row.as_ref().and_then(|r| r.meeting_id.as_deref())
+                    && let Some(meeting) = row.as_ref().and_then(|r| r.meeting_id.clone())
                 {
+                    self.drop_audio(&mut g, &meeting);
+                    let meeting = meeting.as_str();
                     if let Some(NotesArtifact {
                         local: known @ Some(_),
                         ..
@@ -9711,6 +10169,23 @@ impl Daemon {
                     "Notes can be edited once the meeting's notes are ready.",
                 )
             }
+            "audio.delete" => {
+                let a = parse::<protocol::AudioDelete>(args)?;
+                let mut g = self.inner.lock();
+                if g.retranscribing.contains(&a.meeting) {
+                    return Err(RETRANSCRIBING.into());
+                }
+                let live = g
+                    .audio_writer
+                    .as_ref()
+                    .is_some_and(|w| w.meeting() == a.meeting);
+                self.drop_audio(&mut g, &a.meeting);
+                if live {
+                    self.emit_state(&g);
+                }
+                Ok(json!({}))
+            }
+            "meetings.retranscribe" => self.retranscribe(parse(args)?),
             "notes.restore" => {
                 let a = parse::<protocol::NotesRestore>(args)?;
                 let to = match a.to.as_str() {
@@ -9746,6 +10221,9 @@ impl Daemon {
                     }
                     if g.deleting_meeting.as_deref() == Some(meeting.as_str()) {
                         return Err("This meeting is being deleted.".into());
+                    }
+                    if g.retranscribing.contains(&meeting) {
+                        return Err(RETRANSCRIBING.into());
                     }
                     if g.recording.is_some()
                         && (g.meeting_id.as_deref() == Some(&meeting)
@@ -15079,6 +15557,627 @@ cat "$0.json"
             normalize("  Infra\u{ad}\n structure   ROCKS "),
             "infrastructure rocks"
         );
+    }
+
+    // ----- kept audio (#131) ---------------------------------------------
+
+    /// One second of interleaved stereo audio at a constant level.
+    fn second_of(level: f32) -> Vec<f32> {
+        vec![level; crate::audio::SAMPLE_RATE as usize * 2]
+    }
+
+    fn kept_chunks(d: &Daemon, m: &str) -> Vec<super::super::audio_store::Chunk> {
+        let store = d.audio.as_ref().unwrap();
+        store
+            .chunks(m)
+            .map(|it| it.collect::<std::io::Result<Vec<_>>>().unwrap())
+            .unwrap_or_default()
+    }
+
+    async fn stop_and_settle(d: &Arc<Daemon>) {
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        // 30 s: a stop takes about 3 s unloaded, much longer under a busy CI host.
+        for _ in 0..1200 {
+            let settled = {
+                let g = d.inner.lock();
+                g.recording.is_none() && g.finishing_meeting.is_none() && g.artifacts.is_empty()
+            };
+            if settled {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the recording did not settle");
+    }
+
+    async fn keeping(d: &Arc<Daemon>, on: bool) {
+        d.handle(
+            "settings.set",
+            json!({"key": "keep_audio", "value": on}),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    fn put_audio(d: &Daemon, m: &str) {
+        let store = d.audio.as_ref().unwrap();
+        let mut writer = store.writer(m, 0.0).unwrap();
+        writer.push(&second_of(0.25)).unwrap();
+        writer.finish().unwrap();
+        assert!(store.has(m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keep_audio_writes_minute_chunks_and_the_short_last_one_after_the_drain() {
+        let d = daemon();
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["audio_kept"], true, "{state}");
+        for _ in 0..61 {
+            d.keep_audio(&second_of(0.25));
+        }
+        assert_eq!(
+            kept_chunks(&d, &m).len(),
+            1,
+            "the first minute is written as it fills"
+        );
+        stop_and_settle(&d).await;
+        let chunks = kept_chunks(&d, &m);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].offset, 0.0);
+        assert_eq!(chunks[1].offset, 60.0);
+        assert_eq!(
+            chunks[1].samples.len(),
+            crate::audio::SAMPLE_RATE as usize * 2
+        );
+        assert!((chunks[1].samples[0] - 0.25).abs() < 1e-3);
+        assert!(d.audio.as_ref().unwrap().complete(&m));
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["audio_kept"], false, "{state}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_kept_with_the_setting_off_or_for_a_local_only_session() {
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let off = d.inner.lock().meeting_id.clone().unwrap();
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        assert!(!d.audio.as_ref().unwrap().has(&off));
+
+        // A local-only session (recording one needs a loopback engine, so open the writer as
+        // record.start does).
+        keeping(&d, true).await;
+        let local = short_meeting(&d).await;
+        d.local_only.store(true, Ordering::Relaxed);
+        {
+            let mut g = d.inner.lock();
+            d.open_audio_writer(&mut g, &local);
+            assert!(g.audio_writer.is_none());
+        }
+        assert!(!d.audio.as_ref().unwrap().has(&local));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_only_or_keeping_off_mid_recording_deletes_at_once_and_a_restart_keeps_nothing() {
+        let d = daemon();
+        // Local-only turning on: the session switches to a local-only candidate.
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        for _ in 0..61 {
+            d.keep_audio(&second_of(0.25));
+        }
+        assert!(d.audio.as_ref().unwrap().has(&m));
+        let candidate = {
+            let g = d.inner.lock();
+            let c = candidates::create(g.db.connection(), "Candidate A").unwrap();
+            candidates::set_local_only(g.db.connection(), &c.id, true).unwrap();
+            c.id
+        };
+        {
+            let mut g = d.inner.lock();
+            d.set_candidate(&mut g, Some(candidate));
+            // No further frame: the transition itself revoked and deleted.
+            assert!(g.audio_writer.is_none());
+        }
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+        stop_and_settle(&d).await;
+        {
+            // A restart while local-only keeps nothing (opened as record.start does).
+            let mut g = d.inner.lock();
+            d.open_audio_writer(&mut g, &m);
+            assert!(g.audio_writer.is_none(), "a resume keeps nothing");
+        }
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+
+        // Keeping turned off.
+        let d = daemon();
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        for _ in 0..61 {
+            d.keep_audio(&second_of(0.25));
+        }
+        let other = {
+            let g = d.inner.lock();
+            meetings::start(
+                g.db.connection(),
+                "Other",
+                "",
+                "en",
+                None,
+                Default::default(),
+            )
+            .unwrap()
+        };
+        put_audio(&d, &other);
+        keeping(&d, false).await;
+        assert!(d.inner.lock().audio_writer.is_none());
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+        assert!(!d.audio.as_ref().unwrap().has(&other));
+        stop_and_settle(&d).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_appends_and_a_stretch_without_keeping_marks_the_audio_incomplete() {
+        let d = daemon();
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert_eq!(d.inner.lock().meeting_id.as_deref(), Some(m.as_str()));
+        d.keep_audio(&second_of(0.5));
+        stop_and_settle(&d).await;
+        let chunks = kept_chunks(&d, &m);
+        assert_eq!(chunks.len(), 2, "the resume appends");
+        assert!(d.audio.as_ref().unwrap().complete(&m));
+
+        // A meeting recorded while keeping was off has lines and no audio: once kept, its
+        // audio does not cover the whole meeting. (Turning keeping off deletes all kept audio,
+        // so this is how a stretch without keeping shows.)
+        let d = daemon();
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        {
+            let g = d.inner.lock();
+            meetings::add_line(g.db.connection(), &m, "mic", None, "earlier", 0.0, 1.0).unwrap();
+        }
+        stop_and_settle(&d).await;
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        assert_eq!(d.inner.lock().meeting_id.as_deref(), Some(m.as_str()));
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        assert!(d.audio.as_ref().unwrap().has(&m));
+        assert!(!d.audio.as_ref().unwrap().complete(&m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_meeting_delete_path_deletes_its_audio() {
+        let d = daemon();
+        let has = |d: &Daemon, m: &str| d.audio.as_ref().unwrap().has(m);
+
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        d.handle("session.delete", json!({"id": m}), None)
+            .await
+            .unwrap();
+        assert!(!has(&d, &m), "session.delete");
+
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        d.handle("session.discard", json!({"id": m}), None)
+            .await
+            .unwrap();
+        assert!(!has(&d, &m), "session.discard");
+
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        let candidate = {
+            let g = d.inner.lock();
+            let c = candidates::create(g.db.connection(), "Candidate B").unwrap();
+            candidates::link_meeting(g.db.connection(), &c.id, &m).unwrap();
+            c.id
+        };
+        d.handle("candidates.delete", json!({"id": candidate}), None)
+            .await
+            .unwrap();
+        assert!(!has(&d, &m), "candidates.delete");
+
+        // The export-confirmation path.
+        let root = d.db_path.parent().unwrap().join("exports");
+        d.handle(
+            "settings.set",
+            json!({"key": "export_folder", "value": root}),
+            None,
+        )
+        .await
+        .unwrap();
+        let m = short_meeting(&d).await;
+        d.handle("meetings.export", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        put_audio(&d, &m);
+        let preview = d
+            .handle("session.delete.preview", json!({"id": m}), None)
+            .await
+            .unwrap();
+        let token = preview["token"].as_str().unwrap().to_owned();
+        d.handle("session.delete", json!({"id": m, "token": token}), None)
+            .await
+            .unwrap();
+        assert!(!has(&d, &m), "export-confirmed delete");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audio_delete_works_during_the_recording_and_is_owner_only() {
+        let d = daemon();
+        keeping(&d, true).await;
+        d.handle("record.start", json!({}), None).await.unwrap();
+        let m = d.inner.lock().meeting_id.clone().unwrap();
+        for _ in 0..61 {
+            d.keep_audio(&second_of(0.25));
+        }
+        for origin in ["agent", "mcp"] {
+            let err = d
+                .handle("audio.delete", json!({"meeting": m}), Some(origin))
+                .await
+                .unwrap_err();
+            assert_eq!(err, "not allowed for agents", "{origin}");
+        }
+        assert!(d.audio.as_ref().unwrap().has(&m));
+        d.handle("audio.delete", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+        let state = d.handle("state.get", json!({}), None).await.unwrap();
+        assert_eq!(state["audio_kept"], false, "{state}");
+        d.keep_audio(&second_of(0.25));
+        stop_and_settle(&d).await;
+        assert!(
+            !d.audio.as_ref().unwrap().has(&m),
+            "nothing after the delete"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_runs_at_start_deleting_expired_and_forced_off_audio() {
+        let d = daemon();
+        keeping(&d, true).await;
+        let old = short_meeting(&d).await;
+        let recent = short_meeting(&d).await;
+        put_audio(&d, &old);
+        put_audio(&d, &recent);
+        d.inner
+            .lock()
+            .db
+            .connection()
+            .execute(
+                "UPDATE meetings SET ended_at='2000-01-01 00:00:00' WHERE id=?1",
+                [&old],
+            )
+            .unwrap();
+        d.spawn_audio_sweep(Duration::from_secs(3600));
+        for _ in 0..200 {
+            if !d.audio.as_ref().unwrap().has(&old) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !d.audio.as_ref().unwrap().has(&old),
+            "expired audio survived the start"
+        );
+        assert!(d.audio.as_ref().unwrap().has(&recent));
+
+        // A Nix setting forcing keeping off: everything goes at start.
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        assert!(!d.inner.lock().settings.keep_audio);
+        d.spawn_audio_sweep(Duration::from_secs(3600));
+        for _ in 0..200 {
+            if !d.audio.as_ref().unwrap().has(&m) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+    }
+
+    /// Interleaved stereo of `seconds`, silent except each (channel, from, to, level) span.
+    fn stereo(seconds: f64, spans: &[(usize, f64, f64, f32)]) -> Vec<f32> {
+        let rate = f64::from(crate::audio::SAMPLE_RATE);
+        let frames = (seconds * rate) as usize;
+        let mut out = vec![0.0_f32; frames * 2];
+        for &(channel, from, to, level) in spans {
+            for frame in (from * rate) as usize..((to * rate) as usize).min(frames) {
+                out[frame * 2 + channel] = level;
+            }
+        }
+        out
+    }
+
+    /// A finished meeting with an edited line and a bookmark late in it, and kept audio from
+    /// two recording sessions: me at 1–3 s and them at 2–4 s (overlapping), them at 70–72 s.
+    async fn retake_meeting(d: &Arc<Daemon>) -> (String, String) {
+        let m = short_meeting(d).await;
+        let (edited, late) = {
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let edited = meetings::add_line(c, &m, "me", None, "old words", 1.0, 2.0).unwrap();
+            meetings::edit_line(c, &edited, "old words, fixed").unwrap();
+            let late = meetings::add_line(c, &m, "them", None, "old late", 71.0, 72.0).unwrap();
+            meetings::set_bookmark(c, &late, true).unwrap();
+            (edited, late)
+        };
+        let store = d.audio.as_ref().unwrap();
+        let mut first = store.writer(&m, 0.0).unwrap();
+        first
+            .push(&stereo(6.0, &[(0, 1.0, 3.0, 0.3), (1, 2.0, 4.0, 0.5)]))
+            .unwrap();
+        first.finish().unwrap();
+        let mut second = store.writer(&m, 65.0).unwrap();
+        second.push(&stereo(10.0, &[(1, 5.0, 7.0, 0.5)])).unwrap();
+        second.finish().unwrap();
+        let _ = edited;
+        (m, late)
+    }
+
+    /// The fake engine: the microphone's level says "hello from me", the call's "remote voice".
+    fn fake_engine(d: &Daemon) {
+        *d.recognise_hook.lock() = Some(Arc::new(|samples: Vec<f32>| {
+            Box::pin(async move {
+                let peak = samples.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+                Ok(if peak < 0.4 {
+                    "hello from me"
+                } else {
+                    "remote voice"
+                }
+                .to_owned())
+            })
+        }));
+    }
+
+    /// The progress events and the final `retranscribe.done`.
+    async fn retranscribed(events: &mut broadcast::Receiver<Value>) -> (Vec<Value>, Value, bool) {
+        let mut progress = Vec::new();
+        let mut items = false;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                match ev["event"].as_str() {
+                    Some("retranscribe.progress") => progress.push(ev),
+                    Some("items.updated") => items = true,
+                    Some("retranscribe.done") => return (progress, ev, items),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("no retranscribe.done within 30 s")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_replaces_lines_with_real_times_moves_bookmarks_and_regenerates() {
+        let d = daemon();
+        let (m, _late) = retake_meeting(&d).await;
+        fake_engine(&d);
+        let request = image_test_provider(&d, "remote voice").await;
+        let mut events = d.subscribe();
+        let reply = d
+            .handle("meetings.retranscribe", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        assert_eq!(reply["total"], 2);
+        let (progress, done, items) = retranscribed(&mut events).await;
+        assert!(
+            done.get("error").is_none() && done.get("notice").is_none(),
+            "{done}"
+        );
+        let steps: Vec<(i64, i64)> = progress
+            .iter()
+            .map(|p| (p["done"].as_i64().unwrap(), p["total"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(steps, [(1, 2), (2, 2)]);
+        let lines = meetings::lines(d.inner.lock().db.connection(), &m).unwrap();
+        let got: Vec<(&str, &str, i64)> = lines
+            .iter()
+            .map(|l| (l.who.as_str(), l.text.as_str(), l.start_time.round() as i64))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("me", "hello from me", 1),
+                ("them", "remote voice", 2),
+                ("them", "remote voice", 70),
+            ],
+            "real times and channels, overlapping speech kept"
+        );
+        assert!(lines.iter().all(|l| !l.edited), "edits are cleared");
+        let marks = meetings::bookmarks(d.inner.lock().db.connection(), &m).unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(
+            marks[0].start_time.round() as i64,
+            70,
+            "moved to the nearest line"
+        );
+        let sent = sent_request(request).await;
+        assert!(
+            sent.contains("remote voice"),
+            "notes come from the new lines"
+        );
+        assert!(items, "items were regenerated too");
+        assert!(!d.inner.lock().retranscribing.contains(&m));
+        let notes = d
+            .handle("notes.get", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        assert_eq!(notes["audio"]["kept"], true, "{notes}");
+        assert_eq!(notes["audio"]["complete"], true);
+        assert!(notes["audio"]["expires_at"].as_i64().is_some());
+        d.handle("audio.delete", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        let notes = d
+            .handle("notes.get", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        assert_eq!(notes["audio"], json!({"kept": false}));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_engine_or_no_speech_changes_nothing() {
+        let d = daemon();
+        let (m, late) = retake_meeting(&d).await;
+        let before = line_texts(&d, &m);
+        for (reply, want) in [
+            (Err("engine down".to_owned()), "engine down"),
+            (Ok(String::new()), "No speech found"),
+        ] {
+            *d.recognise_hook.lock() = Some(Arc::new(move |_| {
+                let reply = reply.clone();
+                Box::pin(async move { reply })
+            }));
+            let mut events = d.subscribe();
+            d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+                .await
+                .unwrap();
+            let (_, done, _) = retranscribed(&mut events).await;
+            assert_eq!(done["error"], want, "{done}");
+            assert_eq!(line_texts(&d, &m), before);
+            let marks = meetings::bookmarks(d.inner.lock().db.connection(), &m).unwrap();
+            assert_eq!(marks[0].id, late);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_notes_failure_keeps_the_new_lines_and_says_so() {
+        let d = daemon();
+        let (m, _) = retake_meeting(&d).await;
+        fake_engine(&d);
+        // The notes provider cannot be reached: the notes cannot be written.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/test", closed.local_addr().unwrap());
+        drop(closed);
+        let id = local_custom(&d, "openai", &url).await;
+        d.inner.lock().settings.chat_provider = id;
+        let mut events = d.subscribe();
+        d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        let (_, done, _) = retranscribed(&mut events).await;
+        assert_eq!(
+            done["notice"], "Transcribed again; the notes could not be regenerated",
+            "{done}"
+        );
+        assert_eq!(line_texts(&d, &m)[0], "hello from me");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn while_it_runs_resume_delete_audio_delete_and_a_second_run_are_refused() {
+        let d = daemon();
+        let (m, _) = retake_meeting(&d).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let held = Arc::clone(&gate);
+        *d.recognise_hook.lock() = Some(Arc::new(move |_| {
+            let held = Arc::clone(&held);
+            Box::pin(async move {
+                held.acquire().await.unwrap().forget();
+                Ok("words".to_owned())
+            })
+        }));
+        let mut events = d.subscribe();
+        d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        d.handle("session.restore", json!({"id": m}), None)
+            .await
+            .unwrap_or_default();
+        for (cmd, args) in [
+            ("meetings.retranscribe", json!({"meeting": m})),
+            ("audio.delete", json!({"meeting": m})),
+            ("session.delete", json!({"id": m})),
+            ("notes.regenerate", json!({"meeting": m})),
+        ] {
+            let err = d.handle(cmd, args, None).await.unwrap_err();
+            assert_eq!(err, RETRANSCRIBING, "{cmd}");
+        }
+        assert_eq!(
+            d.inner.lock().resume_meeting.as_deref(),
+            Some(m.as_str()),
+            "the restore set up a resume"
+        );
+        let err = d.handle("record.start", json!({}), None).await.unwrap_err();
+        assert_eq!(err, RETRANSCRIBING, "resume");
+        gate.add_permits(100);
+        let (_, done, _) = retranscribed(&mut events).await;
+        assert!(done.get("error").is_none(), "{done}");
+        d.handle("audio.delete", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_refusals() {
+        let d = daemon();
+        fake_engine(&d);
+        let (m, _) = retake_meeting(&d).await;
+        let refused = |d: Arc<Daemon>, m: String, origin: Option<&'static str>| async move {
+            d.handle("meetings.retranscribe", json!({"meeting": m}), origin)
+                .await
+                .unwrap_err()
+        };
+        for origin in ["agent", "mcp"] {
+            assert_eq!(
+                refused(d.clone(), m.clone(), Some(origin)).await,
+                "not allowed for agents"
+            );
+        }
+        // No audio.
+        let bare = short_meeting(&d).await;
+        assert_eq!(
+            refused(d.clone(), bare.clone(), None).await,
+            "No audio is kept for this meeting."
+        );
+        // Audio that misses a stretch of the meeting.
+        put_audio(&d, &bare);
+        d.audio.as_ref().unwrap().mark_incomplete(&bare).unwrap();
+        assert_eq!(
+            refused(d.clone(), bare, None).await,
+            "Audio was not kept for the whole meeting."
+        );
+        // An interview.
+        let interview = short_meeting(&d).await;
+        put_audio(&d, &interview);
+        {
+            let g = d.inner.lock();
+            let c = candidates::create(g.db.connection(), "Candidate C").unwrap();
+            candidates::link_meeting(g.db.connection(), &c.id, &interview).unwrap();
+        }
+        assert_eq!(
+            refused(d.clone(), interview, None).await,
+            "Interviews cannot be transcribed again."
+        );
+        // While recording.
+        d.handle("record.start", json!({"new": true}), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(d.clone(), m.clone(), None).await,
+            "Stop recording first."
+        );
+        stop_and_settle(&d).await;
     }
 
     #[tokio::test]

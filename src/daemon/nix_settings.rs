@@ -54,6 +54,7 @@ fn valid(key: &str, value: &str) -> bool {
             "smart_follow_ups"
             | "auto_record_on_call"
             | "calendar_enabled"
+            | "keep_audio"
             | "gmail_drafts"
             | "reduce_motion"
             | "echo_gate"
@@ -68,6 +69,7 @@ fn valid(key: &str, value: &str) -> bool {
             "inactivity_stop_minutes" => value.parse::<u32>().is_ok_and(|n| n <= 240),
             "catch_up_minutes" => value.parse::<u32>().is_ok_and(|n| (1..=60).contains(&n)),
             "brief_minutes" => value.parse::<u32>().is_ok_and(|n| n <= 10),
+            "audio_keep_hours" => value.parse::<u32>().is_ok_and(|n| (1..=168).contains(&n)),
             "text_scale" => value.parse::<u32>().is_ok_and(|n| (80..=160).contains(&n)),
             "capture_exclude_apps" => value.chars().count() <= 500,
             _ => true,
@@ -186,6 +188,14 @@ mod tests {
         assert!(valid("mcp_allow_write", "true"));
         assert!(valid("mcp_allow_write", "false"));
         assert!(!valid("mcp_allow_write", "yes"));
+    }
+
+    #[test]
+    fn kept_audio_settings_are_checked() {
+        assert!(valid("keep_audio", "false"));
+        assert!(!valid("keep_audio", "yes"));
+        assert!(valid("audio_keep_hours", "1") && valid("audio_keep_hours", "168"));
+        assert!(!valid("audio_keep_hours", "0") && !valid("audio_keep_hours", "169"));
     }
 
     #[test]

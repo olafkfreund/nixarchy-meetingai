@@ -493,6 +493,46 @@ ShellRoot {
                 root.press(root.find(card, "undoNotes"));
             } else if (root.phase === 60) {
                 root.out.undoRestored = root.visibleText(card, "Owner fix") !== "" && !!root.find(card, "notesEditedMark");
+                // #131: kept audio, by an online engine.
+                if (c) c.send("test.audio", { meeting: "3", audio: { kept: true, complete: true, engine: "Deepgram", engine_local: false, expires_at: 1900000000 } });
+            } else if (root.phase === 62) {
+                root.out.retranscribeShown = !!root.find(card, "retranscribe") && !!root.find(card, "deleteAudio");
+                root.press(root.find(card, "retranscribe"));
+                root.out.retranscribeWarns = !!root.find(card, "confirmOk") && root.visibleText(card, "The audio is sent to Deepgram.") !== "" && root.visibleText(card, "transcript edits are lost") !== "";
+                root.press(root.find(card, "confirmOk"));
+            } else if (root.phase === 64) {
+                root.out.progressShown = root.visibleText(card, "Transcribing again: 1 of 2 minutes") !== "";
+                if (c) c.send("test.retranscribe_done", { meeting: "3" });
+            } else if (root.phase === 66) {
+                root.out.doneShown = root.visibleText(card, "the notes could not be regenerated") !== "";
+                root.press(root.find(card, "deleteAudio"));
+                root.out.deleteAudioAsks = !!root.find(card, "confirmOk");
+                root.press(root.find(card, "confirmOk"));
+            } else if (root.phase === 68) {
+                root.out.audioDeleted = !root.find(card, "deleteAudio") && !root.find(card, "retranscribe");
+                if (c) c.send("test.audio", { meeting: "3", audio: { kept: true, complete: false } });
+            } else if (root.phase === 70) {
+                root.out.incompleteNote = root.visibleText(card, "Audio was not kept for the whole meeting") !== "" && !root.find(card, "retranscribe") && !!root.find(card, "deleteAudio");
+                if (c) c.send("test.audio_chip", { on: true });
+            } else if (root.phase === 72) {
+                root.out.audioChip = !!root.find(card, "audioKept");
+                if (c) c.send("test.audio_chip", { on: false });
+                if (c) c.setSetting("keep_audio", true);
+                overlay.showLibrary("settings");
+            } else if (root.phase === 74) {
+                var keep = root.find(card, "keepAudioToggle");
+                root.out.keepAudioOn = !!keep && keep.checked === true;
+                if (keep) keep.toggled();   // turning it off asks: it deletes all kept audio
+                root.out.keepOffAsks = !!root.find(card, "confirmOk") && root.visibleText(card, "delete all audio kept so far") !== "";
+                root.press(root.find(card, "confirmCancel"));
+            } else if (root.phase === 76) {
+                var keep2 = root.find(card, "keepAudioToggle");
+                root.out.cancelKeepsOn = !!keep2 && keep2.checked === true;
+                if (keep2) keep2.toggled();
+                root.press(root.find(card, "confirmOk"));
+            } else if (root.phase === 78) {
+                var keep3 = root.find(card, "keepAudioToggle");
+                root.out.confirmTurnsOff = !!keep3 && keep3.checked === false;
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }
