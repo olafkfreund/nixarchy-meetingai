@@ -387,7 +387,10 @@ no merge back.
 
 ## Deviations
 
-None yet.
+- Step 3: the `calendar raw` answers come from a new test-only `raw_gog` script, not from `fake_gog`, because `fake_gog` records every call for the Gmail-draft tests.
+- Step 3: `a_call_across_two_events_finishes_into_two_meetings` checks the lines, name and attendees of each part and that Finalize is registered for the new part. It does not check the stub provider's requests. `no_duplicate_items_after_a_split` checks the new part's `items_kept_through` and that the chunks are dropped, which is what stops a second extraction.
+- Step 3: `split: true` is in the `notes.get` payload, which the Library detail view reads. There is no separate Library meeting payload.
+- Step 3: an extra test, `split_without_gog_names_the_part_by_time`, covers the "Session · HH:MM" fallback.
 
 ## Evidence
 
@@ -397,6 +400,11 @@ None yet.
 - 2: src/db/repos/meetings.rs, src/db/mod.rs
 - 2: `timeout 1800 nix develop -c cargo test --lib split_at` → 6 passed (each table by time, items_kept_through per part, re-based times and ends, three parts, rollback, pending cleared and parts marked); `cargo test --lib meetings` → 50 passed; clippy clean
 - 2 red: `cargo test --lib split_at_sets_items_kept_through` with the per-part items_kept_through neutralised → failed (left: 0, right: 1)
+
+- 3: src/daemon/session.rs
+- 3: `timeout 1800 nix develop -c cargo test --lib -- split boundary keep_together` → 20 passed (11 new daemon tests, 6 db, 1 calendar, 2 unrelated name matches); clippy clean
+- 3 red: `cargo test --lib mark_boundary_holds` with `kept` removed from `mark_boundary` → failed ("kept")
+- 3 red: `cargo test --lib resuming_a_split` with the final `split_at=NULL` clear removed → failed (left: 3, right: 2)
 
 ## Review triage
 
