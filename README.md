@@ -1187,6 +1187,27 @@ null
 
 
 
+## programs\.nixarchy-meetingai\.settings\.captureExcludeApps
+
+
+
+Apps whose audio is left out of system capture, comma-separated (default: Nixi, the voice assistant); empty records all\.
+
+
+
+*Type:*
+null or string
+
+
+
+*Default:*
+
+```nix
+null
+```
+
+
+
 ## programs\.nixarchy-meetingai\.settings\.catchUpMinutes
 
 
@@ -1765,6 +1786,11 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
 
 - Audio is transcribed locally and not stored; transcripts, notes and keys are
   kept in an encrypted database in your data directory.
+- **Apps left out of system audio.** The apps in "Leave out these apps' audio"
+  (default `Nixi`, the voice assistant; `settings.captureExcludeApps`) are not
+  recorded as the other side: system audio then records each other app's
+  stream separately. If that cannot work, all system audio is recorded and a
+  notice says so. Clear the setting to record the whole output as before.
 - Text goes to a cloud provider only when you choose one; local-only
   interviews never do.
 - Agents read only, unless you turn on "Let AI agents change items and speaker

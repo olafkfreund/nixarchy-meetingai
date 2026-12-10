@@ -198,6 +198,7 @@
                 reduceMotion = true;
                 mcpAllowRecord = false;
                 mcpAllowWrite = false;
+                captureExcludeApps = "Nixi";
               };
             };
           };
