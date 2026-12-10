@@ -233,6 +233,8 @@ pub struct Settings {
     pub keep_audio: bool,
     /// Hours kept audio lives after its meeting, 1 to 168.
     pub audio_keep_hours: u32,
+    /// Give local Parakeet the meeting's glossary as hotwords (#168); off by default.
+    pub parakeet_hotwords: bool,
     /// Name sessions from the calendar (read-only, through `gog`).
     pub calendar_enabled: bool,
     /// Offer to save a follow-up email recipe answer as a Gmail draft through `gog` (#154).
@@ -300,6 +302,7 @@ impl Default for Settings {
             brief_minutes: 5,
             keep_audio: false,
             audio_keep_hours: 24,
+            parakeet_hotwords: false,
             calendar_enabled: false,
             gmail_drafts: false,
             chat_model: "sonnet".into(),
@@ -337,6 +340,7 @@ mod keys {
     pub const BRIEF_MINUTES: &str = "brief_minutes";
     pub const KEEP_AUDIO: &str = "keep_audio";
     pub const AUDIO_KEEP_HOURS: &str = "audio_keep_hours";
+    pub const PARAKEET_HOTWORDS: &str = "parakeet_hotwords";
     pub const CALENDAR_ENABLED: &str = "calendar_enabled";
     pub const GMAIL_DRAFTS: &str = "gmail_drafts";
     pub const CHAT_MODEL: &str = "chat_model";
@@ -461,6 +465,7 @@ impl Settings {
                 .clamp(1, 60),
             brief_minutes: number(keys::BRIEF_MINUTES, defaults.brief_minutes).min(10),
             keep_audio: flag(keys::KEEP_AUDIO, defaults.keep_audio),
+            parakeet_hotwords: flag(keys::PARAKEET_HOTWORDS, defaults.parakeet_hotwords),
             audio_keep_hours: number(keys::AUDIO_KEEP_HOURS, defaults.audio_keep_hours)
                 .clamp(1, 168),
             calendar_enabled: flag(keys::CALENDAR_ENABLED, defaults.calendar_enabled),
@@ -489,7 +494,7 @@ impl Settings {
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 52] {
+    fn pairs(&self) -> [(&'static str, String); 53] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -554,6 +559,7 @@ impl Settings {
             ),
             (keys::BRIEF_MINUTES, self.brief_minutes.min(10).to_string()),
             (keys::KEEP_AUDIO, self.keep_audio.to_string()),
+            (keys::PARAKEET_HOTWORDS, self.parakeet_hotwords.to_string()),
             (
                 keys::AUDIO_KEEP_HOURS,
                 self.audio_keep_hours.clamp(1, 168).to_string(),
@@ -734,6 +740,7 @@ mod tests {
             brief_minutes: 7,
             keep_audio: true,
             audio_keep_hours: 48,
+            parakeet_hotwords: true,
             calendar_enabled: true,
             gmail_drafts: true,
             chat_model: "opus".into(),
@@ -799,6 +806,14 @@ mod tests {
         assert_eq!(Settings::load(&database).unwrap().audio_keep_hours, 1);
         Settings::set(&database, "keep_audio", "true").unwrap();
         assert!(Settings::load(&database).unwrap().keep_audio);
+    }
+
+    #[test]
+    fn parakeet_hotwords_default_off_and_round_trip() {
+        let database = database();
+        assert!(!Settings::load(&database).unwrap().parakeet_hotwords);
+        Settings::set(&database, "parakeet_hotwords", "true").unwrap();
+        assert!(Settings::load(&database).unwrap().parakeet_hotwords);
     }
 
     #[test]

@@ -193,6 +193,7 @@
                 briefMinutes = 3;
                 keepAudio = false;
                 audioKeepHours = 24;
+                parakeetHotwords = false;
                 speechProvider = "parakeet-local";
                 speechModel = "parakeet-tdt-0.6b-v3";
                 speechLanguage = "en";
