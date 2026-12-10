@@ -391,6 +391,9 @@ None yet.
 
 ## Evidence
 
+- 1: src/daemon/calendar.rs
+- 1: `timeout 1800 nix develop -c cargo test --lib calendar` → 24 passed (next_boundary skips declined, unlinked, same-id and too-late events; joining early picks the event)
+
 ## Review triage
 
 - claude r1: 16 findings
