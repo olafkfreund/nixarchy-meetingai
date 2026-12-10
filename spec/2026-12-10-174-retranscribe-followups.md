@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 174
 intent: intent/2026-12-10-174-retranscribe-followups.md
 ---
