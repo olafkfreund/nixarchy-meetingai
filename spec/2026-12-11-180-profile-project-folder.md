@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 180
 intent: intent/2026-12-11-180-profile-project-folder.md
 ---
@@ -109,26 +109,52 @@ flowchart LR
 
 ### Research tools (O5)
 
-- New settings:
+Amended on 2026-12-11. The plan's live check showed that Claude Code
+2.1.341 does not confine `Read` with `--allowedTools "Read(<folder>/**)"`:
+it read a file outside the folder and `/etc/hostname` without asking.
+So Claude gets no built-in file tools, and the app gives it its own
+folder tools instead, confined by the app's code. The owner chose this
+on 2026-12-11.
+
+- **Two daemon commands**, read-only, both on the selected profile's
+  folder:
+  - `project.search {query, limit}` runs the same FTS5 search as the
+    prompt block and returns chunks (`path`, `lines`, `text`). The query
+    is split with `ask::key_words`; at most 10 chunks are returned.
+  - `project.read {path, from_line?}` returns one file's text as the
+    index holds it: its chunks in line order from `from_line`, at most
+    20,000 characters, plus `next_line` when there is more.
+  - Lookup is by the indexed relative path only, so a file the index
+    skipped (a secret, an ignored or build file, an oversize or binary
+    file) or a path outside the folder cannot be read. `..` and absolute
+    paths are rejected before the lookup.
+  - Both are allowed for the `agent` and `mcp` origins, like
+    `meetings.search`.
+- **Two MCP tools** in `src/mcp/mod.rs`: `project_search` and
+  `project_read`, thin wrappers over the two commands.
+- **Settings:**
   - `research_tools` (bool, default off);
-  - `research_allowed` (a list of MCP tool names such as
-    `llm-index/search`, default empty).
+  - `research_allowed` (a list of the user's MCP tools as
+    `server/tool`, default empty).
 - They apply only to the Claude Code provider, and only to
-  user-initiated turns: Ask and recipes. Automatic live answers and notes
-  never use tools, so they keep their speed.
+  user-initiated turns: Ask and recipes. Automatic live answers and
+  notes never use tools.
 - When on, `claude_args` in `src/ai/chat/cli.rs`:
-  - replaces `--tools ""` with `--tools Read,Grep,Glob,Skill`;
-  - adds `--add-dir <folder>`;
-  - adds `--allowedTools` with `Read(<folder>/**)`,
-    `Grep(<folder>/**)`, `Glob(<folder>/**)`, `Skill` and
+  - replaces `--tools ""` with `--tools Skill` (no Read, Grep, Glob,
+    Bash, Edit, Write or WebFetch);
+  - writes an MCP config into the turn's temp dir with one server,
+    `nixarchy_project`, which is this binary (`std::env::current_exe()`)
+    with the argument `mcp`, and passes it with `--mcp-config`;
+  - adds `--allowedTools` with `Skill`,
+    `mcp__nixarchy_project__project_search`,
+    `mcp__nixarchy_project__project_read`, and
     `mcp__<server>__<tool>` for each allowed entry;
-  - drops `--strict-mcp-config`, so Claude Code loads the user's own MCP
-    servers.
-  Hooks stay disabled. Bash, Edit, Write, WebFetch and every MCP tool not
-  on the list are unavailable or denied: in `-p` mode an unpermitted tool
-  is refused, not prompted.
-- The prompt tells the AI to try the folder first and to name the tool
-  or source behind each fact it got from a tool.
+  - drops `--strict-mcp-config`, so the user's own MCP servers load
+    beside it.
+  Hooks stay disabled. Every tool not on the list is refused in `-p`
+  mode; the same live check confirmed that for an unlisted MCP tool.
+- The prompt tells the AI to use the project tools first and to name
+  the tool or source behind each fact it got from a tool.
 - A tool turn is bounded at 90 seconds. After that the existing
   `TIMED_OUT` error is shown.
 - In the UI, the Settings page for AI gets a "Research tools (Claude Code
@@ -188,9 +214,12 @@ Project folder row:
   minutes of disk work. The caps, the incremental refresh and running
   off the lock keep the daemon responsive. Measure it on this repository
   only: no load tests on p620.
-- **Claude Code flag behaviour** (`Read(<path>/**)` rules, refusal in
-  `-p` mode) is checked against the installed CLI in the plan, before
-  the tools step lands.
+- **Claude Code flag behaviour:** path rules do not confine `Read`
+  (checked live on 2.1.341), so no built-in file tool is given. Refusal
+  of unlisted tools in `-p` mode was checked live and is checked again
+  with the final flags.
+- **A skill that tells Claude to run a command** cannot: Bash is not
+  available.
 - **A new dependency:** the `ignore` crate, plus its lockfile entries.
 
 ## Verification
@@ -219,9 +248,13 @@ Project folder row:
 - **O5:**
   - unit tests of `claude_args` with research tools off (unchanged argv)
     and on (the expected flags);
-  - a live check with the installed `claude`: an allowed `Read` inside
-    the folder works, while a `Read` outside it, Bash and an unlisted MCP
-    tool are refused.
+  - daemon tests: `project.read` returns an indexed file; it refuses a
+    secret file, an ignored file, `../` and an absolute path;
+    `project.search` returns cited chunks;
+  - a live check with the installed `claude` and the final argv: the
+    `project_read` tool returns a folder file, while `Read` of
+    `/etc/hostname`, Bash and an unlisted MCP tool are unavailable or
+    refused.
 - **O6:** a unit test that edits a file after a scan and rescans; the
   new text is found, the old text is not, and a deleted file is gone.
 - **O7:**

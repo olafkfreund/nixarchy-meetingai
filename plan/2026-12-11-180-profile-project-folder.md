@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 180
 spec: spec/2026-12-11-180-profile-project-folder.md
 coders:
@@ -9,7 +9,7 @@ tiers:
   1: "standard — schema column, validation and protocol command, with unit tests"
   2: "heavy — the secret denylist is a security boundary for what leaves the machine"
   3: "heavy — scans run off the session lock (concurrency) and touch every mode's prompt"
-  4: "heavy — opens the CLI tool lockdown, a security boundary"
+  4: "heavy — opens the CLI tool lockdown and adds folder reads for agents, a security boundary"
   5: "standard — new QML rows and fake-daemon commands, checked by the smoke test"
   6: "light — README section, no code"
 reviewers:
@@ -30,7 +30,8 @@ files:
   - src/daemon/session.rs            # commands, refresh triggers, prompt block, research context
   - src/ai/recap.rs                  # notes prompt block
   - src/ai/chat/engine.rs            # TurnContext.research
-  - src/ai/chat/cli.rs               # claude_args research flags, 90 s bound
+  - src/ai/chat/cli.rs               # claude_args research flags, MCP config, 90 s bound
+  - src/mcp/mod.rs                   # project_search and project_read tools
   - shell/Library.qml                # folder row, research tools settings
   - shell/tests/fake-daemon.py
   - shell/tests/smoke.sh
@@ -89,17 +90,27 @@ dependencies:
   In Interviewer mode it adds that the files are never evidence about the
   candidate. With no folder or no match, prompts are byte-identical to
   today's.
-- Research tools: the settings `research_tools` (default off) and
-  `research_allowed` (a list of `server/tool` entries). They apply to the
-  Claude Code provider and user-initiated turns only (Ask and recipes).
-  `claude_args` then:
-  - swaps `--tools ""` for `--tools Read,Grep,Glob,Skill`;
-  - adds `--add-dir <folder>`;
-  - adds `--allowedTools` with `Read(<folder>/**)`, `Grep(<folder>/**)`,
-    `Glob(<folder>/**)`, `Skill` and `mcp__<server>__<tool>` for each
-    allowed entry;
-  - drops `--strict-mcp-config`, and keeps hooks disabled.
-  A research turn is bounded at 90 s and then shows `TIMED_OUT`.
+- Research tools (spec amended 2026-12-11: `Read(<folder>/**)` does not
+  confine reads in Claude Code 2.1.341, so Claude gets no built-in file
+  tools):
+  - daemon commands `project.search {query, limit}` (at most 10 chunks)
+    and `project.read {path, from_line?}` (that file's indexed chunks in
+    line order, at most 20,000 characters, plus `next_line`), on the
+    selected profile's folder, allowed for the `agent` and `mcp` origins;
+    lookup is by indexed relative path only, and `..` or absolute paths
+    are rejected first;
+  - MCP tools `project_search` and `project_read` in `src/mcp/mod.rs`;
+  - the settings `research_tools` (default off) and `research_allowed`
+    (`server/tool` entries), for the Claude Code provider and
+    user-initiated turns only (Ask and recipes);
+  - `claude_args` then swaps `--tools ""` for `--tools Skill`, writes an
+    MCP config with the server `nixarchy_project` (`current_exe()` with
+    `mcp`) into the turn's temp dir and passes it with `--mcp-config`,
+    adds `--allowedTools` with `Skill`,
+    `mcp__nixarchy_project__project_search`,
+    `mcp__nixarchy_project__project_read` and `mcp__<server>__<tool>` per
+    allowed entry, drops `--strict-mcp-config`, and keeps hooks disabled;
+  - a research turn is bounded at 90 s and then shows `TIMED_OUT`.
 - UI: a Project folder row in the profile pane (name, path tooltip,
   index state, Choose… with a `FolderDialog`, Clear). The AI settings get
   a "Research tools (Claude Code only)" switch and an allowed-tools list,
@@ -116,7 +127,7 @@ dependencies:
 | O2 Every mode and recipe prompt carries the folder block; none without a folder | `system_prompt` tests for 4 modes + recipe; byte-equal test without folder | pre-merge |
 | O3 Ask about the project answers from matching files and cites them | project search test with a made-up error string; live Ask on this repo | pre-merge |
 | O4 Notes and recipes draw on matching files; items name the file | recap test with a fixture folder; live notes of a test meeting | pre-merge |
-| O5 Opt-in research tools with Claude Code, read-only built-ins, allowed MCP tools only | `claude_args` tests; live CLI refusal check | pre-merge |
+| O5 Opt-in research tools with Claude Code: app folder tools, no built-in file tools, allowed MCP tools only | `project.read`/`project.search` tests; `claude_args` tests; live CLI check | pre-merge |
 | O6 File edits are picked up without re-attaching | rescan test: edited, deleted files | pre-merge |
 | O7 Only relevant, non-secret parts within budget; large folders do not stall | denylist, gitignore, caps, budget tests; lookup-during-scan test | pre-merge |
 
@@ -206,35 +217,50 @@ dependencies:
      block goes after it);
    - follow-up questions (around line 4101) do not get the block.
 
-4. Research tools for Claude Code:
+4. Research tools for Claude Code (amended):
+   - `src/core/project.rs`: `Index::read(profile, path, from_line, max_chars)
+     -> Option<(String, Option<usize>)>`, built from that path's chunks in
+     line order (`ORDER BY first`), only for a path in `files`;
+   - `src/daemon/protocol.rs` and `src/daemon/session.rs`:
+     `project.search {query, limit}` (via `ask::key_words`, `limit`
+     clamped to 1..=10, budget 20,000) and
+     `project.read {path, from_line}`, which reject an empty path, a
+     leading `/`, a `..` component or a backslash before the lookup.
+     Both go in the agent-read list beside `"meetings.search"` (around
+     line 10134) and run off the session lock;
+   - `src/mcp/mod.rs`: `project_search` and `project_read` tools that
+     follow the existing `#[tool]` pattern and call the two commands;
    - `src/core/models/settings.rs`: the `research_tools` (bool) and
      `research_allowed` (`Vec<String>`) keys, loaded and saved like the
      neighbouring settings;
-   - `src/ai/chat/engine.rs`: `TurnContext.research: Option<Research{folder: PathBuf, allowed: Vec<String>}>`,
-     `None` at the other `TurnContext` sites (session.rs around lines
-     4101, 7938 and 8990);
+   - `src/ai/chat/engine.rs`: `TurnContext.research: Option<Research{allowed: Vec<String>}>`,
+     `None` at the other `TurnContext` sites;
    - `src/ai/chat/cli.rs`:
-     `claude_args(model, system_file, research: Option<&Research>)`,
-     whose `None` case gives an unchanged argv; validate each allowed
-     entry as `^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$` and drop the rest;
-     apply the 90 s bound on a research turn;
+     `claude_args(model, system_file, research: Option<(&Research, &Path)>)`,
+     where the path is the MCP config written to the turn's temp dir; with
+     `None` the argv is unchanged. Validate each allowed entry as
+     `^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$` and drop the rest. Apply the 90 s
+     bound on a research turn;
    - `src/daemon/session.rs`: set `research` only for a user-initiated
      turn (not `automatic`), with the Claude Code provider, the setting
-     on and a folder set, and add the "folder first, name the tool"
-     sentence to the system prompt.
-   First, a live check against the installed `claude` in a scratch dir
-   (red before the change): with the new flags,
-   - `Read` of a file inside the folder succeeds;
-   - `Read` of `/etc/hostname`, a Bash call and an unlisted MCP tool are
-     refused in `-p` mode, with no hang.
-   → verify by the live check and by `cargo test cli::`
-   (`claude_args` with research `None` equal to today's argv; with
-   research, the expected flags; bad entries dropped).
+     on and a folder set, and add the "project tools first, name the
+     tool" sentence to the system prompt.
+   → verify by:
+   - `cargo test` with new tests: `project.read` returns an indexed file
+     and refuses a secret file, an ignored file, `../x`, `/etc/hostname`
+     and an unindexed path; `project.search` returns paths;
+     `claude_args` with `None` equals today's argv, with research it
+     has the expected flags and no Read/Grep/Glob/Bash, and bad entries
+     are dropped;
+   - a live check in a scratch dir with the final argv against the
+     installed `claude` (a few small Haiku turns): `project_read` returns
+     a folder file; Read of `/etc/hostname`, Bash and an unlisted MCP tool
+     are unavailable or refused.
    Deps: 1, 3
    Traps:
-   - if `Read(<path>/**)` does not limit reads in the installed CLI,
-     stop and go back to the spec; do not widen;
    - Codex, agy and OpenCode argv must not change;
+   - `current_exe()` in tests is the test binary, so the live check runs
+     the built `target/debug/nixarchy-meetingai`;
    - no `/tmp/nm.*` wildcards in probes;
    - no load on p620.
 
@@ -325,6 +351,7 @@ Revert the merge commit:
 - 3 red: `cargo test` before the queued rescan → project_excerpts_reach_every_mode_and_recipes_only_with_a_folder failed (late "drop" scan emptied the index)
 - 3: `cargo test` → 861 passed, 4 failed: dropping_the_future_kills_the_group, discovery_reuses_fresh_cache…, refresh_failure_preserves_the_saved_row, concurrent_first_opens_share_one_key; each passes alone, and `cargo test --lib` on main fails the same way under load (refresh_failure_preserves_the_saved_row, database_daemon_lock_is_exclusive_until_released): pre-existing timing flakes on p620
 - 3: `cargo clippy --all-targets -- -D warnings` → no warnings
+- 4 red: live probe with the first planned argv (`--tools Read,Grep,Glob,Skill --add-dir <proj> --allowedTools "Read(<proj>/**)" …`, claude 2.1.341, haiku) → Read of a scratch file outside the folder returned its contents and Read of /etc/hostname returned "p620"; Bash absent; unlisted mcp__llm-index__status refused. Read is not confined, so the spec was amended.
 
 ## Review triage
 - codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)
