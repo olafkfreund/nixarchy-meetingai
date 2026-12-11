@@ -462,8 +462,53 @@ them locked with "Set in Nix". Profiles and prompts stay in the app.
   (never in Interview someone mode).
 - **Let AI agents start recording:** off by default.
 - **Prompts:** every prompt per mode, editable, with a reset.
-- **Profiles:** your role, context and documents, reused across meetings.
+- **Profiles:** your role, context, documents and a project folder, reused
+  across meetings (see below).
+- **Research tools:** off by default (see below).
 - **Export meetings** and **Export folder:** see below.
+
+### Project folder
+
+Each profile can point at one project folder: a repository, a docs folder,
+runbooks. Pick it under **Profiles › Project folder › Choose…**; **Clear**
+removes it. The row shows how many files are indexed.
+
+- The folder is read, never changed. It is indexed into
+  `project-index.sqlite` beside the database, and changed or deleted files
+  are picked up when you select the profile, start a meeting, write the
+  notes, or ask (at most once a minute). Lookups never wait for a scan.
+- Indexed: text, Markdown, code, config and PDF files (text files up to
+  1 MB, PDFs up to 10 MB), at most 5,000 files and 50 MB of text.
+- Never indexed: likely secrets (`.env*`, `*.pem`, `*.key`, `*.p12`,
+  `*.pfx`, `*.kdbx`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.npmrc`,
+  `.pypirc`, names with `credential` or `secret`, anything under `.ssh`,
+  `.gnupg` or `.aws`), what `.gitignore` and `.ignore` exclude, hidden
+  files, binary files, and `.git`, `target`, `node_modules`, `dist`,
+  `build`, `.venv` and `__pycache__`.
+- In every mode, the best-matching excerpts are added to live answers,
+  Ask, recipes and the notes, and the answer cites files as `[path]`.
+  **The excerpts are sent to the AI provider you chose**, so keep a secret
+  that sits inside an ordinary file out of the folder.
+- AI agents can search and read the folder too, with the MCP tools
+  `project_search` and `project_read` (`ctl --agent project.search` and
+  `project.read`). They read only what the index holds.
+
+### Research tools
+
+With **Research tools** on and the Claude (subscription) provider, a
+question you ask, or a recipe you run, may look things up itself. Automatic
+live answers and the notes never do.
+
+- Claude gets `project_search` and `project_read` for the project folder,
+  your Claude Code skills, and the MCP tools you list in **MCP tools
+  research may use**, as `server/tool`, comma separated (for example
+  `llm-index/search`). Any other tool is refused.
+- It gets no file, shell or edit tools: Claude Code cannot keep its file
+  tools inside one folder, so the app gives it its own folder tools instead.
+- List read-only tools only: the app cannot tell what a third-party tool
+  does.
+- A research turn stops after 90 seconds. Other providers ignore the
+  setting.
 
 ### Exporting meetings
 

@@ -230,7 +230,17 @@ async fn mcp_flow() {
 
     let mut mcp = Mcp::start(&root.join("run")).await;
     let tools = mcp.rpc("tools/list", json!({})).await;
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 21);
+    // The project folder tools (#180) only read.
+    for name in ["project_search", "project_read"] {
+        let tool = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+    }
     for name in ["items_update", "items_create", "speakers_rename"] {
         let tool = tools["tools"]
             .as_array()

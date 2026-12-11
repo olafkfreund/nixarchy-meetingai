@@ -113,8 +113,20 @@ pub(super) fn quoted_transcript(history: &[Message]) -> String {
         .join("\n\n")
 }
 
+/// MCP server name of this app's own project folder tools in a research turn (#180).
+pub const PROJECT_SERVER: &str = "nixarchy_project";
+/// A research turn ends after this long.
+pub const RESEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// Claude argv. The system prompt lives in `system_file`, never in argv (E2BIG, `/proc`).
-pub fn claude_args(model: &str, system_file: &Path) -> Vec<String> {
+/// `research` (#180) is the allowed MCP tools and the MCP config naming this app's server:
+/// Claude then gets Skill and those tools only, never Read, Grep, Glob, Bash or edits,
+/// because path rules do not confine Read in Claude Code 2.1.341.
+pub fn claude_args(
+    model: &str,
+    system_file: &Path,
+    research: Option<(&[(String, String)], &Path)>,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -125,7 +137,6 @@ pub fn claude_args(model: &str, system_file: &Path) -> Vec<String> {
         "--verbose",
         "--tools",
         "",
-        "--strict-mcp-config",
         "--no-session-persistence",
         "--settings",
         r#"{"disableAllHooks":true}"#,
@@ -134,6 +145,25 @@ pub fn claude_args(model: &str, system_file: &Path) -> Vec<String> {
     .map(String::from)
     .to_vec();
     args.push(system_file.display().to_string());
+    match research {
+        None => {
+            // The tools stay off and no MCP server loads, not even the user's own.
+            args.push("--strict-mcp-config".into());
+        }
+        Some((allowed, mcp_config)) => {
+            let tools = args.iter().position(|a| a == "--tools").expect("--tools") + 1;
+            args[tools] = "Skill".into();
+            args.extend(["--mcp-config".into(), mcp_config.display().to_string()]);
+            args.push("--allowedTools".into());
+            args.push("Skill".into());
+            for tool in ["project_search", "project_read"] {
+                args.push(format!("mcp__{PROJECT_SERVER}__{tool}"));
+            }
+            for (server, tool) in allowed {
+                args.push(format!("mcp__{server}__{tool}"));
+            }
+        }
+    }
     if model != CLI_DEFAULT_MODEL && !model.is_empty() {
         args.extend(["--model".into(), model.to_owned()]);
     }
@@ -436,8 +466,35 @@ pub fn on_path(program: &str) -> bool {
     })
 }
 
-/// Stream one turn through the subscription CLI named by `config.id`.
+/// Stream one turn through the subscription CLI named by `config.id`. A research turn
+/// (#180) is cut off after `RESEARCH_TIMEOUT`; dropping it ends the CLI's process group.
 pub async fn stream<F: Future<Output = ()>>(
+    config: &ProviderConfig,
+    history: &[Message],
+    context: &TurnContext,
+    cancel: Arc<watch::Receiver<bool>>,
+    on_text: impl FnMut(String) -> F,
+) -> Result<String, ChatError> {
+    // Only the Claude Code CLI gets research tools; the others keep their own limits.
+    if context.research.is_none()
+        || matches!(config.id.as_str(), "codex-sub" | "agy-sub" | "opencode")
+    {
+        return stream_turn(config, history, context, cancel, on_text).await;
+    }
+    tokio::time::timeout(
+        RESEARCH_TIMEOUT,
+        stream_turn(config, history, context, cancel, on_text),
+    )
+    .await
+    .map_err(|_| {
+        ChatError::Cli(format!(
+            "The provider did not answer in time (research tools stop after {} seconds)",
+            RESEARCH_TIMEOUT.as_secs()
+        ))
+    })?
+}
+
+async fn stream_turn<F: Future<Output = ()>>(
     config: &ProviderConfig,
     history: &[Message],
     context: &TurnContext,
@@ -469,9 +526,23 @@ pub async fn stream<F: Future<Output = ()>>(
     let (program, args, payload) = match kind {
         Kind::Claude => {
             let file = dir.write("system.md", system.as_bytes())?;
+            let mcp = match &context.research {
+                Some(_) => {
+                    let exe = std::env::current_exe()
+                        .map_err(|e| ChatError::Cli(format!("research tools: {e}")))?;
+                    let config = serde_json::json!({"mcpServers": {PROJECT_SERVER: {
+                        "type": "stdio", "command": exe, "args": ["mcp"]}}});
+                    Some(dir.write("mcp.json", config.to_string().as_bytes())?)
+                }
+                None => None,
+            };
             (
                 "claude",
-                claude_args(&config.model, &file),
+                claude_args(
+                    &config.model,
+                    &file,
+                    context.research.as_deref().zip(mcp.as_deref()),
+                ),
                 claude_message(&text, &context.images),
             )
         }
@@ -870,11 +941,58 @@ mod tests {
 
     #[test]
     fn argv_follows_the_plan_and_never_passes_dangerous_flags() {
-        let claude = claude_args("haiku", Path::new("/t/system.md"));
+        let claude = claude_args("haiku", Path::new("/t/system.md"), None);
         assert!(claude.contains(&"/t/system.md".to_owned()));
         assert!(!claude.contains(&"--system-prompt".to_owned()));
         assert!(claude.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(claude.contains(&"--strict-mcp-config".to_owned()));
+        assert!(
+            !claude
+                .iter()
+                .any(|a| a == "--allowedTools" || a == "--mcp-config")
+        );
         assert!(claude.windows(2).any(|w| w == ["--model", "haiku"]));
+        // Research (#180): Skill and the listed MCP tools only, never a built-in file tool.
+        let allowed = [("llm-index".to_owned(), "search".to_owned())];
+        let research = claude_args(
+            "haiku",
+            Path::new("/t/system.md"),
+            Some((&allowed, Path::new("/t/mcp.json"))),
+        );
+        assert!(research.windows(2).any(|w| w == ["--tools", "Skill"]));
+        assert!(
+            research
+                .windows(2)
+                .any(|w| w == ["--mcp-config", "/t/mcp.json"])
+        );
+        assert!(!research.contains(&"--strict-mcp-config".to_owned()));
+        let at = research.iter().position(|a| a == "--allowedTools").unwrap();
+        assert_eq!(
+            research[at + 1..at + 5],
+            [
+                "Skill",
+                "mcp__nixarchy_project__project_search",
+                "mcp__nixarchy_project__project_read",
+                "mcp__llm-index__search"
+            ]
+        );
+        for tool in [
+            "Read",
+            "Grep",
+            "Glob",
+            "Bash",
+            "Edit",
+            "Write",
+            "WebFetch",
+            "--add-dir",
+        ] {
+            assert!(
+                !research
+                    .iter()
+                    .any(|a| a == tool || a.starts_with(&format!("{tool}("))),
+                "{tool}"
+            );
+        }
         let codex = codex_args("default", Path::new("/t"), &["/t/a.png".into()]);
         assert!(codex.windows(2).any(|w| w == ["-s", "read-only"]));
         assert!(!codex.contains(&"-m".to_owned()));

@@ -45,6 +45,7 @@ use crate::{
         credentials::{self, Credential, Kind},
         domain::{Message, Role},
         export::{self, Doc, Export, Item, Line, Shot},
+        project,
         settings::{
             APP_REQUEST_LANGUAGE_RULE, AUTO_LANGUAGE_RULE, AutoResponse, FOLLOW_UP_PROMPT,
             MeetingMode, RECAP_PROMPT_GENERAL, RECAP_PROMPT_INTERVIEW, RECAP_PROMPT_INTERVIEWER,
@@ -369,6 +370,20 @@ type AutoHyprctl = Box<dyn Fn(&str) -> serde_json::Value + Send + Sync>;
 enum Target {
     Window(String),
 }
+
+/// One profile's project folder scan (#180).
+#[derive(Default)]
+struct ProjectScan {
+    running: bool,
+    /// A forced scan was asked for while one ran.
+    again: bool,
+    last: Option<Instant>,
+    error: Option<String>,
+}
+
+/// Characters of project excerpts in a chat turn, and in a recipe turn.
+const PROJECT_CHAT_CHARS: usize = 12_000;
+const PROJECT_RECIPE_CHARS: usize = 16_000;
 
 struct AutoShots {
     meeting: String,
@@ -708,6 +723,10 @@ pub struct Daemon {
     elig_gen: AtomicU64,
     /// Running chat turns whose provider chain can leave the machine: Cloud stays on while any runs.
     remote_turns: Arc<AtomicUsize>,
+    /// Project folder index (#180); None when its file could not be opened.
+    project: Option<Arc<project::Index>>,
+    /// Scan state per profile id, kept outside `inner` so a scan never holds the session lock.
+    project_scans: Arc<Mutex<HashMap<String, ProjectScan>>>,
     #[cfg(test)]
     auto_capture: Mutex<Option<AutoCapture>>,
     /// Replaces the speech engine for re-transcription (tests only).
@@ -1786,6 +1805,10 @@ impl Daemon {
             .flatten()
             .map(|p| p.id);
         let (tx, _) = broadcast::channel(1024);
+        let project = project::Index::open(&options.vault_dir.join("project-index.sqlite"))
+            .map(Arc::new)
+            .map_err(|e| tracing::warn!(event = "project_index_unavailable", error = %e))
+            .ok();
         let audio = super::audio_store::AudioStore::open(&options.vault_dir)
             .map(Arc::new)
             .map_err(|e| tracing::warn!(event = "audio_store_unavailable", error = %e))
@@ -1801,6 +1824,8 @@ impl Daemon {
             autoshots_epoch: AtomicU64::new(0),
             elig_gen: AtomicU64::new(0),
             remote_turns: Arc::new(AtomicUsize::new(0)),
+            project,
+            project_scans: Arc::default(),
             #[cfg(test)]
             auto_capture: Mutex::new(None),
             #[cfg(test)]
@@ -1925,6 +1950,216 @@ impl Daemon {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
         self.tx.subscribe()
+    }
+
+    /// Rescan a profile's project folder in the background (#180). Skipped while a scan of
+    /// it runs, and, unless `force`, within 60 seconds of the last one. A cleared folder
+    /// drops the profile's index.
+    fn refresh_project(self: &Arc<Self>, profile: &str, force: bool) {
+        let Some(index) = self.project.clone() else {
+            return;
+        };
+        {
+            let mut scans = self.project_scans.lock();
+            let scan = scans.entry(profile.to_owned()).or_default();
+            if scan.running {
+                // The folder may have changed since that scan read it: run once more after it.
+                scan.again |= force;
+                return;
+            }
+            if !force
+                && scan
+                    .last
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+            scan.running = true;
+        }
+        let me = Arc::clone(self);
+        let profile = profile.to_owned();
+        tokio::task::spawn_blocking(move || {
+            loop {
+                let folder =
+                    profiles::folder(me.inner.lock().db.connection(), &profile).unwrap_or_default();
+                let result = if folder.is_empty() {
+                    index.forget(&profile)
+                } else {
+                    index.refresh(&profile, Path::new(&folder)).map(|_| ())
+                };
+                if let Err(error) = &result {
+                    tracing::warn!(event = "project_scan_failed", %error);
+                }
+                let mut scans = me.project_scans.lock();
+                let scan = scans.entry(profile.clone()).or_default();
+                scan.last = Some(Instant::now());
+                scan.error = result.err();
+                if std::mem::take(&mut scan.again) {
+                    continue;
+                }
+                scan.running = false;
+                break;
+            }
+            me.emit("profiles.indexed", json!({"profile": profile}));
+        });
+    }
+
+    /// `project.search` and `project.read` (#180): read-only lookups in the selected
+    /// profile's folder for agents and the research tools. Reads go through the index only.
+    async fn project_tool(&self, cmd: &str, args: Value) -> Result<Value, String> {
+        let index = self
+            .project
+            .clone()
+            .ok_or("The project index is unavailable.")?;
+        let profile = {
+            let g = self.inner.lock();
+            let c = g.db.connection();
+            let profile = profiles::selected(c)
+                .map_err(|e| e.to_string())?
+                .ok_or("No profile is selected.")?;
+            if profiles::folder(c, &profile.id)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+            {
+                return Err("The selected profile has no project folder.".into());
+            }
+            profile.id
+        };
+        if cmd == "project.search" {
+            let a: protocol::ProjectSearch = parse(args)?;
+            let words = super::ask::key_words(&a.query);
+            if words.is_empty() {
+                return Err(super::ask::NO_WORDS.into());
+            }
+            let limit = a.limit.unwrap_or(10).clamp(1, 10);
+            let found = tokio::task::spawn_blocking(move || index.search(&profile, &words, 20_000))
+                .await
+                .map_err(|e| e.to_string())??;
+            return Ok(Value::Array(
+                found
+                    .into_iter()
+                    .take(limit)
+                    .map(|c| json!({"path": c.path, "lines": [c.lines.0, c.lines.1], "text": c.text}))
+                    .collect(),
+            ));
+        }
+        let a: protocol::ProjectRead = parse(args)?;
+        let path = a.path.trim().to_owned();
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.contains('\\')
+            || path.split('/').any(|part| part == "..")
+        {
+            return Err(
+                "Give a path inside the project folder, as project.search lists it.".into(),
+            );
+        }
+        let from = a.from_line.unwrap_or(1).max(1);
+        let read = {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || index.read(&profile, &path, from, 20_000))
+                .await
+                .map_err(|e| e.to_string())??
+        };
+        let (text, next) = read.ok_or("That file is not in the project index.")?;
+        Ok(json!({"path": path, "from_line": from, "text": text, "next_line": next}))
+    }
+
+    /// Add each listed profile's index state: files, partial, indexed_at, indexing, error.
+    fn project_states(&self, list: &mut Value) {
+        let Some(index) = &self.project else { return };
+        for p in list.as_array_mut().into_iter().flatten() {
+            let (Some(id), Some(folder)) = (
+                p["id"].as_str().map(str::to_owned),
+                p["project_folder"].as_str().map(str::to_owned),
+            ) else {
+                continue;
+            };
+            if folder.is_empty() {
+                continue;
+            }
+            let (indexing, error) = self
+                .project_scans
+                .lock()
+                .get(&id)
+                .map_or((false, None), |s| (s.running, s.error.clone()));
+            let stats = index.stats(&id, &folder).ok().flatten();
+            p["indexing"] = json!(indexing);
+            p["error"] = json!(error);
+            p["files"] = json!(stats.as_ref().map(|s| s.files));
+            p["partial"] = json!(stats.as_ref().is_some_and(|s| s.partial));
+            p["indexed_at"] = json!(stats.map(|s| s.indexed_at));
+        }
+    }
+
+    fn refresh_selected_project(self: &Arc<Self>, force: bool) {
+        let selected = profiles::selected(self.inner.lock().db.connection())
+            .ok()
+            .flatten();
+        if let Some(profile) = selected {
+            self.refresh_project(&profile.id, force);
+        }
+    }
+
+    /// Excerpts from the selected profile's project folder for one turn (#180), searched
+    /// outside the session lock. None without a profile, folder or match.
+    fn project_block(&self, query: &str, no_context: bool, recipe: bool) -> Option<String> {
+        if no_context {
+            return None;
+        }
+        let index = self.project.as_ref()?;
+        let (profile, folder, used, interviewer, title) = {
+            let g = self.inner.lock();
+            let c = g.db.connection();
+            let profile = profiles::selected(c).ok().flatten()?;
+            let folder = profiles::folder(c, &profile.id).unwrap_or_default();
+            if folder.is_empty() {
+                return None;
+            }
+            let documents: usize = profiles::documents(c, &profile.id)
+                .unwrap_or_default()
+                .iter()
+                .map(|d| d.text.chars().count())
+                .sum();
+            let used = g
+                .sources
+                .iter()
+                .map(|s| s.text.chars().count())
+                .sum::<usize>()
+                + profile.personal_context.chars().count()
+                + profile.meeting_context.chars().count()
+                + documents;
+            let title = g
+                .meeting_id
+                .as_deref()
+                .or(g.resume_meeting.as_deref())
+                .and_then(|m| meetings::get(c, m).ok().flatten())
+                .map(|m| m.title)
+                .unwrap_or_default();
+            let interviewer = g.settings.meeting_mode == MeetingMode::Interviewer;
+            (profile.id, folder, used, interviewer, title)
+        };
+        let words = if recipe {
+            super::ask::key_words(&format!("{title} {query}"))
+        } else {
+            super::ask::key_words(query)
+        };
+        let want = if recipe {
+            PROJECT_RECIPE_CHARS
+        } else {
+            PROJECT_CHAT_CHARS
+        };
+        let budget = want.min(context::MAX_TOTAL_CHARS.saturating_sub(used));
+        let chunks = index
+            .search(&profile, &words, budget)
+            .map_err(|e| tracing::warn!(event = "project_search_failed", error = %e))
+            .ok()?;
+        let name = Path::new(&folder)
+            .file_name()
+            .map_or(folder.clone(), |n| n.to_string_lossy().into_owned());
+        let mut block = String::new();
+        context::append_project(&mut block, &name, &chunks, interviewer);
+        (!block.is_empty()).then_some(block)
     }
 
     fn emit(&self, name: &str, fields: Value) {
@@ -3681,6 +3916,14 @@ impl Daemon {
             }
             image
         };
+        // Ask refreshes a folder whose last scan is over a minute old; this answer uses
+        // what is indexed now and never waits for the scan.
+        self.refresh_selected_project(false);
+        let project = self.project_block(&question, args.no_context, recipe_meeting.is_some());
+        let extra = match (project, args.context) {
+            (Some(p), Some(e)) => Some(format!("{}\n\n{e}", p.trim_start())),
+            (p, e) => p.map(|p| p.trim_start().to_owned()).or(e),
+        };
         match self.begin_send(
             question,
             image,
@@ -3692,7 +3935,7 @@ impl Daemon {
             agent,
             args.bound.as_ref().map(|(m, _)| m.as_str()),
             args.bound_resumed,
-            args.context,
+            extra,
             recipe_meeting,
         )? {
             Some(turn) => Ok(json!({"turn": turn})),
@@ -3869,9 +4112,25 @@ impl Daemon {
         if let Some(extra) = extra {
             system = format!("{system}\n\n{extra}");
         }
+        // Research tools (#180): only on a turn the user asked for, with a project folder.
+        // Only the Claude Code CLI acts on them; every other provider ignores the field.
+        let research = (!automatic
+            && !no_context
+            && g.settings.research_tools
+            && profiles::selected(g.db.connection())
+                .ok()
+                .flatten()
+                .is_some_and(|p| {
+                    profiles::folder(g.db.connection(), &p.id).is_ok_and(|f| !f.is_empty())
+                }))
+        .then(|| g.settings.research_allowed());
+        if research.is_some() {
+            system.push_str("\n\nYou have read-only research tools. Look things up in the user's project folder with project_search and project_read first; use other tools only when the folder does not answer. Name the tool or file behind each fact you got from a tool.");
+        }
         let context = TurnContext {
             system: Some(system),
             images,
+            research,
         };
         g.turn += 1;
         let turn = g.turn;
@@ -4112,6 +4371,7 @@ impl Daemon {
                 )
             }),
             images: Vec::new(),
+            research: None,
         };
         let me = self.clone();
         let turn = g.turn;
@@ -4296,9 +4556,23 @@ impl Daemon {
             g.pending_question.take()
         };
         if let Some(question) = question
-            && let Err(error) = self.begin_send(
-                question, None, true, false, None, None, false, false, None, false, None, None,
-            )
+            && let Err(error) = {
+                let project = self.project_block(&question, false, false);
+                self.begin_send(
+                    question,
+                    None,
+                    true,
+                    false,
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    false,
+                    project.map(|p| p.trim_start().to_owned()),
+                    None,
+                )
+            }
         {
             self.error(error);
         }
@@ -7938,6 +8212,7 @@ impl Daemon {
         let context = TurnContext {
             system: Some(system),
             images: Vec::new(),
+            research: None,
         };
         let history = [Message::user(question)];
         let once = |extra: &'static str| {
@@ -8787,7 +9062,8 @@ impl Daemon {
                             .collect();
                         Ok(json!({"id": p.id, "name": p.name, "selected": Some(&p.id) == selected.as_ref(),
                                   "personal_context": p.personal_context, "meeting_context": p.meeting_context,
-                                  "documents": documents}))
+                                  "documents": documents,
+                                  "project_folder": profiles::folder(c, &p.id).map_err(|e| e.to_string())?}))
                     })
                     .collect::<Result<Vec<_>, String>>()
                     .map(Value::from)
@@ -8836,6 +9112,11 @@ impl Daemon {
                 p.name = a.new_name;
                 profiles::save(c, &p)?;
                 Ok(json!({}))
+            }
+            "profiles.folder" => {
+                let a: protocol::ProfileFolder = parse(args)?;
+                let path = profiles::set_folder(c, &find(&a.name)?.id, &a.path)?;
+                Ok(json!({"project_folder": path}))
             }
             "profiles.detach" => {
                 let a: protocol::ProfileDetach = parse(args)?;
@@ -8990,6 +9271,7 @@ impl Daemon {
         let context = TurnContext {
             system: Some("You help an interviewer prepare. You only write questions; you never assess the candidate.".into()),
             images: Vec::new(),
+            research: None,
         };
         let reply = tokio::time::timeout(
             Duration::from_secs(120),
@@ -9930,6 +10212,8 @@ impl Daemon {
                 cmd,
                 "session.list"
                     | "meetings.search"
+                    | "project.search"
+                    | "project.read"
                     | "notes.get"
                     | "bookmarks.list"
                     | "items.list"
@@ -9968,6 +10252,8 @@ impl Daemon {
                     | "state.get"
                     | "transcript.get"
                     | "transcript.search"
+                    | "project.search"
+                    | "project.read"
                     | "items.update"
                     | "items.create"
                     | "speakers.rename"
@@ -10235,6 +10521,7 @@ impl Daemon {
             }
             "session.list" => self.session_list(false),
             "meetings.search" => self.meetings_search(parse(args)?),
+            "project.search" | "project.read" => self.project_tool(cmd, args).await,
             "meetings.ask" => self.meetings_ask(parse(args)?).await,
             "session.delete.preview" | "candidates.delete.preview" => {
                 self.delete_preview(
@@ -10273,8 +10560,13 @@ impl Daemon {
                 } else {
                     "user"
                 };
-                self.record_start(a.consent, a.title, a.new, agent, origin, reason)
-                    .await
+                let started = self
+                    .record_start(a.consent, a.title, a.new, agent, origin, reason)
+                    .await;
+                if started.is_ok() {
+                    self.refresh_selected_project(true);
+                }
+                started
             }
             "candidate.create" => {
                 let name = parse::<protocol::NameArg>(args)?.name;
@@ -10492,7 +10784,27 @@ impl Daemon {
             }
             "settings.search" => self.settings_search(&parse::<protocol::QueryArg>(args)?.query),
             "profiles.list" | "profiles.save" | "profiles.delete" | "profiles.select"
-            | "profiles.rename" | "profiles.detach" => self.profiles(cmd, args),
+            | "profiles.rename" | "profiles.detach" | "profiles.folder" => {
+                let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
+                let mut out = self.profiles(cmd, args)?;
+                match cmd {
+                    "profiles.folder" | "profiles.select" => {
+                        let id = name.and_then(|n| {
+                            profiles::list(self.inner.lock().db.connection())
+                                .ok()?
+                                .into_iter()
+                                .find(|p| p.name == n.trim())
+                                .map(|p| p.id)
+                        });
+                        if let Some(id) = id {
+                            self.refresh_project(&id, true);
+                        }
+                    }
+                    "profiles.list" => self.project_states(&mut out),
+                    _ => {}
+                }
+                Ok(out)
+            }
             "profiles.attach" => self.profiles_attach(args).await,
             "prompts.reset" => self.prompts_reset(parse(args)?),
             "prompts.get" | "prompts.set" => {
@@ -11231,6 +11543,28 @@ mod routing_tests {
         )
         .await
         .unwrap();
+        let folder = std::env::temp_dir().join(format!("nm-pf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let set = call("profiles.folder", json!({"name": "Role", "path": folder}))
+            .await
+            .unwrap();
+        let listed = call("profiles.list", json!({})).await.unwrap();
+        let role = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "Role")
+            .unwrap();
+        assert_eq!(role["project_folder"], set["project_folder"]);
+        assert!(
+            call("profiles.folder", json!({"name": "Role", "path": "rel"}))
+                .await
+                .is_err()
+        );
+        call("profiles.folder", json!({"name": "Role", "path": ""}))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
         let id = list[0]["documents"][0]["id"].clone();
         call("profiles.detach", json!({"name": "Role", "id": id}))
             .await
@@ -13574,6 +13908,132 @@ mod command_tests {
             capture: false,
         })
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
+        let d = daemon();
+        let folder = std::env::temp_dir().join(format!("nm-proj-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(folder.join("docs")).unwrap();
+        std::fs::write(
+            folder.join("docs/runbook.md"),
+            "If ERR_QUOKKA_7 appears, restart the relay.\n",
+        )
+        .unwrap();
+        d.handle("profiles.save", json!({"name": "Work"}), None)
+            .await
+            .unwrap();
+        d.handle("profiles.select", json!({"name": "Work"}), None)
+            .await
+            .unwrap();
+        let ask = "what does ERR_QUOKKA_7 mean";
+        assert_eq!(d.project_block(ask, false, false), None, "no folder");
+        d.handle(
+            "profiles.folder",
+            json!({"name": "Work", "path": folder}),
+            None,
+        )
+        .await
+        .unwrap();
+        let id = profiles::selected(d.inner.lock().db.connection())
+            .unwrap()
+            .unwrap()
+            .id;
+        // The select (no folder: drop) and the folder (scan) ran in the background, in order.
+        let started = Instant::now();
+        while d.project_scans.lock().get(&id).is_none_or(|s| s.running) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "scan never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for mode in [
+            MeetingMode::General,
+            MeetingMode::Interview,
+            MeetingMode::TeamMeeting,
+            MeetingMode::Interviewer,
+        ] {
+            d.inner.lock().settings.meeting_mode = mode;
+            let block = d.project_block(ask, false, false).expect("block");
+            assert!(block.contains("docs/runbook.md"), "{mode:?}");
+            assert_eq!(
+                block.contains("never evidence about the candidate"),
+                mode == MeetingMode::Interviewer
+            );
+        }
+        assert!(
+            d.project_block("restart the relay", false, true).is_some(),
+            "recipe"
+        );
+        assert_eq!(d.project_block(ask, true, false), None, "no context");
+        assert_eq!(
+            d.project_block("zzzunmatched", false, false),
+            None,
+            "no match"
+        );
+        let list = d.handle("profiles.list", json!({}), None).await.unwrap();
+        assert_eq!(list[0]["files"], 1);
+        assert_eq!(list[0]["partial"], false);
+        // The research tools' lookups (#180), from the app, an agent and the MCP server.
+        std::fs::write(folder.join(".env"), "TOKEN=quokka").unwrap();
+        d.handle(
+            "profiles.folder",
+            json!({"name": "Work", "path": folder}),
+            None,
+        )
+        .await
+        .unwrap();
+        let started = Instant::now();
+        while d.project_scans.lock().get(&id).is_none_or(|s| s.running) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "scan never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for origin in [None, Some("agent"), Some("mcp")] {
+            let found = d
+                .handle("project.search", json!({"query": "quokka relay"}), origin)
+                .await
+                .unwrap();
+            assert_eq!(found[0]["path"], "docs/runbook.md", "{origin:?}");
+            assert_eq!(
+                found.as_array().unwrap().len(),
+                1,
+                "the .env file is never indexed"
+            );
+            let read = d
+                .handle("project.read", json!({"path": "docs/runbook.md"}), origin)
+                .await
+                .unwrap();
+            assert!(read["text"].as_str().unwrap().contains("ERR_QUOKKA_7"));
+            assert_eq!(read["next_line"], Value::Null);
+        }
+        for path in [
+            ".env",
+            "../runbook.md",
+            "/etc/hostname",
+            "docs/../.env",
+            "missing.md",
+            "",
+        ] {
+            assert!(
+                d.handle("project.read", json!({"path": path}), Some("mcp"))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        d.handle("profiles.select", json!({"name": ""}), None)
+            .await
+            .unwrap();
+        assert!(
+            d.handle("project.search", json!({"query": "relay"}), None)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     async fn notes_updated_after(d: &Arc<Daemon>, meeting: &str, kind: NotesJobKind) -> Value {

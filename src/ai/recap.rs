@@ -541,6 +541,7 @@ async fn ask(provider: &NotesProvider<'_>, system: String, user: String) -> Resu
     let context = engine::TurnContext {
         system: Some(system),
         images: Vec::new(),
+        research: None,
     };
     // `_keep` holds the sender but never signals, so this turn only ends by finishing or timing out.
     let (_keep, cancel) = tokio::sync::watch::channel(false);
@@ -969,6 +970,99 @@ async fn chunk_pending(
 }
 
 /// One glossary for a run of prompts, read once so every prompt of the run agrees.
+/// Characters of project excerpts in the notes prompt (#180).
+const PROJECT_NOTES_CHARS: usize = 16_000;
+
+/// Excerpts from the selected profile's project folder for a meeting's notes (#180),
+/// searched with the meeting title and the most frequent words of its partial notes (or
+/// its transcript before any notes). The folder is rescanned first; while the daemon's own
+/// scan holds the index, the last finished scan is used. Empty without a folder or match.
+async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
+    let owned = id.to_owned();
+    let found = db(path, move |db| {
+        let c = db.connection();
+        let Some(profile) = crate::db::repos::profiles::selected(c)? else {
+            return Ok(None);
+        };
+        let folder = crate::db::repos::profiles::folder(c, &profile.id)?;
+        if folder.is_empty() {
+            return Ok(None);
+        }
+        let title = meetings::get(c, &owned)?
+            .map(|m| m.title)
+            .unwrap_or_default();
+        let chunks = meetings::chunks(c, &owned)?;
+        let text = if chunks.is_empty() {
+            meetings::lines_after(c, &owned, 0)?
+                .into_iter()
+                .map(|(_, l)| l.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            chunks
+                .into_iter()
+                .map(|ch| ch.body)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Ok(Some((profile.id, folder, title, text)))
+    })
+    .await;
+    let Ok(Some((profile, folder, title, text))) = found else {
+        return String::new();
+    };
+    let index_path = path.with_file_name("project-index.sqlite");
+    tokio::task::spawn_blocking(move || {
+        let index = crate::core::project::Index::open(&index_path).ok()?;
+        let folder_path = Path::new(&folder);
+        if let Err(error) = index.refresh(&profile, folder_path) {
+            tracing::warn!(event = "project_scan_failed", %error);
+        }
+        let chunks = index
+            .search(&profile, &project_words(&title, &text), PROJECT_NOTES_CHARS)
+            .ok()?;
+        let name = folder_path
+            .file_name()
+            .map_or(folder.clone(), |n| n.to_string_lossy().into_owned());
+        let mut block = String::new();
+        crate::core::context::append_project(&mut block, &name, &chunks, interviewer);
+        Some(block)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// The title's words, then the most frequent words in `text`, all of 4 letters or more,
+/// 16 at most.
+fn project_words(title: &str, text: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for word in title.split(|c: char| !c.is_alphanumeric()) {
+        let word = word.to_lowercase();
+        if word.chars().count() >= 4 && !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        if word.chars().count() >= 4 {
+            *counts.entry(word.to_lowercase()).or_default() += 1;
+        }
+    }
+    let mut frequent: Vec<_> = counts.into_iter().collect();
+    frequent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (word, _) in frequent {
+        if words.len() >= 16 {
+            break;
+        }
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    words
+}
+
 async fn snapshot(path: &Path, id: &str) -> Result<Glossary, String> {
     let owned = id.to_owned();
     db(path, move |db| {
@@ -1177,6 +1271,7 @@ pub(crate) async fn generate_attempt(
             MeetingMode::TeamMeeting => &settings.recap_prompt_team,
             MeetingMode::Interviewer => &settings.recap_prompt_interviewer,
         };
+        let prompt = &format!("{prompt}{}", project_excerpts(path, id, interview).await);
         if interview {
             let owned = id.to_owned();
             let bank = db(path, move |db| question_bank(db.connection(), &owned)).await?;
@@ -1705,6 +1800,74 @@ mod tests {
         );
         assert!(system.ends_with(glossary::RULE));
         assert!(user.contains("<glossary>\nNames: Kiran Rao"));
+    }
+
+    #[tokio::test]
+    async fn notes_get_project_excerpts_from_the_selected_profiles_folder() {
+        use crate::db::repos::profiles;
+        let dir = std::env::temp_dir().join(format!("nm-recap-project-{}", uuid::Uuid::new_v4()));
+        let folder = dir.join("proj");
+        std::fs::create_dir_all(folder.join("docs")).unwrap();
+        std::fs::write(
+            folder.join("docs/deploy.md"),
+            "The wombat deploy runs nightly from the release branch.\n",
+        )
+        .unwrap();
+        let path = dir.join("p.db");
+        let meeting = {
+            let db = Database::open(&path).unwrap();
+            let c = db.connection();
+            let m = meetings::start(
+                c,
+                "Wombat deploy review",
+                "",
+                "en",
+                None,
+                Default::default(),
+            )
+            .unwrap();
+            meetings::add_line(
+                c,
+                &m,
+                "them",
+                Some(0),
+                "the wombat deploy failed again",
+                1.0,
+                2.0,
+            )
+            .unwrap();
+            let p = profiles::Profile {
+                id: "p".into(),
+                name: "Work".into(),
+                personal_context: String::new(),
+                meeting_context: String::new(),
+            };
+            profiles::save(c, &p).unwrap();
+            assert_eq!(
+                project_excerpts(&path, &m, false).await,
+                "",
+                "no profile selected"
+            );
+            profiles::select(c, Some("p")).unwrap();
+            assert_eq!(project_excerpts(&path, &m, false).await, "", "no folder");
+            profiles::set_folder(c, "p", folder.to_str().unwrap()).unwrap();
+            m
+        };
+        let block = project_excerpts(&path, &meeting, false).await;
+        assert!(
+            block.contains("docs/deploy.md") && block.contains("nightly"),
+            "{block}"
+        );
+        assert!(
+            project_excerpts(&path, &meeting, true)
+                .await
+                .contains("never evidence about the candidate")
+        );
+        assert_eq!(
+            project_words("Wombat review", "deploy deploy deploy wombat a an"),
+            ["wombat", "review", "deploy"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

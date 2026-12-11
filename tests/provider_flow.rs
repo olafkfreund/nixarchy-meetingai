@@ -184,6 +184,7 @@ async fn anthropic_preset_keeps_only_visible_text_and_sends_its_wire_details() {
         let context = TurnContext {
             system: Some("Act as a release manager.".into()),
             images: vec!["cGl4ZWxzLWZvci10ZXN0".into()],
+            research: None,
         };
         let answer = stream_chat(
             &http_client(),
@@ -494,6 +495,7 @@ async fn spoken_question_becomes_a_streamed_answer_in_a_finished_meeting() {
     let context = TurnContext {
         system: Some("Answer from the meeting.".into()),
         images: vec!["c2NyZWVuc2hvdA==".into()],
+        research: None,
     };
     let answer = stream_chat(
         &http_client(),

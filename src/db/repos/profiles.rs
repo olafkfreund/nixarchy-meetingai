@@ -131,6 +131,52 @@ pub fn migrate_legacy(c: &Connection) -> db::Result<()> {
     Ok(())
 }
 
+/// The profile's project folder (#180), or "" when none is set.
+pub fn folder(c: &Connection, id: &str) -> db::Result<String> {
+    Ok(c.query_row(
+        "SELECT project_folder FROM context_profiles WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or_default())
+}
+/// Set or (with "") clear the project folder. Stores the canonical path of an existing
+/// directory that is neither the filesystem root nor the home folder itself.
+pub fn set_folder(c: &Connection, id: &str, path: &str) -> Result<String, String> {
+    let path = path.trim();
+    let stored = if path.is_empty() {
+        String::new()
+    } else {
+        let given = std::path::Path::new(path);
+        if !given.is_absolute() {
+            return Err("Choose a folder by its full path.".into());
+        }
+        let real = given
+            .canonicalize()
+            .map_err(|_| "That folder does not exist.".to_owned())?;
+        if !real.is_dir() {
+            return Err("Choose a folder, not a file.".into());
+        }
+        let home =
+            std::env::var_os("HOME").and_then(|h| std::path::Path::new(&h).canonicalize().ok());
+        if real.parent().is_none() || home.as_deref() == Some(real.as_path()) {
+            return Err("Choose a project folder, not the whole disk or home folder.".into());
+        }
+        real.to_string_lossy().into_owned()
+    };
+    let changed = c
+        .execute(
+            "UPDATE context_profiles SET project_folder=?2,updated_at=datetime('now') WHERE id=?1",
+            params![id, stored],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("No such profile.".into());
+    }
+    Ok(stored)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Document {
     pub id: i64,
@@ -166,6 +212,43 @@ pub fn remove_document(c: &Connection, profile: &str, id: i64) -> db::Result<boo
 mod tests {
     use super::*;
     use crate::db::Database;
+    #[test]
+    fn project_folder_is_checked_kept_and_cleared() {
+        let database = Database::in_memory().unwrap();
+        let c = database.connection();
+        let p = Profile {
+            id: "p".into(),
+            name: "P".into(),
+            personal_context: String::new(),
+            meeting_context: String::new(),
+        };
+        save(c, &p).unwrap();
+        assert_eq!(folder(c, "p").unwrap(), "");
+        let dir = std::env::temp_dir().join(format!("nm-folder-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let real = dir.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert_eq!(set_folder(c, "p", dir.to_str().unwrap()).unwrap(), real);
+        // A plain save keeps the folder.
+        save(c, &p).unwrap();
+        assert_eq!(folder(c, "p").unwrap(), real);
+        for bad in [
+            "relative/dir",
+            "/",
+            file.to_str().unwrap(),
+            "/no/such/dir/nm-x",
+        ] {
+            assert!(set_folder(c, "p", bad).is_err(), "{bad} accepted");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            assert!(set_folder(c, "p", home.to_str().unwrap()).is_err());
+        }
+        assert!(set_folder(c, "missing", dir.to_str().unwrap()).is_err());
+        assert_eq!(set_folder(c, "p", "  ").unwrap(), "");
+        assert_eq!(folder(c, "p").unwrap(), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn selection_and_documents() {
         let database = Database::in_memory().unwrap();

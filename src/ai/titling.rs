@@ -85,6 +85,7 @@ fn title_context() -> crate::ai::engine::TurnContext {
     crate::ai::engine::TurnContext {
         system: Some(TITLE_INSTRUCTION.to_owned()),
         images: Vec::new(),
+        research: None,
     }
 }
 

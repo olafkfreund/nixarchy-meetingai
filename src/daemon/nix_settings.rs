@@ -57,6 +57,7 @@ fn valid(key: &str, value: &str) -> bool {
             | "keep_audio"
             | "parakeet_hotwords"
             | "gmail_drafts"
+            | "research_tools"
             | "reduce_motion"
             | "echo_gate"
             | "mcp_allow_record"
@@ -72,7 +73,7 @@ fn valid(key: &str, value: &str) -> bool {
             "brief_minutes" => value.parse::<u32>().is_ok_and(|n| n <= 10),
             "audio_keep_hours" => value.parse::<u32>().is_ok_and(|n| (1..=168).contains(&n)),
             "text_scale" => value.parse::<u32>().is_ok_and(|n| (80..=160).contains(&n)),
-            "capture_exclude_apps" => value.chars().count() <= 500,
+            "capture_exclude_apps" | "research_allowed" => value.chars().count() <= 500,
             _ => true,
         }
 }

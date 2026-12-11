@@ -213,6 +213,8 @@ DATA = {
         {"key": "mcp_allow_write", "label": "Mcp allow write", "value": False},   # the Library's label override names it (#133)
         {"key": "capture_exclude_apps", "label": "Capture exclude apps", "value": "Nixi"},   # #141, named by the override too
         {"key": "gmail_drafts", "label": "Gmail drafts", "value": True},   # on, with gog not ready: the hint shows (#154)
+        {"key": "research_tools", "label": "Research tools", "value": False},   # named by the Library's override (#180)
+        {"key": "research_allowed", "label": "Research allowed", "value": ""},
     ],
     "series.list": [],
     "candidates.list": [],
@@ -234,8 +236,9 @@ if size:
 # Round 5 protocol: in-memory profiles with documents.
 profiles = [
     {"name": "Backend interview", "selected": True, "personal_context": "Senior backend engineer, 8 years of Rust and Kafka.", "meeting_context": "Interview for a staff platform role at Acme; expect system design questions.",
-     "documents": [{"id": 1, "name": "cv.pdf", "chars": 5210}, {"id": 2, "name": "job-description.md", "chars": 2380}]},
-    {"name": "Weekly standup", "selected": False, "personal_context": "", "meeting_context": "", "documents": []},
+     "documents": [{"id": 1, "name": "cv.pdf", "chars": 5210}, {"id": 2, "name": "job-description.md", "chars": 2380}],
+     "project_folder": "/home/demo/src/platform", "files": 412, "partial": False, "indexing": False, "error": None},   # #180
+    {"name": "Weekly standup", "selected": False, "personal_context": "", "meeting_context": "", "documents": [], "project_folder": ""},
 ]
 next_doc = [3]
 DEFAULT_PROMPTS = {"answer": "default answer prompt", "live_answer": "default live answer prompt", "follow_up": "default follow-up prompt", "recap": "default recap prompt"}
@@ -381,7 +384,7 @@ def profiles_cmd(cmd, a):
     p = profile(a.get("name"))
     if cmd == "profiles.save":
         if p is None:
-            p = {"name": a["name"], "selected": False, "personal_context": "", "meeting_context": "", "documents": []}
+            p = {"name": a["name"], "selected": False, "personal_context": "", "meeting_context": "", "documents": [], "project_folder": ""}
             profiles.append(p)
         for k in ("personal_context", "meeting_context"):
             if k in a:
@@ -399,6 +402,12 @@ def profiles_cmd(cmd, a):
     elif cmd == "profiles.attach":
         p["documents"].insert(0, {"id": next_doc[0], "name": os.path.basename(a["path"]), "chars": 1000})
         next_doc[0] += 1
+    elif cmd == "profiles.folder":
+        path = a.get("path", "").strip()
+        if path and not path.startswith("/"):
+            return False, "Choose a folder by its full path."
+        p["project_folder"] = path
+        p.update(files=3 if path else None, partial=False, indexing=False, error=None)
     elif cmd == "profiles.detach":
         p["documents"] = [d for d in p["documents"] if d["id"] != a["id"]]
     return True, {}
@@ -1222,6 +1231,8 @@ class Handler(socketserver.StreamRequestHandler):
                 self.send({"event": "state", **state})
                 continue
             if cmd.startswith(("profiles.", "prompts.")):
+                if cmd == "profiles.folder":
+                    log("payload " + cmd + " " + json.dumps(req.get("args", {}), sort_keys=True))
                 ok, data = profiles_cmd(cmd, req.get("args", {}))
                 self.send({"id": req["id"], "ok": ok, **({"data": data} if ok else {"error": data})})
                 continue
