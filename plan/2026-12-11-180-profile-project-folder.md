@@ -384,3 +384,4 @@ Revert the merge commit:
 ## Review triage
 - codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)
 - codex r2: not obtained (amended plan; agent-mcp run 1166968a failed: reason backend_failed, error backend_error, stale_server true)
+- codex-diff r1: not obtained (agent-mcp run 16cfa382 failed: reason backend_failed, error backend_error, stale_server true)
