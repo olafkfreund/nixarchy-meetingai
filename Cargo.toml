@@ -42,6 +42,7 @@ cpal = "0.18.2"
 hound = "3.5.1"
 # Parakeet. "shared" + SHERPA_ONNX_LIB_DIR (nix/sherpa-lib.nix) links the nixpkgs library; the default "static" downloads at build time.
 sherpa-onnx = { version = "2.0.1", default-features = false, features = ["shared"] }
+ignore = "0.4.35"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"

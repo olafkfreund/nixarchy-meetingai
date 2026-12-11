@@ -4,6 +4,7 @@ pub mod context;
 pub mod export;
 pub mod models;
 pub(crate) mod network;
+pub mod project;
 pub mod security;
 
 pub use models::domain;

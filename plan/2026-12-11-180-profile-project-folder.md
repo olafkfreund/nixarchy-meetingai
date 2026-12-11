@@ -298,10 +298,18 @@ Revert the merge commit:
 - Handoffs: agent-mcp could not start Codex in this session (`backend_failed`,
   `backend_error`, `stale_server: true`, for both the step 2 scout and the
   plan review), so per the handoff skill steps 2 and 5 return to the manager.
+- Step 2: no shared `extract_pdf` helper. The index calls
+  `pdf_extract::extract_text_from_mem` directly (one line, as `context::import`
+  does), wrapped in `catch_unwind` because that crate panics on some malformed
+  PDFs. Search words are sent as FTS5 phrases of their alphanumeric parts,
+  because the tokenizer splits `err_x_42` into separate tokens.
 
 ## Evidence
 
 - 1: `cargo test --lib profiles` → 6 passed, 0 failed (includes project_folder_is_checked_kept_and_cleared and the profiles.folder round trip)
+- 2: `cargo test --lib project::` → 7 passed, 0 failed (secrets, ignore rules, caps, edits and deletions, error string with path and budget, search during a write, chunking)
+- 2 red: `cargo test --lib project::` before the phrase fix → 1 failed: search_finds_an_error_with_its_path_within_budget (no hit for err_flux_capacitor_42)
+- 2: `cargo clippy --all-targets -- -D warnings` → no warnings
 
 ## Review triage
 - codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)

@@ -1,0 +1,637 @@
+//! A profile's project folder (#180): scan it into a full-text index and search it.
+//!
+//! The index lives in its own SQLite file beside the main database, so it can be
+//! deleted and rebuilt at any time. Each call opens its own connection in WAL mode,
+//! so a search reads the last committed state while a scan is still writing.
+//! The scan is read-only on the folder and never reads secrets or ignored files.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// Files indexed per folder at most; past it the scan stops and is marked partial.
+pub const MAX_FILES: usize = 5_000;
+/// Text indexed per folder at most, in bytes.
+pub const MAX_TEXT_BYTES: usize = 50 * 1024 * 1024;
+const MAX_TEXT_FILE: u64 = 1024 * 1024;
+const MAX_PDF_FILE: u64 = 10 * 1024 * 1024;
+/// Chunks are at most this many characters, cut on line breaks where possible.
+pub const CHUNK_CHARS: usize = 1_500;
+const SEARCH_ROWS: usize = 60;
+
+/// Skipped wherever they appear, ignore files or not.
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+];
+const TEXT_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "txt", "text", "rst", "adoc", "asciidoc", "org", "rs", "py", "js", "mjs",
+    "cjs", "ts", "tsx", "jsx", "go", "java", "kt", "kts", "c", "h", "cc", "cpp", "hpp", "cs", "rb",
+    "php", "swift", "scala", "sh", "bash", "zsh", "fish", "nix", "toml", "yaml", "yml", "json",
+    "sql", "qml", "html", "htm", "css", "scss", "xml", "ini", "cfg", "conf", "tf", "hcl", "proto",
+    "graphql", "lua", "ex", "exs", "erl", "hs", "ml", "dart", "r", "jl", "vue", "svelte", "gradle",
+    "cmake", "mk", "csv", "tex",
+];
+const TEXT_NAMES: &[&str] = &["makefile", "dockerfile", "justfile", "readme", "changelog"];
+
+/// True for file names that commonly hold secrets; such files are never read.
+pub fn is_secret(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.starts_with(".env")
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|p| n.starts_with(p))
+        || [".netrc", ".npmrc", ".pypirc"].contains(&n.as_str())
+        || [".pem", ".key", ".p12", ".pfx", ".kdbx"]
+            .iter()
+            .any(|e| n.ends_with(e))
+        || n.contains("credential")
+        || n.contains("secret")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Text,
+    Pdf,
+}
+
+fn kind(name: &str) -> Option<Kind> {
+    let n = name.to_lowercase();
+    if TEXT_NAMES.contains(&n.as_str()) {
+        return Some(Kind::Text);
+    }
+    match n.rsplit_once('.').map(|(_, e)| e) {
+        Some("pdf") => Some(Kind::Pdf),
+        Some(e) if TEXT_EXTENSIONS.contains(&e) => Some(Kind::Text),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub files: usize,
+    pub partial: bool,
+    /// Unix seconds of the last finished scan.
+    pub indexed_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    /// Path relative to the folder, with `/` separators.
+    pub path: String,
+    /// First and last line, 1-based.
+    pub lines: (usize, usize),
+    pub text: String,
+}
+
+pub struct Index {
+    path: PathBuf,
+}
+
+impl Index {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let index = Self {
+            path: path.to_owned(),
+        };
+        index
+            .connection()?
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS files (
+               profile TEXT NOT NULL, path TEXT NOT NULL,
+               mtime INTEGER NOT NULL, size INTEGER NOT NULL, bytes INTEGER NOT NULL,
+               PRIMARY KEY (profile, path));
+             CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
+               profile UNINDEXED, path UNINDEXED, first UNINDEXED, last UNINDEXED, body);
+             CREATE TABLE IF NOT EXISTS scans (
+               profile TEXT PRIMARY KEY, folder TEXT NOT NULL,
+               files INTEGER NOT NULL, partial INTEGER NOT NULL, indexed_at INTEGER NOT NULL);",
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(index)
+    }
+
+    fn connection(&self) -> Result<Connection, String> {
+        let c = Connection::open(&self.path).map_err(|e| e.to_string())?;
+        c.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        Ok(c)
+    }
+
+    /// The last finished scan of this profile's folder, if it is still `folder`.
+    pub fn stats(&self, profile: &str, folder: &str) -> Result<Option<Stats>, String> {
+        self.connection()?
+            .query_row(
+                "SELECT files,partial,indexed_at FROM scans WHERE profile=?1 AND folder=?2",
+                params![profile, folder],
+                |r| {
+                    Ok(Stats {
+                        files: r.get::<_, i64>(0)? as usize,
+                        partial: r.get(1)?,
+                        indexed_at: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Drop everything indexed for a profile.
+    pub fn forget(&self, profile: &str) -> Result<(), String> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        for table in ["files", "chunks", "scans"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE profile=?1"), [profile])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Bring the index up to date with `folder`: new and changed files are read again,
+    /// unchanged ones (same mtime and size) are kept, and deleted ones are dropped.
+    pub fn refresh(&self, profile: &str, folder: &Path) -> Result<Stats, String> {
+        if !folder.is_dir() {
+            return Err("The project folder is missing.".into());
+        }
+        let folder_text = folder.to_string_lossy().into_owned();
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let known_folder: Option<String> = tx
+            .query_row(
+                "SELECT folder FROM scans WHERE profile=?1",
+                [profile],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if known_folder.as_deref() != Some(folder_text.as_str()) {
+            for table in ["files", "chunks"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE profile=?1"), [profile])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let mut known: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        {
+            let mut s = tx
+                .prepare("SELECT path,mtime,size,bytes FROM files WHERE profile=?1")
+                .map_err(|e| e.to_string())?;
+            let rows = s
+                .query_map([profile], |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (path, v) = row.map_err(|e| e.to_string())?;
+                known.insert(path, v);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        let mut partial = false;
+        let walker = ignore::WalkBuilder::new(folder)
+            .hidden(true)
+            .ignore(true)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(false)
+            .parents(false)
+            .require_git(false)
+            .follow_links(false)
+            .filter_entry(|e| {
+                let name = e.file_name().to_string_lossy();
+                if e.file_type().is_some_and(|t| t.is_dir()) {
+                    e.depth() == 0 || !SKIP_DIRS.contains(&name.as_ref())
+                } else {
+                    !is_secret(&name)
+                }
+            })
+            .build();
+        for entry in walker {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(kind) = kind(&name) else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            let limit = if kind == Kind::Pdf {
+                MAX_PDF_FILE
+            } else {
+                MAX_TEXT_FILE
+            };
+            if meta.len() > limit {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(folder) else {
+                continue;
+            };
+            let rel = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if seen.len() >= MAX_FILES {
+                partial = true;
+                break;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as i64);
+            let size = meta.len() as i64;
+            if let Some(&(m, s, bytes)) = known.get(&rel)
+                && m == mtime
+                && s == size
+            {
+                if total + bytes as usize > MAX_TEXT_BYTES {
+                    partial = true;
+                    break;
+                }
+                total += bytes as usize;
+                seen.insert(rel);
+                continue;
+            }
+            let Some(text) = read_text(entry.path(), kind) else {
+                continue;
+            };
+            if total + text.len() > MAX_TEXT_BYTES {
+                partial = true;
+                break;
+            }
+            total += text.len();
+            tx.execute(
+                "DELETE FROM chunks WHERE profile=?1 AND path=?2",
+                params![profile, rel],
+            )
+            .map_err(|e| e.to_string())?;
+            for (first, last, body) in chunks(&text) {
+                tx.execute(
+                    "INSERT INTO chunks(profile,path,first,last,body) VALUES(?1,?2,?3,?4,?5)",
+                    params![profile, rel, first as i64, last as i64, body],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO files(profile,path,mtime,size,bytes) VALUES(?1,?2,?3,?4,?5)",
+                params![profile, rel, mtime, size, text.len() as i64],
+            )
+            .map_err(|e| e.to_string())?;
+            seen.insert(rel);
+        }
+        // Files not met again are gone, ignored now, or past a cap: none stays searchable.
+        for path in known.keys().filter(|p| !seen.contains(*p)) {
+            for table in ["files", "chunks"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE profile=?1 AND path=?2"),
+                    params![profile, path],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let stats = Stats {
+            files: seen.len(),
+            partial,
+            indexed_at: std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64),
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO scans(profile,folder,files,partial,indexed_at) VALUES(?1,?2,?3,?4,?5)",
+            params![profile, folder_text, stats.files as i64, stats.partial, stats.indexed_at],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(stats)
+    }
+
+    /// The best chunks for `words`, most relevant first, together at most `budget` characters.
+    pub fn search(
+        &self,
+        profile: &str,
+        words: &[String],
+        budget: usize,
+    ) -> Result<Vec<Chunk>, String> {
+        let terms: Vec<String> = words
+            .iter()
+            // The tokenizer splits on punctuation, so `err_x_42` is searched as the phrase "err x 42".
+            .map(|w| {
+                w.split(|c: char| !c.is_alphanumeric())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("\"{w}\""))
+            .collect();
+        if terms.is_empty() || budget == 0 {
+            return Ok(Vec::new());
+        }
+        let c = self.connection()?;
+        let mut s = c
+            .prepare(
+                "SELECT path,first,last,body FROM chunks
+                 WHERE chunks MATCH ?1 AND profile=?2 ORDER BY bm25(chunks) LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map(
+                params![terms.join(" OR "), profile, SEARCH_ROWS as i64],
+                |r| {
+                    Ok(Chunk {
+                        path: r.get(0)?,
+                        lines: (r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize),
+                        text: r.get(3)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut left = budget;
+        let mut found = Vec::new();
+        for row in rows {
+            let chunk = row.map_err(|e| e.to_string())?;
+            let len = chunk.text.chars().count();
+            if len <= left {
+                left -= len;
+                found.push(chunk);
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// A file's text, or None for binary, unreadable or empty files.
+fn read_text(path: &Path, kind: Kind) -> Option<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_PDF_FILE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = match kind {
+        // pdf-extract panics on some malformed files; a bad PDF is skipped, not fatal.
+        Kind::Pdf => std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(&bytes))
+            .ok()?
+            .ok()?,
+        Kind::Text => {
+            if bytes[..bytes.len().min(8192)].contains(&0) {
+                return None;
+            }
+            String::from_utf8(bytes).ok()?
+        }
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Cut text into chunks of at most `CHUNK_CHARS` characters on line breaks; a longer
+/// line is cut by characters. Yields (first line, last line, text), lines 1-based.
+fn chunks(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut body = String::new();
+    let mut len = 0;
+    let mut first = 1;
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        let mut rest: Vec<char> = line.chars().collect();
+        rest.push('\n');
+        while !rest.is_empty() {
+            if len == CHUNK_CHARS {
+                out.push((first, n, std::mem::take(&mut body)));
+                len = 0;
+                first = n;
+            }
+            if len > 0 && len + rest.len() > CHUNK_CHARS && rest.len() <= CHUNK_CHARS {
+                out.push((first, n - 1, std::mem::take(&mut body)));
+                len = 0;
+                first = n;
+            }
+            let take = rest.len().min(CHUNK_CHARS - len);
+            body.extend(rest.drain(..take));
+            len += take;
+        }
+    }
+    if !body.trim().is_empty() {
+        out.push((first, text.lines().count().max(first), body));
+    }
+    out.retain(|(_, _, b)| !b.trim().is_empty());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("nm-project-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn write(&self, rel: &str, text: &[u8]) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup() -> (Temp, Temp, Index) {
+        let folder = Temp::new();
+        let store = Temp::new();
+        let index = Index::open(&store.0.join("index.sqlite")).unwrap();
+        (folder, store, index)
+    }
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn paths(index: &Index, word: &str) -> Vec<String> {
+        let mut p: Vec<_> = index
+            .search("p", &words(&[word]), 100_000)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        p.sort();
+        p.dedup();
+        p
+    }
+
+    #[test]
+    fn secrets_are_named_and_never_read() {
+        for name in [
+            ".env",
+            ".env.local",
+            ".envrc",
+            "server.pem",
+            "tls.key",
+            "cert.p12",
+            "cert.pfx",
+            "vault.kdbx",
+            "id_rsa",
+            "id_rsa.pub",
+            "id_ed25519",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            "aws_credentials.json",
+            "client_secret.json",
+            "Secrets.yaml",
+        ] {
+            assert!(is_secret(name), "{name}");
+        }
+        for name in ["README.md", "main.rs", "keyboard.md", "environment.md"] {
+            assert!(!is_secret(name), "{name}");
+        }
+        let (folder, _store, index) = setup();
+        folder.write("notes.md", b"zebrafish appears here");
+        folder.write("secrets.yaml", b"zebrafish token");
+        folder.write("tls.key", b"zebrafish key");
+        folder.write("config/credentials.json", b"{\"zebrafish\": 1}");
+        folder.write(".ssh/config", b"zebrafish host");
+        folder.write("deploy/.aws/config.toml", b"zebrafish = 1");
+        index.refresh("p", &folder.0).unwrap();
+        assert_eq!(paths(&index, "zebrafish"), ["notes.md"]);
+    }
+
+    #[test]
+    fn ignore_rules_skip_lists_binaries_and_types() {
+        let (folder, _store, index) = setup();
+        folder.write(".gitignore", b"generated/\n*.log.md\n");
+        folder.write("docs/guide.md", b"quokka guide");
+        folder.write("generated/out.md", b"quokka generated");
+        folder.write("trace.log.md", b"quokka log");
+        folder.write("target/debug/x.rs", b"quokka build");
+        folder.write("node_modules/a/index.js", b"quokka module");
+        folder.write("src/nul.rs", b"quokka\0binary");
+        folder.write("image.png", b"quokka png");
+        folder.write(".hidden/a.md", b"quokka hidden");
+        folder.write("Makefile", b"quokka:\n\ttrue\n");
+        index.refresh("p", &folder.0).unwrap();
+        assert_eq!(paths(&index, "quokka"), ["Makefile", "docs/guide.md"]);
+    }
+
+    #[test]
+    fn caps_mark_the_scan_partial() {
+        let (folder, _store, index) = setup();
+        folder.write("big.md", &vec![b'a'; (MAX_TEXT_FILE + 1) as usize]);
+        folder.write("small.md", b"okapi");
+        let stats = index.refresh("p", &folder.0).unwrap();
+        assert_eq!((stats.files, stats.partial), (1, false));
+        for i in 0..=MAX_FILES {
+            folder.write(&format!("many/{i}.txt"), b"x");
+        }
+        let stats = index.refresh("p", &folder.0).unwrap();
+        assert!(stats.partial);
+        assert_eq!(stats.files, MAX_FILES);
+        assert_eq!(
+            index.stats("p", &folder.0.to_string_lossy()).unwrap(),
+            Some(stats)
+        );
+    }
+
+    #[test]
+    fn edits_and_deletions_are_picked_up() {
+        let (folder, _store, index) = setup();
+        folder.write("a.md", b"alpha narwhal");
+        folder.write("b.md", b"beta narwhal");
+        index.refresh("p", &folder.0).unwrap();
+        assert_eq!(paths(&index, "narwhal"), ["a.md", "b.md"]);
+        // A different size makes the change visible even within one mtime tick.
+        folder.write("a.md", b"alpha walrus, edited");
+        std::fs::remove_file(folder.0.join("b.md")).unwrap();
+        let stats = index.refresh("p", &folder.0).unwrap();
+        assert_eq!(stats.files, 1);
+        assert!(paths(&index, "narwhal").is_empty());
+        assert_eq!(paths(&index, "walrus"), ["a.md"]);
+        // Another folder for the same profile replaces the old contents.
+        let other = Temp::new();
+        other.write("c.md", b"gamma");
+        index.refresh("p", &other.0).unwrap();
+        assert!(paths(&index, "walrus").is_empty());
+        index.forget("p").unwrap();
+        assert!(paths(&index, "gamma").is_empty());
+    }
+
+    #[test]
+    fn search_finds_an_error_with_its_path_within_budget() {
+        let (folder, _store, index) = setup();
+        folder.write(
+            "docs/runbook.md",
+            b"# Runbook\n\nIf you see ERR_FLUX_CAPACITOR_42 restart the relay.\n",
+        );
+        for i in 0..20 {
+            folder.write(&format!("notes/{i}.md"), "relay ".repeat(200).as_bytes());
+        }
+        index.refresh("p", &folder.0).unwrap();
+        let hits = index
+            .search("p", &words(&["err_flux_capacitor_42"]), 10_000)
+            .unwrap();
+        assert_eq!(hits[0].path, "docs/runbook.md");
+        assert_eq!(hits[0].lines, (1, 3));
+        assert!(hits[0].text.contains("ERR_FLUX_CAPACITOR_42"));
+        for budget in [0, 500, 3_000] {
+            let found = index.search("p", &words(&["relay"]), budget).unwrap();
+            assert!(found.iter().map(|c| c.text.chars().count()).sum::<usize>() <= budget);
+        }
+        // Another profile sees nothing.
+        assert!(
+            index
+                .search("q", &words(&["relay"]), 10_000)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_answers_while_a_scan_is_writing() {
+        let (folder, _store, index) = setup();
+        folder.write("a.md", b"pangolin");
+        index.refresh("p", &folder.0).unwrap();
+        let mut writer = index.connection().unwrap();
+        let tx = writer.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO chunks(profile,path,first,last,body) VALUES('p','b.md',1,1,'pangolin two')",
+            [],
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(paths(&index, "pangolin"), ["a.md"]);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn chunks_stay_within_size_and_track_lines() {
+        let text = format!("{}\n{}\nshort\n", "a".repeat(1_000), "b".repeat(4_000));
+        let parts = chunks(&text);
+        assert!(
+            parts
+                .iter()
+                .all(|(_, _, b)| b.chars().count() <= CHUNK_CHARS)
+        );
+        assert_eq!(parts.first().unwrap().0, 1);
+        assert_eq!(parts.last().unwrap().1, 3);
+        assert_eq!(
+            parts.iter().map(|(_, _, b)| b.as_str()).collect::<String>(),
+            text
+        );
+    }
+}
