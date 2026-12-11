@@ -431,6 +431,7 @@ Item {
         case "answer.error": if (ev.turn === undefined || ev.turn === root.now.turn || root.now.turn === -2) root.answerFailed(String(ev.message || ev.error || "")); break;
         case "suggestion": if (ev.turn === root.now.turn) root.suggestions = root.suggestions.concat([String(ev.text)]).slice(0, 3); break;
         case "speakers.renamed": root.speakerRenamed(ev); root.speakerRenamedFor(ev.meeting); break;
+        case "profiles.indexed": root.refreshProfiles(); break;   // a project folder scan finished (#180)
         case "transcript.edited":
             for (var e = 0; e < lines.count; e++) {
                 if (lines.get(e).who === "answer") lines.setProperty(e, "changedAfter", true);

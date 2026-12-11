@@ -22,7 +22,7 @@ Item {
     readonly property var profiles: client.profiles
     property string selName: ""   // the profile being edited
     property var providers: []
-    readonly property var labelOverrides: ({ "mcp_allow_record": "Let AI agents start recording", "mcp_allow_write": "Let AI agents change items and speaker names", "gmail_drafts": "Offer to save follow-up emails as Gmail drafts", "capture_exclude_apps": "Leave out these apps' audio", "keep_audio": "Keep meeting audio for a short time (encrypted) to transcribe again — about 230 MB per hour", "audio_keep_hours": "Hours to keep meeting audio", "parakeet_hotwords": "Help local transcription spell the meeting's names (from the next recording)" })   // the daemon derives labels from keys
+    readonly property var labelOverrides: ({ "mcp_allow_record": "Let AI agents start recording", "mcp_allow_write": "Let AI agents change items and speaker names", "gmail_drafts": "Offer to save follow-up emails as Gmail drafts", "capture_exclude_apps": "Leave out these apps' audio", "keep_audio": "Keep meeting audio for a short time (encrypted) to transcribe again — about 230 MB per hour", "audio_keep_hours": "Hours to keep meeting audio", "parakeet_hotwords": "Help local transcription spell the meeting's names (from the next recording)", "research_tools": "Research tools (Claude Code only): look things up in the profile's project folder, your skills and the MCP tools listed below", "research_allowed": "MCP tools research may use, as server/tool, comma separated (allow read-only tools only)" })   // the daemon derives labels from keys
     property var found: []        // settings.search results: { key, label, value }
     property string promptMode: "general"
     property string notes: ""
@@ -123,6 +123,18 @@ Item {
     }
     onCurChanged: { aboutText.text = cur ? String(cur.personal_context || "") : ""; briefText.text = cur ? String(cur.meeting_context || "") : ""; nameField.text = cur ? cur.name : ""; }
     function reload() { root.client.refreshProfiles(); }
+    // The project folder row (#180): the path and how far the index got.
+    function folderText(p) {
+        if (!p || !p.project_folder) return "No folder";
+        var s = p.project_folder;
+        if (p.error) return s + "  ·  " + p.error;
+        if (p.indexing) return s + "  ·  Indexing…";
+        if (p.files !== undefined && p.files !== null) return s + "  ·  " + p.files + " files indexed" + (p.partial ? " (partly: the folder is over the limit)" : "");
+        return s;
+    }
+    function setProjectFolder(path) {
+        root.client.send("profiles.folder", { name: root.cur.name, path: path }, function(r) { if (!r.ok) root.error = String(r.error); root.reload(); });
+    }
     function newProfile() {
         var names = root.profiles.map(function(p) { return p.name; }), n = "New profile", i = 1;
         while (names.indexOf(n) >= 0) n = "New profile " + (++i);
@@ -1654,7 +1666,31 @@ Item {
                         }
                     }
                     IconButton { ts: root.theme.ts; text: "Attach"; onClicked: attachDialog.open() }
+                    UiText { textFormat: Text.PlainText; text: "Project folder"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body; topPadding: Style.spacing.xs }
+                    Hint { text: "Docs and code that answers, notes and recipes look things up in. Secrets and ignored files are skipped; matching text goes to your AI provider." }
+                    RowLayout {
+                        width: parent.width
+                        spacing: root.theme.gap
+                        UiText {
+                            objectName: "projectFolderState"
+                            Layout.fillWidth: true
+                            Layout.alignment: Qt.AlignVCenter
+                            textFormat: Text.PlainText
+                            elide: Text.ElideMiddle
+                            mayCut: true
+                            text: root.folderText(root.cur)
+                            color: Commons.Color.popups.text
+                            font.pixelSize: root.theme.body
+                        }
+                        IconButton { objectName: "chooseProjectFolder"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Choose…"; onClicked: projectFolderDialog.open() }
+                        IconButton { objectName: "clearProjectFolder"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; visible: !!(root.cur && root.cur.project_folder); text: "Clear"; onClicked: root.setProjectFolder("") }
+                    }
                 }
+            }
+            FolderDialog {
+                id: projectFolderDialog
+                onVisibleChanged: root.pickerShown("profileFolder", visible)
+                onAccepted: root.setProjectFolder(decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, "")))
             }
             FileDialog {
                 id: attachDialog

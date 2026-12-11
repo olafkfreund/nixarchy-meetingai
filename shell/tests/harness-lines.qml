@@ -535,6 +535,16 @@ ShellRoot {
             } else if (root.phase === 78) {
                 var keep3 = root.find(card, "keepAudioToggle");
                 root.out.confirmTurnsOff = !!keep3 && keep3.checked === false;
+                root.out.researchListed = root.visibleText(card, "Research tools (Claude Code only)") !== "";   // #180
+                overlay.showLibrary("profiles");
+            } else if (root.phase === 80) {
+                var state = root.find(card, "projectFolderState");
+                root.out.folderShown = !!state && state.text.indexOf("412 files indexed") >= 0 && !!root.find(card, "chooseProjectFolder");
+                root.press(root.find(card, "clearProjectFolder"));
+            } else if (root.phase === 82) {
+                var cleared = root.find(card, "projectFolderState");
+                // find() skips hidden items: Clear is gone once there is no folder.
+                root.out.folderCleared = !!cleared && cleared.text === "No folder" && !root.find(card, "clearProjectFolder");
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }

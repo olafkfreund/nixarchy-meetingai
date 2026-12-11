@@ -350,6 +350,12 @@ Revert the merge commit:
   check used a fake daemon socket in the scratch dir, because the installed
   daemon was recording a meeting and a second real daemon could have picked up
   the call.
+- Step 5: the research settings need no new QML: the Settings page lists every
+  daemon setting, so they only get `labelOverrides` entries. `shell/Client.qml`
+  (not in the plan's file list) refreshes the profiles on the new
+  `profiles.indexed` event, so the indexed count appears when a scan ends; the
+  smoke case lives in `shell/tests/harness-lines.qml` (also not listed), which
+  drives the Library, and the smoke script's picker check now expects 5 pickers.
 
 ## Evidence
 
@@ -366,6 +372,10 @@ Revert the merge commit:
 - 4: `cargo test --lib -- project research argv_follows settings profiles` → 0 failed (project.read/search from app, agent and mcp origins, refusals of .env, ../, /etc/hostname, docs/../.env, missing and empty paths, no-profile error; claude_args off/on; research_allowed parsing)
 - 4: live check, claude 2.1.341 haiku, final argv (`--tools Skill --mcp-config <nixarchy_project = target/debug/nixarchy-meetingai mcp> --allowedTools Skill mcp__nixarchy_project__project_search mcp__nixarchy_project__project_read`) against a fake daemon socket → project_read returned the folder file ("MANGO-913", daemon saw project.read notes.md); Read of /etc/hostname: no Read tool; Bash: no Bash tool; unlisted mcp__llm-index__status: refused
 - 4: `cargo clippy --all-targets -- -D warnings` → no warnings
+- 5: `nix develop .#shell --command bash shell/tests/smoke.sh` → "smoke ok" (pickers: 5 dialogs; lines: researchListed, folderShown, folderCleared; one profiles.folder payload with an empty path)
+- 5 red: the same smoke run with the first folderCleared check → "FAIL (lines): folderCleared: want True, got False" (the harness's find() skips hidden items; the check, not the UI, was wrong)
+- 5: `nix develop .#shell --command bash shell/tests/lint.sh` → exit 0, no finding in Library.qml or Client.qml
+- 6: README.md "Project folder" and "Research tools" sections, read through: no meeting content
 
 ## Review triage
 - codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)

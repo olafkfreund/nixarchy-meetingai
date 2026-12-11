@@ -11,7 +11,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 # go below it while it is open. A new picker must be wired here and in Overlay.qml.
 python3 - "$here" <<'PY'
 import glob, re, sys
-names = {"attach", "profileAttach", "exportFolder", "exportPrompt"}
+names = {"attach", "profileAttach", "profileFolder", "exportFolder", "exportPrompt"}
 blocks = []
 for path in sorted(glob.glob(sys.argv[1] + "/*.qml")):
     # comments do not count: a commented-out handler must fail
@@ -32,9 +32,9 @@ for where, body in blocks:
     if not m or m.group(1) not in names:
         sys.exit(f"FAIL (pickers): a dialog in {where} does not report its visibility with root.{reporter} under a known name")
     seen.append(m.group(1))
-if len(blocks) != 4 or set(seen) != names:
-    sys.exit(f"FAIL (pickers): want the 4 named pickers once each, got {seen}")
-print("pickers: 4 dialogs report their visibility")
+if len(blocks) != 5 or set(seen) != names:
+    sys.exit(f"FAIL (pickers): want the 5 named pickers once each, got {seen}")
+print("pickers: 5 dialogs report their visibility")
 PY
 tree=${OMARCHY_SHELL_TREE:-/nix/store/gmshfnfmc8wrz4f85f49b3xx1j8a6v0l-nixarchy-omarchy-tree/shell}
 work=$(mktemp -d /tmp/nm.XXXX)   # short: unix socket paths cap at 108 bytes
@@ -1071,11 +1071,15 @@ if line is None:
     sys.exit("FAIL (lines): no harness dump")
 d = json.loads(line[line.index("LINES ") + 6:])
 bad = []
-for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting", "editorShowsMarkdown", "cleanCancelNoAsk", "escapeAsks", "dirtyCancelAsks", "declineKeepsDraft", "switchAsks", "editedMarkShown", "regenerateShownWhenEdited", "revertShown", "regenerateAsks", "undoShown", "undoRestored", "retranscribeShown", "retranscribeWarns", "progressShown", "doneShown", "deleteAudioAsks", "audioDeleted", "incompleteNote", "audioChip", "splitShown", "keepAudioOn", "keepOffAsks", "cancelKeepsOn", "confirmTurnsOff"):
+for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting", "editorShowsMarkdown", "cleanCancelNoAsk", "escapeAsks", "dirtyCancelAsks", "declineKeepsDraft", "switchAsks", "editedMarkShown", "regenerateShownWhenEdited", "revertShown", "regenerateAsks", "undoShown", "undoRestored", "retranscribeShown", "retranscribeWarns", "progressShown", "doneShown", "deleteAudioAsks", "audioDeleted", "incompleteNote", "audioChip", "splitShown", "keepAudioOn", "keepOffAsks", "cancelKeepsOn", "confirmTurnsOff", "researchListed", "folderShown", "folderCleared"):
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 cmds = open(sys.argv[2]).read()
 log_lines = cmds.splitlines()
+# Project folder (#180): Clear sends one profiles.folder with an empty path for the selected profile.
+folders = [l for l in log_lines if l.startswith("payload profiles.folder ")]
+if folders != ['payload profiles.folder {"name": "Backend interview", "path": ""}']:
+    bad.append("profiles.folder payloads: " + repr(folders))
 # Notes edit (#151): one save to meeting 3; Regenerate sent once, only after confirming, with the flag; Undo.
 edits = [l for l in log_lines if l.startswith("payload notes.edit ")]
 if len(edits) != 1 or '"meeting": "3"' not in edits[0] or "Owner fix" not in edits[0]:
