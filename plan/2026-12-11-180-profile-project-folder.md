@@ -295,3 +295,4 @@ None yet.
 ## Evidence
 
 ## Review triage
+- codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)
