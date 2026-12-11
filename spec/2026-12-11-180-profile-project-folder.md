@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 180
 intent: intent/2026-12-11-180-profile-project-folder.md
 ---
