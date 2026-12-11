@@ -231,7 +231,6 @@ CREATE TABLE IF NOT EXISTS context_profiles (
 , name TEXT NOT NULL
 , personal_context TEXT NOT NULL DEFAULT ''
 , meeting_context TEXT NOT NULL DEFAULT ''
-, project_folder TEXT NOT NULL DEFAULT ''
 , updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 , PRIMARY KEY (id)
 );

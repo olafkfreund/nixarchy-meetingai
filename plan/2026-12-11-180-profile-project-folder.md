@@ -360,6 +360,11 @@ Revert the merge commit:
   `tests/provider_flow.rs` only add `research: None` to their `TurnContext`;
   `src/daemon/nix_settings.rs` validates the two new keys for Nix-fixed
   settings (a bool and at most 500 characters).
+- CI fixes: `src/db/schema/schema.sql` is left unchanged, like every other
+  migrated column; the additive-columns loop in `src/db/mod.rs` adds
+  `project_folder` to new and old databases alike (`tests/old_data.rs` compares
+  their schemas). `tests/mcp_flow.rs` counts the MCP tools: now 21, and checks
+  the two project tools are read-only.
 
 ## Evidence
 
@@ -380,6 +385,9 @@ Revert the merge commit:
 - 5 red: the same smoke run with the first folderCleared check → "FAIL (lines): folderCleared: want True, got False" (the harness's find() skips hidden items; the check, not the UI, was wrong)
 - 5: `nix develop .#shell --command bash shell/tests/lint.sh` → exit 0, no finding in Library.qml or Client.qml
 - 6: README.md "Project folder" and "Research tools" sections, read through: no meeting content
+- 1 red: PR #181 CI `rust` → tests/old_data.rs a_new_database_has_the_same_schema_as_the_old_one failed (column in schema.sql and in the migration)
+- 4 red: PR #181 CI `rust` → tests/mcp_flow.rs failed: left 21, right 19 tools
+- 1, 4: `cargo test --no-fail-fast` with every `--test` file → all pass (daemon_flow, live_speech, mcp_flow, network_resilience, old_data, parakeet_decode, provider_flow, recap_rolling, voice_model)
 
 ## Review triage
 - codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)
