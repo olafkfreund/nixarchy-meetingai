@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Files indexed per folder at most; past it the scan stops and is marked partial.
 pub const MAX_FILES: usize = 5_000;
@@ -166,7 +166,11 @@ impl Index {
         }
         let folder_text = folder.to_string_lossy().into_owned();
         let mut c = self.connection()?;
-        let tx = c.transaction().map_err(|e| e.to_string())?;
+        // Take the write lock first: a deferred read-then-write fails at once ("database is
+        // locked") when another scan commits in between, instead of waiting its turn.
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let known_folder: Option<String> = tx
             .query_row(
                 "SELECT folder FROM scans WHERE profile=?1",
@@ -616,6 +620,24 @@ mod tests {
         assert_eq!(paths(&index, "pangolin"), ["a.md"]);
         assert!(started.elapsed() < Duration::from_secs(1));
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn two_scans_at_once_wait_for_each_other() {
+        let (folder, _store, index) = setup();
+        for i in 0..200 {
+            folder.write(&format!("d/{i}.md"), format!("tapir {i}").as_bytes());
+        }
+        let index = std::sync::Arc::new(index);
+        let scans: Vec<_> = (0..4)
+            .map(|_| {
+                let (index, path) = (index.clone(), folder.0.clone());
+                std::thread::spawn(move || index.refresh("p", &path))
+            })
+            .collect();
+        for scan in scans {
+            assert_eq!(scan.join().unwrap().unwrap().files, 200);
+        }
     }
 
     #[test]

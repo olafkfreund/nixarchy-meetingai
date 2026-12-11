@@ -303,6 +303,16 @@ Revert the merge commit:
   does), wrapped in `catch_unwind` because that crate panics on some malformed
   PDFs. Search words are sent as FTS5 phrases of their alphanumeric parts,
   because the tokenizer splits `err_x_42` into separate tokens.
+- Step 3: the block is built by `Daemon::project_block` before `begin_send`
+  (which holds the session lock) and passed in through its existing `extra`
+  argument, so the index search never runs under the lock; the budget subtracts
+  sources, profile text and attached documents the same way. A forced scan asked
+  for while one runs is queued (`ProjectScan.again`) and runs right after it,
+  reading the folder fresh: without it, selecting a profile (drop) then setting
+  its folder (scan) could leave the index empty. Scans take SQLite's write lock
+  up front (`BEGIN IMMEDIATE`), so a notes scan and a daemon scan wait for each
+  other instead of failing with "database is locked". The notes path rescans
+  inline before searching (it already runs in the background).
 
 ## Evidence
 
@@ -310,6 +320,11 @@ Revert the merge commit:
 - 2: `cargo test --lib project::` → 7 passed, 0 failed (secrets, ignore rules, caps, edits and deletions, error string with path and budget, search during a write, chunking)
 - 2 red: `cargo test --lib project::` before the phrase fix → 1 failed: search_finds_an_error_with_its_path_within_budget (no hit for err_flux_capacitor_42)
 - 2: `cargo clippy --all-targets -- -D warnings` → no warnings
+- 3: `cargo test --lib -- two_scans project_excerpts project::` → 11 passed, 0 failed (4 modes + recipe + no folder/no context/no match, Interviewer line, notes block, scans waiting for each other)
+- 3 red: `cargo test --lib two_scans` before BEGIN IMMEDIATE → 1 failed: "database is locked"
+- 3 red: `cargo test` before the queued rescan → project_excerpts_reach_every_mode_and_recipes_only_with_a_folder failed (late "drop" scan emptied the index)
+- 3: `cargo test` → 861 passed, 4 failed: dropping_the_future_kills_the_group, discovery_reuses_fresh_cache…, refresh_failure_preserves_the_saved_row, concurrent_first_opens_share_one_key; each passes alone, and `cargo test --lib` on main fails the same way under load (refresh_failure_preserves_the_saved_row, database_daemon_lock_is_exclusive_until_released): pre-existing timing flakes on p620
+- 3: `cargo clippy --all-targets -- -D warnings` → no warnings
 
 ## Review triage
 - codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)
