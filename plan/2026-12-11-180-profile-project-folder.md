@@ -356,6 +356,10 @@ Revert the merge commit:
   `profiles.indexed` event, so the indexed count appears when a scan ends; the
   smoke case lives in `shell/tests/harness-lines.qml` (also not listed), which
   drives the Library, and the smoke script's picker check now expects 5 pickers.
+- Files outside the plan's list: `src/ai/titling.rs` and
+  `tests/provider_flow.rs` only add `research: None` to their `TurnContext`;
+  `src/daemon/nix_settings.rs` validates the two new keys for Nix-fixed
+  settings (a bool and at most 500 characters).
 
 ## Evidence
 
