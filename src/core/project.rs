@@ -375,6 +375,54 @@ impl Index {
     }
 }
 
+impl Index {
+    /// An indexed file's text in line order from `from_line` (1-based), at most `max_chars`
+    /// characters, and the line to continue from when more is left. Only paths the scan
+    /// kept are readable, so secrets, ignored, oversize and outside files never are.
+    pub fn read(
+        &self,
+        profile: &str,
+        path: &str,
+        from_line: usize,
+        max_chars: usize,
+    ) -> Result<Option<(String, Option<usize>)>, String> {
+        let c = self.connection()?;
+        let known: bool = c
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM files WHERE profile=?1 AND path=?2",
+                params![profile, path],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !known {
+            return Ok(None);
+        }
+        let mut s = c
+            .prepare(
+                "SELECT first,last,body FROM chunks WHERE profile=?1 AND path=?2 AND last>=?3
+                 ORDER BY first, rowid",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = s
+            .query_map(params![profile, path, from_line as i64], |r| {
+                Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(2)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut text = String::new();
+        let mut len = 0;
+        for row in rows {
+            let (first, body) = row.map_err(|e| e.to_string())?;
+            let n = body.chars().count();
+            if len > 0 && len + n > max_chars {
+                return Ok(Some((text, Some(first))));
+            }
+            text.extend(body.chars().take(max_chars - len));
+            len += n.min(max_chars - len);
+        }
+        Ok(Some((text, None)))
+    }
+}
+
 /// A file's text, or None for binary, unreadable or empty files.
 fn read_text(path: &Path, kind: Kind) -> Option<String> {
     let mut bytes = Vec::new();
@@ -638,6 +686,31 @@ mod tests {
         for scan in scans {
             assert_eq!(scan.join().unwrap().unwrap().files, 200);
         }
+    }
+
+    #[test]
+    fn read_returns_only_indexed_files_in_pages() {
+        let (folder, _store, index) = setup();
+        let long: String = (1..=400)
+            .map(|i| format!("line {i} of the guide\n"))
+            .collect();
+        folder.write("docs/guide.md", long.as_bytes());
+        folder.write(".env", b"TOKEN=x");
+        folder.write("ignored.md", b"x");
+        folder.write(".gitignore", b"ignored.md\n");
+        index.refresh("p", &folder.0).unwrap();
+        let (first, next) = index.read("p", "docs/guide.md", 1, 3_000).unwrap().unwrap();
+        assert!(first.starts_with("line 1 of") && first.chars().count() <= 3_000);
+        let next = next.expect("more to read");
+        let (rest, _) = index
+            .read("p", "docs/guide.md", next, 100_000)
+            .unwrap()
+            .unwrap();
+        assert!(rest.contains("line 400 of the guide"));
+        for path in [".env", "ignored.md", "missing.md", "../x", "/etc/hostname"] {
+            assert_eq!(index.read("p", path, 1, 1_000).unwrap(), None, "{path}");
+        }
+        assert_eq!(index.read("q", "docs/guide.md", 1, 1_000).unwrap(), None);
     }
 
     #[test]

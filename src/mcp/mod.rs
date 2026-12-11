@@ -344,6 +344,24 @@ struct TranscriptArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct ProjectSearchArgs {
+    /// Words to look for in the selected profile's project folder (names, errors, topics).
+    query: String,
+    /// Maximum excerpts to return (default 10, at most 10).
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ProjectReadArgs {
+    /// A file's path inside the project folder, exactly as project_search lists it.
+    path: String,
+    /// First line to return (default 1); pass next_line from the last result to go on.
+    from_line: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct TranscriptSearchArgs {
     /// Text to find in transcript lines (at least 2 characters).
     query: String,
@@ -552,6 +570,57 @@ impl Server {
         done(request("transcript.search", args).await.map(|data| {
             let lines = data.as_array().cloned().unwrap_or_default();
             (lines_text(&lines), data)
+        }))
+    }
+
+    #[tool(
+        description = "Search the selected profile's project folder (docs, code, runbooks) and return the best matching excerpts with their file paths and lines. Secrets and ignored files are never indexed.",
+        annotations(read_only_hint = true)
+    )]
+    async fn project_search(&self, Parameters(a): Parameters<ProjectSearchArgs>) -> CallToolResult {
+        let mut args = json!({"query": a.query});
+        if let Some(n) = a.limit {
+            args["limit"] = n.into();
+        }
+        done(request("project.search", args).await.map(|data| {
+            let text = data
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| {
+                    format!(
+                        "[{}:{}-{}]\n{}",
+                        c["path"].as_str().unwrap_or_default(),
+                        c["lines"][0],
+                        c["lines"][1],
+                        c["text"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (
+                if text.is_empty() {
+                    "No matches in the project folder.".into()
+                } else {
+                    text
+                },
+                data,
+            )
+        }))
+    }
+
+    #[tool(
+        description = "Read one file of the selected profile's project folder by the path project_search gave, up to 20000 characters from from_line; next_line says where to continue.",
+        annotations(read_only_hint = true)
+    )]
+    async fn project_read(&self, Parameters(a): Parameters<ProjectReadArgs>) -> CallToolResult {
+        let mut args = json!({"path": a.path});
+        if let Some(n) = a.from_line {
+            args["from_line"] = n.into();
+        }
+        done(request("project.read", args).await.map(|data| {
+            let text = data["text"].as_str().unwrap_or_default().to_owned();
+            (text, data)
         }))
     }
 
@@ -851,7 +920,7 @@ impl ServerHandler for Server {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "Live meeting copilot. Use meeting_status first; poll transcript_get with after_line during a meeting, or use transcript_search to find saved lines.",
+            "Live meeting copilot. Use meeting_status first; poll transcript_get with after_line during a meeting, or use transcript_search to find saved lines. project_search and project_read look things up in the selected profile's project folder.",
         )
     }
 

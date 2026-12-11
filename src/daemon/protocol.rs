@@ -448,6 +448,20 @@ pub struct ProfileFolder {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ProjectSearch {
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectRead {
+    pub path: String,
+    #[serde(default)]
+    pub from_line: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ProfileDetach {
     pub name: String,
     pub id: i64,

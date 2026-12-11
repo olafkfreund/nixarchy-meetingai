@@ -541,6 +541,7 @@ async fn ask(provider: &NotesProvider<'_>, system: String, user: String) -> Resu
     let context = engine::TurnContext {
         system: Some(system),
         images: Vec::new(),
+        research: None,
     };
     // `_keep` holds the sender but never signals, so this turn only ends by finishing or timing out.
     let (_keep, cancel) = tokio::sync::watch::channel(false);
@@ -1033,9 +1034,16 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
     .unwrap_or_default()
 }
 
-/// The title's key words, then the 8 most frequent words of 4 letters or more in `text`.
+/// The title's words, then the most frequent words in `text`, all of 4 letters or more,
+/// 16 at most.
 fn project_words(title: &str, text: &str) -> Vec<String> {
-    let mut words = crate::daemon::ask::key_words(title);
+    let mut words: Vec<String> = Vec::new();
+    for word in title.split(|c: char| !c.is_alphanumeric()) {
+        let word = word.to_lowercase();
+        if word.chars().count() >= 4 && !words.contains(&word) {
+            words.push(word);
+        }
+    }
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for word in text.split(|c: char| !c.is_alphanumeric()) {
         if word.chars().count() >= 4 {

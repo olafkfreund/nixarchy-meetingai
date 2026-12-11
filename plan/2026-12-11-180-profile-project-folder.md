@@ -339,6 +339,17 @@ Revert the merge commit:
   up front (`BEGIN IMMEDIATE`), so a notes scan and a daemon scan wait for each
   other instead of failing with "database is locked". The notes path rescans
   inline before searching (it already runs in the background).
+- Step 4: `research_allowed` is stored as one comma-separated string, like
+  `capture_exclude_apps`, and `Settings::research_allowed()` returns the
+  validated `(server, tool)` pairs; `TurnContext.research` carries those pairs.
+  With research off, `--strict-mcp-config` is still passed, now at the end of the
+  argv. The 90 s cutoff applies to the Claude Code CLI only (Codex, agy and
+  OpenCode keep their own limits). The notes path picks its title words itself
+  (4+ letters) instead of `ask::key_words`, so `ai` gains no dependency on
+  `daemon`, and the cutoff message is inline for the same reason. The live
+  check used a fake daemon socket in the scratch dir, because the installed
+  daemon was recording a meeting and a second real daemon could have picked up
+  the call.
 
 ## Evidence
 
@@ -352,6 +363,9 @@ Revert the merge commit:
 - 3: `cargo test` → 861 passed, 4 failed: dropping_the_future_kills_the_group, discovery_reuses_fresh_cache…, refresh_failure_preserves_the_saved_row, concurrent_first_opens_share_one_key; each passes alone, and `cargo test --lib` on main fails the same way under load (refresh_failure_preserves_the_saved_row, database_daemon_lock_is_exclusive_until_released): pre-existing timing flakes on p620
 - 3: `cargo clippy --all-targets -- -D warnings` → no warnings
 - 4 red: live probe with the first planned argv (`--tools Read,Grep,Glob,Skill --add-dir <proj> --allowedTools "Read(<proj>/**)" …`, claude 2.1.341, haiku) → Read of a scratch file outside the folder returned its contents and Read of /etc/hostname returned "p620"; Bash absent; unlisted mcp__llm-index__status refused. Read is not confined, so the spec was amended.
+- 4: `cargo test --lib -- project research argv_follows settings profiles` → 0 failed (project.read/search from app, agent and mcp origins, refusals of .env, ../, /etc/hostname, docs/../.env, missing and empty paths, no-profile error; claude_args off/on; research_allowed parsing)
+- 4: live check, claude 2.1.341 haiku, final argv (`--tools Skill --mcp-config <nixarchy_project = target/debug/nixarchy-meetingai mcp> --allowedTools Skill mcp__nixarchy_project__project_search mcp__nixarchy_project__project_read`) against a fake daemon socket → project_read returned the folder file ("MANGO-913", daemon saw project.read notes.md); Read of /etc/hostname: no Read tool; Bash: no Bash tool; unlisted mcp__llm-index__status: refused
+- 4: `cargo clippy --all-targets -- -D warnings` → no warnings
 
 ## Review triage
 - codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)

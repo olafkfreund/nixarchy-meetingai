@@ -239,6 +239,11 @@ pub struct Settings {
     pub calendar_enabled: bool,
     /// Offer to save a follow-up email recipe answer as a Gmail draft through `gog` (#154).
     pub gmail_drafts: bool,
+    /// Let Claude Code use the project folder tools, skills and `research_allowed` MCP tools
+    /// on Ask and recipes (#180). Off by default.
+    pub research_tools: bool,
+    /// The user's MCP tools Claude Code may call, as comma-separated `server/tool` entries.
+    pub research_allowed: String,
     pub chat_model: String,
     /// Provider and model for automatic live answers.
     pub live_provider: String,
@@ -305,6 +310,8 @@ impl Default for Settings {
             parakeet_hotwords: false,
             calendar_enabled: false,
             gmail_drafts: false,
+            research_tools: false,
+            research_allowed: String::new(),
             chat_model: "sonnet".into(),
             live_provider: "claude-sub".into(),
             live_model: "haiku".into(),
@@ -343,6 +350,8 @@ mod keys {
     pub const PARAKEET_HOTWORDS: &str = "parakeet_hotwords";
     pub const CALENDAR_ENABLED: &str = "calendar_enabled";
     pub const GMAIL_DRAFTS: &str = "gmail_drafts";
+    pub const RESEARCH_TOOLS: &str = "research_tools";
+    pub const RESEARCH_ALLOWED: &str = "research_allowed";
     pub const CHAT_MODEL: &str = "chat_model";
     pub const MEETING_MODE: &str = "meeting_mode";
     pub const TEXT_SCALE: &str = "text_scale";
@@ -377,6 +386,22 @@ impl Settings {
             .split(',')
             .map(|a| a.trim().to_lowercase())
             .filter(|a| !a.is_empty())
+            .collect()
+    }
+
+    /// `research_allowed` as `server/tool` pairs; entries with other characters are dropped,
+    /// so nothing but a plain tool name can reach Claude Code's argv.
+    pub fn research_allowed(&self) -> Vec<(String, String)> {
+        let plain = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        };
+        self.research_allowed
+            .split(',')
+            .filter_map(|entry| entry.trim().split_once('/'))
+            .filter(|(server, tool)| plain(server) && plain(tool))
+            .map(|(server, tool)| (server.to_owned(), tool.to_owned()))
             .collect()
     }
 
@@ -470,6 +495,8 @@ impl Settings {
                 .clamp(1, 168),
             calendar_enabled: flag(keys::CALENDAR_ENABLED, defaults.calendar_enabled),
             gmail_drafts: flag(keys::GMAIL_DRAFTS, defaults.gmail_drafts),
+            research_tools: flag(keys::RESEARCH_TOOLS, defaults.research_tools),
+            research_allowed: text(keys::RESEARCH_ALLOWED, &defaults.research_allowed),
             chat_model: text(keys::CHAT_MODEL, &defaults.chat_model),
             live_provider: text("live_provider", &defaults.live_provider),
             live_model: text("live_model", &defaults.live_model),
@@ -494,7 +521,7 @@ impl Settings {
         })
     }
 
-    fn pairs(&self) -> [(&'static str, String); 53] {
+    fn pairs(&self) -> [(&'static str, String); 55] {
         [
             ("chat_provider", self.chat_provider.clone()),
             ("reduce_motion", self.reduce_motion.to_string()),
@@ -566,6 +593,8 @@ impl Settings {
             ),
             (keys::CALENDAR_ENABLED, self.calendar_enabled.to_string()),
             (keys::GMAIL_DRAFTS, self.gmail_drafts.to_string()),
+            (keys::RESEARCH_TOOLS, self.research_tools.to_string()),
+            (keys::RESEARCH_ALLOWED, self.research_allowed.clone()),
             (keys::CHAT_MODEL, self.chat_model.clone()),
             ("live_provider", self.live_provider.clone()),
             ("live_model", self.live_model.clone()),
@@ -743,6 +772,8 @@ mod tests {
             parakeet_hotwords: true,
             calendar_enabled: true,
             gmail_drafts: true,
+            research_tools: true,
+            research_allowed: "llm-index/search".into(),
             chat_model: "opus".into(),
             live_provider: "agy-sub".into(),
             live_model: "flash".into(),
@@ -836,6 +867,22 @@ mod tests {
             Settings::load(&database).unwrap().capture_exclude(),
             ["nixi", "spotify", "firefox"]
         );
+    }
+
+    #[test]
+    fn research_allowed_keeps_only_plain_server_tool_pairs() {
+        let s = Settings {
+            research_allowed: " llm-index/search, bad, a/b/c, x y/z, ok_1/read-2 ,--x/$(rm)".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.research_allowed(),
+            [
+                ("llm-index".to_owned(), "search".to_owned()),
+                ("ok_1".to_owned(), "read-2".to_owned())
+            ]
+        );
+        assert!(!Settings::default().research_tools);
     }
 
     #[test]

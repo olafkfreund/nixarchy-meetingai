@@ -41,6 +41,9 @@ pub enum ChatError {
 pub struct TurnContext {
     pub system: Option<String>,
     pub images: Vec<String>,
+    /// Research tools for this turn (#180): the user's allowed `(server, tool)` MCP tools.
+    /// Only the Claude Code CLI acts on it; None keeps every tool off.
+    pub research: Option<Vec<(String, String)>>,
 }
 
 pub fn loading_http_client() -> reqwest::Client {
@@ -632,6 +635,7 @@ mod tests {
                 &TurnContext {
                     system: None,
                     images: Vec::new(),
+                    research: None,
                 },
                 true,
             )
@@ -650,6 +654,7 @@ mod tests {
         let ctx = TurnContext {
             system: Some("Reply tersely.".into()),
             images: Vec::new(),
+            research: None,
         };
         let body = encode_request_payload(*provider, &config, &history, &ctx, true);
         assert_eq!(body["stream"], true);
@@ -677,6 +682,7 @@ mod tests {
         let ctx = TurnContext {
             system: None,
             images: vec!["IMG_ONE".into(), "IMG_TWO".into()],
+            research: None,
         };
         let body = encode_request_payload(*provider, &config, &history, &ctx, true);
         let parts = body["messages"][0]["content"].as_array().unwrap();
@@ -707,6 +713,7 @@ mod tests {
         let ctx = TurnContext {
             system: None,
             images: vec!["BASE64_PNG".into()],
+            research: None,
         };
         let body = encode_request_payload(*provider, &config, &history, &ctx, true);
         let msgs = body["messages"].as_array().unwrap();
@@ -812,6 +819,7 @@ mod tests {
         let ctx = TurnContext {
             system: Some("Context system note.".into()),
             images: vec!["RAW_PNG".into()],
+            research: None,
         };
         let body = encode_request_payload(provider, &config, &history, &ctx, true);
         assert_eq!(body["max_tokens"], 4096);
