@@ -1,0 +1,297 @@
+---
+status: draft
+issue: 180
+spec: spec/2026-12-11-180-profile-project-folder.md
+coders:
+  2: codex   # independent: needs no other step, passes its own unit tests alone; small tricky logic goes to Codex
+  5: coder   # independent once step 1 is done: the shell smoke test checks it alone
+tiers:
+  1: "standard — schema column, validation and protocol command, with unit tests"
+  2: "heavy — the secret denylist is a security boundary for what leaves the machine"
+  3: "heavy — scans run off the session lock (concurrency) and touch every mode's prompt"
+  4: "heavy — opens the CLI tool lockdown, a security boundary"
+  5: "standard — new QML rows and fake-daemon commands, checked by the smoke test"
+  6: "light — README section, no code"
+reviewers:
+  - codex          # plan review: agent-team default, the plan has heavy steps
+  - codex (diff)   # diff review: a provider other than the Claude steps' implementer; step 2 is Codex's, so the review is told to weigh it fresh
+files:
+  - plan/2026-12-11-180-profile-project-folder.md
+  - Cargo.toml                       # ignore crate
+  - Cargo.lock
+  - src/core/project.rs              # new: scan, filter, chunk, index, search
+  - src/core/mod.rs                  # module export
+  - src/core/context.rs              # append_project
+  - src/core/models/settings.rs      # research_tools, research_allowed
+  - src/db/mod.rs                    # project_folder column
+  - src/db/schema/schema.sql
+  - src/db/repos/profiles.rs
+  - src/daemon/protocol.rs           # ProfileFolder
+  - src/daemon/session.rs            # commands, refresh triggers, prompt block, research context
+  - src/ai/recap.rs                  # notes prompt block
+  - src/ai/chat/engine.rs            # TurnContext.research
+  - src/ai/chat/cli.rs               # claude_args research flags, 90 s bound
+  - shell/Library.qml                # folder row, research tools settings
+  - shell/tests/fake-daemon.py
+  - shell/tests/smoke.sh
+  - README.md
+dependencies:
+  - Cargo.toml
+  - Cargo.lock
+---
+
+# Plan: a project folder on every profile
+
+## Summary of the approved decisions
+
+- Each profile has one project folder: the `project_folder` column on
+  `context_profiles`, set with `profiles.folder {name, path}`; an empty
+  path clears it. The path must be absolute, a directory, and not `/` or
+  the home folder itself.
+- The folder is indexed into its own SQLite file, `project-index.sqlite`,
+  beside the main database (`Options::vault_dir`):
+  - tables `files(profile, path, mtime, size)` and FTS5
+    `chunks(profile UNINDEXED, path UNINDEXED, body)`;
+  - scanned with the `ignore` crate, which honours `.gitignore`,
+    `.ignore` and hidden files;
+  - always skipped: `.git`, `target`, `node_modules`, `dist`, `build`,
+    `.venv` and `__pycache__`;
+  - secrets never read: `.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+    `*.kdbx`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.npmrc`, `.pypirc`,
+    `*credential*`, `*secret*`, and anything under `.ssh`, `.gnupg` or
+    `.aws`;
+  - text files by extension up to 1 MB, PDFs up to 10 MB through
+    `pdf-extract`; a file with a NUL byte in its first 8 KB is skipped;
+  - caps per folder: 5,000 files and 50 MB of text, past which the scan
+    stops and the folder is reported as partial;
+  - chunks of about 1,500 characters, cut on line breaks, labelled with
+    path and line range.
+- Refresh is incremental (by mtime and size, dropping deleted files). It
+  runs when the folder is set, when the profile is selected, at meeting
+  start, before notes, and on an Ask when the last scan is over 60 s old.
+  It runs on a blocking thread, never under the session lock, and lookups
+  never wait for it.
+- Search: FTS5 `bm25` over `ask::key_words`, returning chunks until the
+  budget is spent:
+  - live answers and Ask: 12,000 characters, words from the question;
+  - recipes: 16,000, words from the recipe prompt plus the meeting title;
+  - notes: 16,000, words from the meeting title plus the most frequent
+    words of the partial notes.
+  Every budget comes out of `MAX_TOTAL_CHARS` (64,000), after the profile
+  text and attached documents.
+- One prompt block, `context::append_project`, framed as untrusted data
+  and asking the AI to cite files as `[path]`. It is added in code, never
+  written into editable prompt text:
+  - after `system_prompt` in the chat send path, which covers all four
+    modes, live answers, Ask and recipes;
+  - to the mode's recap prompt in `recap.rs`, which covers notes and
+    items.
+  In Interviewer mode it adds that the files are never evidence about the
+  candidate. With no folder or no match, prompts are byte-identical to
+  today's.
+- Research tools: the settings `research_tools` (default off) and
+  `research_allowed` (a list of `server/tool` entries). They apply to the
+  Claude Code provider and user-initiated turns only (Ask and recipes).
+  `claude_args` then:
+  - swaps `--tools ""` for `--tools Read,Grep,Glob,Skill`;
+  - adds `--add-dir <folder>`;
+  - adds `--allowedTools` with `Read(<folder>/**)`, `Grep(<folder>/**)`,
+    `Glob(<folder>/**)`, `Skill` and `mcp__<server>__<tool>` for each
+    allowed entry;
+  - drops `--strict-mcp-config`, and keeps hooks disabled.
+  A research turn is bounded at 90 s and then shows `TIMED_OUT`.
+- UI: a Project folder row in the profile pane (name, path tooltip,
+  index state, Choose… with a `FolderDialog`, Clear). The AI settings get
+  a "Research tools (Claude Code only)" switch and an allowed-tools list,
+  with a note to allow read-only tools only.
+- Accepted in the spec: the app enforces read-only for built-in tools
+  only; for MCP tools it relies on the user's list. The `ignore` crate is
+  a new dependency.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 Profiles page sets, shows and clears a project folder on any profile | profiles unit tests; `shell/tests/smoke.sh` folder case; live pick | pre-merge |
+| O2 Every mode and recipe prompt carries the folder block; none without a folder | `system_prompt` tests for 4 modes + recipe; byte-equal test without folder | pre-merge |
+| O3 Ask about the project answers from matching files and cites them | project search test with a made-up error string; live Ask on this repo | pre-merge |
+| O4 Notes and recipes draw on matching files; items name the file | recap test with a fixture folder; live notes of a test meeting | pre-merge |
+| O5 Opt-in research tools with Claude Code, read-only built-ins, allowed MCP tools only | `claude_args` tests; live CLI refusal check | pre-merge |
+| O6 File edits are picked up without re-attaching | rescan test: edited, deleted files | pre-merge |
+| O7 Only relevant, non-secret parts within budget; large folders do not stall | denylist, gitignore, caps, budget tests; lookup-during-scan test | pre-merge |
+
+## Steps
+
+1. Storage and protocol:
+   - `src/db/schema/schema.sql` (the `context_profiles` table):
+     `project_folder TEXT NOT NULL DEFAULT ''`;
+   - `src/db/mod.rs` `prepare`: an upgrade block after the
+     `candidate_documents.mime` check, following the `pragma_table_info`
+     pattern;
+   - `src/db/repos/profiles.rs`: the `Profile.project_folder` field in
+     `list`, `selected` and `save`, plus
+     `set_folder(c, id, path) -> Result<(), String>` with the path
+     checks;
+   - `src/daemon/protocol.rs`: `ProfileFolder {name, path}`;
+   - `src/daemon/session.rs`: the `profiles.list` arm (around line 8779)
+     returns `project_folder`, and a new `profiles.folder` arm sits beside
+     `profiles.attach` (around line 10496).
+   → verify by `cargo test profiles` (new tests: round trip; `/`, home,
+   relative path and missing directory rejected; empty clears).
+   Deps: none
+   Traps: every `Profile { .. }` literal (in `recap.rs` tests and
+   `session.rs` tests) needs the new field, so grep `Profile {` before
+   building. The migration must stay inside the `BEGIN IMMEDIATE` block.
+
+2. `src/core/project.rs` (new) and the `ignore` dependency:
+   - `Index::open(path)` creates both tables;
+   - `refresh(&Index, profile, folder) -> Result<Stats, String>` does
+     the walk, filters, caps, chunks and incremental upsert/delete in one
+     transaction;
+   - `search(&Index, profile, words, budget) -> Vec<Chunk{path, lines, text}>`;
+   - `Stats {files, partial, indexed_at}`.
+   Reuse `context::import`'s PDF path through a small shared
+   `extract_pdf(bytes)`, without copying it. Add `ignore` to `Cargo.toml`
+   and update `Cargo.lock`.
+   → verify by `cargo test project::` with tests for:
+   - the denylist (each pattern listed above);
+   - `.gitignore` and the fixed skip list;
+   - the binary skip, the size caps and the file cap (`partial`);
+   - an edit, then a rescan finding the new text and not the old;
+   - a deleted file dropped;
+   - search staying within the budget;
+   - a made-up error string found with its path.
+   All fixtures are temp folders with made-up text.
+   Deps: none
+   Traps: no meeting content in fixtures (public repo). `rusqlite` FTS5
+   is already enabled (`notes_fts`). The `nix/package.nix` build uses
+   `cargoLock.lockFile`, so the lockfile is enough and there is no hash to
+   bump.
+
+3. Wiring the daemon and prompts:
+   - `src/core/context.rs`: add `append_project(prompt, folder_name, chunks, interviewer)`
+     beside `append_documents`, writing nothing when `chunks` is empty.
+   - `src/daemon/session.rs`:
+     - hold `Arc<project::Index>`, opened at `vault_dir/project-index.sqlite`;
+     - add `fn refresh_project(self: &Arc<Self>, profile)`, which
+       spawns `spawn_blocking` and keeps the profile id, last-scan time
+       and stats in a `parking_lot::Mutex<HashMap>` outside `Inner`;
+     - call it from `profiles.folder`, `profiles.select`,
+       `start_meeting` and the Ask path (when the last scan is over
+       60 s old);
+     - in the chat send path, right after `self.system_prompt(...)`
+       (around line 3860) and before `extra`, search with the question's
+       key words (or, for a recipe turn, the recipe prompt plus the
+       meeting title) and call `append_project` with a budget of
+       `min(12_000 or 16_000, MAX_TOTAL_CHARS - used)`;
+     - `profiles.list` reports `files`, `partial`, `indexed_at` and
+       `error`.
+   - `src/ai/recap.rs` (around line 1174, where the mode's recap prompt
+     is chosen): open the index beside `path`, build the block from the
+     meeting title plus the top words of the partial notes, and append it
+     to `prompt`, so every `consolidate_prompts` caller gets it.
+   → verify by `cargo test`, with new tests for:
+   - each of the 4 modes and a recipe send carrying the block when a
+     folder is set;
+   - the prompt being byte-equal to today's without a folder;
+   - Interviewer mode carrying the extra line;
+   - the recap prompt carrying the block;
+   - a search returning while a refresh holds a long scan, using a test
+     hook in the walk.
+   Deps: 1, 2
+   Traps:
+   - never hold `self.inner` across the scan or the search;
+   - search with a short-lived read of the index only;
+   - `system_prompt` has 10 callers, so do not change its signature (the
+     block goes after it);
+   - follow-up questions (around line 4101) do not get the block.
+
+4. Research tools for Claude Code:
+   - `src/core/models/settings.rs`: the `research_tools` (bool) and
+     `research_allowed` (`Vec<String>`) keys, loaded and saved like the
+     neighbouring settings;
+   - `src/ai/chat/engine.rs`: `TurnContext.research: Option<Research{folder: PathBuf, allowed: Vec<String>}>`,
+     `None` at the other `TurnContext` sites (session.rs around lines
+     4101, 7938 and 8990);
+   - `src/ai/chat/cli.rs`:
+     `claude_args(model, system_file, research: Option<&Research>)`,
+     whose `None` case gives an unchanged argv; validate each allowed
+     entry as `^[A-Za-z0-9_-]+/[A-Za-z0-9_-]+$` and drop the rest;
+     apply the 90 s bound on a research turn;
+   - `src/daemon/session.rs`: set `research` only for a user-initiated
+     turn (not `automatic`), with the Claude Code provider, the setting
+     on and a folder set, and add the "folder first, name the tool"
+     sentence to the system prompt.
+   First, a live check against the installed `claude` in a scratch dir
+   (red before the change): with the new flags,
+   - `Read` of a file inside the folder succeeds;
+   - `Read` of `/etc/hostname`, a Bash call and an unlisted MCP tool are
+     refused in `-p` mode, with no hang.
+   → verify by the live check and by `cargo test cli::`
+   (`claude_args` with research `None` equal to today's argv; with
+   research, the expected flags; bad entries dropped).
+   Deps: 1, 3
+   Traps:
+   - if `Read(<path>/**)` does not limit reads in the installed CLI,
+     stop and go back to the spec; do not widen;
+   - Codex, agy and OpenCode argv must not change;
+   - no `/tmp/nm.*` wildcards in probes;
+   - no load on p620.
+
+5. UI:
+   - `shell/Library.qml` profile pane, after the Documents block (around
+     line 1656): a Project folder row with the name, a path tooltip, the
+     index state, Choose… (a `FolderDialog` with
+     `root.pickerShown("profileFolder", visible)`, decoding `file://`
+     like `attachDialog`) and Clear, both sending `profiles.folder`;
+   - in the provider settings section (around line 1827): a "Research
+     tools (Claude Code only)" switch and an allowed-tools text list via
+     `root.client.setSetting`, with the read-only note;
+   - `shell/tests/fake-daemon.py` `profiles_cmd`: handle `profiles.folder`
+     and add `project_folder`, `files` and `partial` to profiles;
+   - `shell/tests/smoke.sh`: a case that sets and clears a folder.
+   → verify by `shell/tests/smoke.sh` passing.
+   Deps: 1
+   Traps:
+   - run shell probes through `headless.sh`, never quickshell directly;
+   - no `/tmp/nm.*` wildcards;
+   - PlainText for user-supplied paths.
+
+6. `README.md`: a "Project folder" part in the Profiles section (around
+   line 465) and in Providers, covering:
+   - what is indexed and skipped;
+   - that folder text goes to the chosen provider;
+   - research tools (opt-in, Claude Code only, allow read-only tools).
+   → verify by a read-through; no meeting content.
+   Deps: 3, 4
+   Traps: none
+
+## Post-merge
+
+None: the daemon picks the change up on the next package update.
+
+## Tests
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+shell/tests/smoke.sh
+```
+
+All must pass. Then the live checks: the step 4 CLI refusal check, and
+an Ask about this repository with a folder set.
+
+## Rollback
+
+Revert the merge commit:
+- the `project_folder` column stays, unused, with a harmless default;
+- `project-index.sqlite` can be deleted;
+- research tools are off by default, so the CLI argv returns to today's.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
