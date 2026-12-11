@@ -290,9 +290,18 @@ Revert the merge commit:
 
 ## Deviations
 
-None yet.
+- Step 1: the folder is not a `Profile` field. `profiles::folder` and
+  `profiles::set_folder` read and write the column alone, so a plain
+  `profiles.save` or rename can never clear it and the six `Profile {}`
+  literals stay unchanged. The migration uses the existing additive-columns
+  loop in `src/db/mod.rs`. `set_folder` stores the canonical path.
+- Handoffs: agent-mcp could not start Codex in this session (`backend_failed`,
+  `backend_error`, `stale_server: true`, for both the step 2 scout and the
+  plan review), so per the handoff skill steps 2 and 5 return to the manager.
 
 ## Evidence
+
+- 1: `cargo test --lib profiles` → 6 passed, 0 failed (includes project_folder_is_checked_kept_and_cleared and the profiles.folder round trip)
 
 ## Review triage
 - codex r1: not obtained (agent-mcp run 220630e4 failed after 1 s: reason backend_failed, error backend_error, stale_server true; doctor --probe --backend codex all ok)

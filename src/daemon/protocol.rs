@@ -442,6 +442,12 @@ pub struct ProfileAttach {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ProfileFolder {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ProfileDetach {
     pub name: String,
     pub id: i64,

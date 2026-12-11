@@ -176,6 +176,11 @@ impl Database {
                 ("meetings", "split_from", "TEXT"),
                 ("series", "recurrence", "TEXT"),
                 ("meetings", "signal", "INTEGER"),
+                (
+                    "context_profiles",
+                    "project_folder",
+                    "TEXT NOT NULL DEFAULT ''",
+                ),
             ] {
                 let present: bool = connection.query_row(
                     "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",

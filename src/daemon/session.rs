@@ -8787,7 +8787,8 @@ impl Daemon {
                             .collect();
                         Ok(json!({"id": p.id, "name": p.name, "selected": Some(&p.id) == selected.as_ref(),
                                   "personal_context": p.personal_context, "meeting_context": p.meeting_context,
-                                  "documents": documents}))
+                                  "documents": documents,
+                                  "project_folder": profiles::folder(c, &p.id).map_err(|e| e.to_string())?}))
                     })
                     .collect::<Result<Vec<_>, String>>()
                     .map(Value::from)
@@ -8836,6 +8837,11 @@ impl Daemon {
                 p.name = a.new_name;
                 profiles::save(c, &p)?;
                 Ok(json!({}))
+            }
+            "profiles.folder" => {
+                let a: protocol::ProfileFolder = parse(args)?;
+                let path = profiles::set_folder(c, &find(&a.name)?.id, &a.path)?;
+                Ok(json!({"project_folder": path}))
             }
             "profiles.detach" => {
                 let a: protocol::ProfileDetach = parse(args)?;
@@ -10492,7 +10498,7 @@ impl Daemon {
             }
             "settings.search" => self.settings_search(&parse::<protocol::QueryArg>(args)?.query),
             "profiles.list" | "profiles.save" | "profiles.delete" | "profiles.select"
-            | "profiles.rename" | "profiles.detach" => self.profiles(cmd, args),
+            | "profiles.rename" | "profiles.detach" | "profiles.folder" => self.profiles(cmd, args),
             "profiles.attach" => self.profiles_attach(args).await,
             "prompts.reset" => self.prompts_reset(parse(args)?),
             "prompts.get" | "prompts.set" => {
@@ -11231,6 +11237,28 @@ mod routing_tests {
         )
         .await
         .unwrap();
+        let folder = std::env::temp_dir().join(format!("nm-pf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let set = call("profiles.folder", json!({"name": "Role", "path": folder}))
+            .await
+            .unwrap();
+        let listed = call("profiles.list", json!({})).await.unwrap();
+        let role = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "Role")
+            .unwrap();
+        assert_eq!(role["project_folder"], set["project_folder"]);
+        assert!(
+            call("profiles.folder", json!({"name": "Role", "path": "rel"}))
+                .await
+                .is_err()
+        );
+        call("profiles.folder", json!({"name": "Role", "path": ""}))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
         let id = list[0]["documents"][0]["id"].clone();
         call("profiles.detach", json!({"name": "Role", "id": id}))
             .await
