@@ -133,3 +133,4 @@ builds on this repository's own locked nixpkgs.
 - O3: `grep -c 'old.preConfigure' nix/sherpa-onnx.nix` → 0
 
 ## Review triage
+- codex-diff r1: 0 findings
