@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 185
 tiers:
   1: "light — one Nix file, the dependency list copied from nixpkgs' 1.13.8 package; checked by building sherpa-onnx under both nixpkgs revisions"
