@@ -120,8 +120,16 @@ builds on this repository's own locked nixpkgs.
 
 ## Deviations
 
-None yet.
+- The override takes a plain attribute set (`overrideAttrs { … }`), because nothing reads `old` any more; `lib` joins its arguments for `concatMapStringsSep`.
 
 ## Evidence
+
+- 1: nix/sherpa-onnx.nix
+- 1: `185-build.sh nix/sherpa-onnx.nix 0e38b80e89954d74990f056730ca713b6d95cdd6` → rc 0, /nix/store/a7kg263kb69qlh6gvlci930cmzkr72ia-sherpa-onnx-2.0.1
+- 1: `185-build.sh nix/sherpa-onnx.nix d3b13ad75cc492690728f9307e443dec9ef9a20e` → rc 0, /nix/store/kyhljwnzyl25siwgnqizl6w9vm5gsann-sherpa-onnx-2.0.1
+- 1 red: `185-build.sh <previous nix/sherpa-onnx.nix> 0e38b80e89954d74990f056730ca713b6d95cdd6` → rc 1, Build step for kaldi_decoder failed, kaldi-decoder.cmake:39, Could not resolve host: github.com
+- O1: `nix build --impure --expr '<nixpkgs 0e38b80e>.callPackage ./nix/sherpa-onnx.nix { }'` → rc 0
+- O2: `nix build .#checks.x86_64-linux.sherpa-version-match` → rc 0; the locked-nixpkgs build above → rc 0
+- O3: `grep -c 'old.preConfigure' nix/sherpa-onnx.nix` → 0
 
 ## Review triage
