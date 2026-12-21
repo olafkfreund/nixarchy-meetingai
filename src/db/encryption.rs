@@ -94,8 +94,9 @@ fn migrate(path: &Path, key: &[u8; 32]) -> Result<()> {
     result
 }
 
-pub(super) fn open(path: &Path) -> Result<Connection> {
-    let _guard = lock(&side(path, ".open.lock"))?;
+/// Also returns the open lock: other openers wait until the caller drops it.
+pub(super) fn open(path: &Path) -> Result<(Connection, fs::File)> {
+    let guard = lock(&side(path, ".open.lock"))?;
     let existed = path.exists();
     let mut file = open_private(path, false)?;
     let size = file.metadata()?.len();
@@ -139,7 +140,7 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     if plaintext {
         migrate(path, &key)?;
     }
-    unlock(path, &key)
+    Ok((unlock(path, &key)?, guard))
 }
 
 #[cfg(test)]
@@ -302,6 +303,44 @@ mod tests {
         }
         let db = Database::open(path).unwrap();
         assert_eq!(conversations::list(db.connection(), 20).unwrap().len(), 8);
+    }
+
+    /// Another opener must not get in between the key check and the end of `prepare`.
+    #[test]
+    fn an_open_keeps_the_lock_until_the_database_is_ready() {
+        let path = path();
+        drop(open(&path).unwrap());
+        let key: [u8; 32] = fs::read(side(&path, ".key")).unwrap().try_into().unwrap();
+        let reader = unlock(&path, &key).unwrap();
+        reader
+            .execute_batch("CREATE TABLE t (x); BEGIN; SELECT * FROM t")
+            .unwrap();
+        // The switch to WAL mode now waits for this reader, so the open below stops inside `prepare`.
+        let opener = {
+            let path = path.clone();
+            std::thread::spawn(move || Database::open(path).map(drop))
+        };
+        let probe = open_private(&side(&path, ".open.lock"), false).unwrap();
+        let held = || match probe.try_lock() {
+            Ok(()) => {
+                probe.unlock().unwrap();
+                false
+            }
+            Err(_) => true,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut streak = 0;
+        while streak < 50 && std::time::Instant::now() < deadline {
+            streak = if held() { streak + 1 } else { 0 };
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        reader.execute_batch("COMMIT").unwrap();
+        opener.join().unwrap().unwrap();
+        assert_eq!(
+            streak, 50,
+            "the lock was free while the database was being set up"
+        );
+        assert!(!held());
     }
 
     #[test]

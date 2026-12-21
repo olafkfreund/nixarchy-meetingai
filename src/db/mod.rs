@@ -36,12 +36,13 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::prepare(encryption::open(path.as_ref())?)
+        let (connection, _lock) = encryption::open(path.as_ref())?;
+        Self::prepare(connection)
     }
 
     /// Unlock a database `open` already prepared: per-connection pragmas only, no schema work.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
-        let connection = encryption::open(path.as_ref())?;
+        let (connection, _) = encryption::open(path.as_ref())?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
         Ok(Self { connection })
     }
