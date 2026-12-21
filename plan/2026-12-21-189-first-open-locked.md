@@ -23,6 +23,12 @@ dependencies: []
 writes to a database that is not in WAL mode yet, SQLite refuses that switch at once and
 ignores `busy_timeout`, so an opener fails with "database is locked".
 
+Correction to the intent: this cannot happen in normal use. The MCP server talks to the
+daemon over a socket and never opens the database, only one daemon can run
+(`src/daemon/mod.rs:36`), and it prepares the database before anything else opens it. What
+the fix ends is the random CI failure of `concurrent_first_opens_share_one_key`; it also
+makes the code keep its promise that first opens at the same time are safe.
+
 Approved decisions:
 
 - `encryption::open` returns the connection and the lock it took.
@@ -37,20 +43,21 @@ Approved decisions:
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 several processes that open a new database together all succeed | the new test `an_open_waits_for_the_first_opener` (fails without the fix) and `concurrent_first_opens_share_one_key` | pre-merge |
+| O1 several processes that open a new database together all succeed | the new test `an_open_keeps_the_lock_until_the_database_is_ready` (fails without the fix) and `concurrent_first_opens_share_one_key` | pre-merge |
 | O2 opening an existing database behaves as before | the other tests in `src/db/` unchanged, and the whole `cargo test` run | pre-merge |
 
 ## Steps
 
 1. Test first, then the fix.
    - `src/db/encryption.rs:305` (after `concurrent_first_opens_share_one_key`): new test
-     `an_open_waits_for_the_first_opener`. It calls `open(&path)`, so it stands where the
-     first opener stands before `prepare`. It runs `BEGIN IMMEDIATE` and creates a table
-     on that connection, then starts a thread that calls `Database::open(path)` and sends
-     the result over a channel. `recv_timeout(300 ms)` must time out: the second opener is
-     waiting. Then `COMMIT`, drop the connection and the lock, and the thread's open must
-     succeed (`recv_timeout(10 s)`). Against the old code the first `recv_timeout` returns
-     "database is locked" at once; record that run as the red line.
+     `an_open_keeps_the_lock_until_the_database_is_ready`. A reader holds a transaction on a
+     prepared-key database that is not in WAL mode, so the real `Database::open` in a second
+     thread stops inside `prepare`, at the WAL switch (a reader makes it wait up to 5 s, it
+     does not fail). Meanwhile the test probes `.open.lock` with `try_lock` every 10 ms and
+     needs 50 "held" answers in a row within 4 s. Then the reader commits, the open must
+     succeed and the lock must be free.
+     Tried in a scratch copy on 2026-12-21: fails on today's code, fails when the lock is
+     dropped just before `prepare`, passes with the fix (116 `db::` tests pass).
    - `src/db/encryption.rs:97`: `open` returns `Result<(Connection, fs::File)>`; the
      doc comment says the lock is held until the caller drops it.
    - `src/db/mod.rs:38`: `let (connection, _lock) = encryption::open(...)?;` then
@@ -78,3 +85,8 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 3 findings
+- codex r1 F1 [blocker] the test held the lock itself, so it passed even if `Database::open` dropped it too early => fixed (plan/2026-12-21-189-first-open-locked.md)
+- codex r1 F2 [blocker] 300 ms of silence does not prove that the second opener waits => fixed (plan/2026-12-21-189-first-open-locked.md)
+- codex r1 F3 the intent names the MCP server as an opener, but it uses the daemon's socket => fixed (plan/2026-12-21-189-first-open-locked.md)
