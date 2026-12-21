@@ -89,6 +89,21 @@ ShellRoot {
         function hide(id) { shellStub.hides++; overlay.close(); return true; }
     }
     property int base: 0
+    property var opts: []
+    property real pendingH: 0
+    property real shortH: 0
+    property real longH: 0
+    property bool lowLong: false
+    function optionsShown(card) { return ["meetingLanguage", "seriesPick"].filter(function(n) { return !!root.find(card, n); }).join("+") || "none"; }
+    function answer(turn, text) {
+        tc.send("test.cast", { event: { event: "answer.started", turn: turn, question: "Why?", automatic: false, provider: "fake", model: "m" } });
+        tc.send("test.cast", { event: { event: "answer.delta", turn: turn, text: text } });
+        tc.send("test.cast", { event: { event: "answer.done", turn: turn, provider: "fake", model: "m" } });
+    }
+    function atBottom(h) {   // the compact window is h tall and ends at the screen's bottom edge
+        var d = overlay.compactDump();
+        return d.winSize[1] === h && d.margins[1] === d.geom.y && Math.abs(d.margins[1] + h - d.screen[1]) < 1;
+    }
     // #162: the Composer and the Library, found while visible and kept (find() skips hidden items).
     function keyed(it, depth) {
         if (!it || (depth || 0) > 60) return null;
@@ -197,7 +212,7 @@ ShellRoot {
                 svc.compact();   // #138: the global key on a closed overlay opens it in compact
             } else if (root.phase === 59) {
                 var d = overlay.compactDump(), now = root.find(card, "compactNow"), scr = Quickshell.screens[0];
-                b = now ? root.find(now, "copyAnswer") : null;
+                b = root.find(card, "copyAnswer");   // in the compact header
                 root.click(b);
                 root.out.compactOpen = { compact: d.compact, opened: d.opened, header: !!root.find(card, "compactHeader"), answer: !!now && root.texts(now).indexOf("Ship it") >= 0,
                     copied: !!b && root.clip() === "Ship it **Thursday**.", hidden: ["quick", "compactButton", "rowMore", "settings", "meetingLanguage"].filter(function(n) { return !!root.find(card, n); }) };
@@ -221,12 +236,17 @@ ShellRoot {
                 root.out.pickerFull = !overlay.compactDump().compact;
                 overlay.library = false;
                 overlay.setCompact(true);
-            } else if (root.phase === 63) {   // compact geometry: a move (-40, +40), then a resize (+30 down), saved to compact_* only
+            } else if (root.phase === 63) {   // compact geometry, each release on its own: a move (-40, +40), a width (+20) and a height (+30 down), saved to compact_* only
                 var before = overlay.compactDump();
                 root.out.geomStart = { compact: before.compactKeys, overlay: before.overlayKeys, geom: [before.geom.x, before.geom.y, before.geom.w, before.geom.h] };
                 // The card-sized window moves with the drag, so the pointer, still on the same screen spot,
                 // reports window coordinates shifted by the move; the card must stay where it went.
                 overlay.beginGrab(500, 500); overlay.dragTo("m", 460, 540); overlay.dragTo("m", 500, 500); overlay.endGrab();
+                root.out.geomMove = overlay.compactDump().compactKeys;
+                root.overlayClient(overlay).setSetting("compact_h", 200);   // a limit above the shown height
+                overlay.beginGrab(500, 500); overlay.dragTo("r", 520, 500); overlay.endGrab();
+                root.out.geomWide = overlay.compactDump().compactKeys;
+                root.out.shownH = overlay.compactDump().geom.h;
                 overlay.beginGrab(500, 500); overlay.dragTo("b", 500, 530); overlay.endGrab();
             } else if (root.phase === 64) {
                 var c = overlay.compactDump();
@@ -243,7 +263,7 @@ ShellRoot {
                 overlay.setCompact(true);
             } else if (root.phase === 67) {
                 var r = overlay.compactDump(), hdr = root.find(card, "compactHeader");
-                root.out.geomRestored = [r.geom.x, r.geom.y, r.geom.w, r.geom.h];
+                root.out.geomRestored = [r.geom.x, r.geom.y, r.geom.w, r.geom.cap];
                 if (hdr) hdr.children[0].doubleClicked(null);   // the compact header's double-click resets
             } else if (root.phase === 68) {
                 var z = overlay.compactDump();
@@ -457,6 +477,46 @@ ShellRoot {
                 tc.send("test.cast", { event: { event: "answer.done", turn: 78, provider: "fake", model: "m", draftable: false } });
             } else if (root.phase === 126) {
                 root.out.draftHiddenForPlain = !root.find(card, "draftGmail");
+                // #187: the meeting options sit behind one button; a series error shows without it.
+                root.overlayClient(overlay).setSetting("meeting_mode", "team_meeting");
+            } else if (root.phase === 127) {
+                root.opts = [root.optionsShown(card)];
+                root.click(root.find(card, "meetingOptions"));
+                root.opts.push(root.optionsShown(card));
+                root.click(root.find(card, "meetingOptions"));
+                root.opts.push(root.optionsShown(card));
+                root.out.optionsToggle = root.opts.join(" ");
+                overlay.seriesError = "series failed";
+            } else if (root.phase === 128) {
+                root.out.seriesErrorClosed = root.optionsShown(card) === "none" && root.shownTexts(card).indexOf("Error: series failed") >= 0;
+                overlay.seriesError = "";
+                // #187: compact is one row while idle, taller when pending or failed, then as tall as its answer.
+                root.libObj.client.now = { turn: -1, question: "", body: "" };
+                overlay.setCompact(true);
+            } else if (root.phase === 129) {
+                var i1 = overlay.compactDump();
+                root.out.compactStrip = i1.winSize[1] === i1.strip;
+                tc.send("test.cast", { event: { event: "answer.started", turn: 80, question: "Why?", automatic: false, provider: "fake", model: "m" } });
+            } else if (root.phase === 130) {
+                root.pendingH = overlay.compactDump().winSize[1];
+                tc.send("test.cast", { event: { event: "answer.error", turn: 80, message: "no reply", provider: "fake", model: "m" } });
+            } else if (root.phase === 131) {
+                var i2 = overlay.compactDump();
+                root.out.compactPending = root.pendingH > i2.strip && i2.winSize[1] > i2.strip && root.shownTexts(card).indexOf("no reply") >= 0;
+                root.answer(81, "Short.");
+            } else if (root.phase === 132) {
+                root.shortH = overlay.compactDump().winSize[1];
+                root.answer(82, "One line of the answer.\n\n".repeat(30));
+            } else if (root.phase === 133) {
+                var i3 = overlay.compactDump();
+                root.longH = i3.winSize[1];
+                root.out.compactGrows = root.shortH > i3.strip && root.longH > root.shortH && root.longH <= Math.ceil(i3.geom.cap);
+                root.overlayClient(overlay).setSetting("compact_y", 5000);   // below the screen: clamped to its bottom edge
+            } else if (root.phase === 134) {
+                root.lowLong = root.atBottom(root.longH);
+                root.answer(83, "Short.");
+            } else if (root.phase === 135) {
+                root.out.compactBottom = root.lowLong && root.atBottom(root.shortH);
                 console.log("DESKTOP " + JSON.stringify(root.out));
                 Qt.quit();
             }

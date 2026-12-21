@@ -17,15 +17,16 @@ Column {
     property int citeNotes: 0
     property bool done: true
     property bool show: true
+    property bool chips: true   // false: only the uncited caption
     readonly property var list: { try { return JSON.parse(root.sources || "[]"); } catch (e) { return []; } }
     readonly property bool uncited: root.done && root.sources !== "" && root.list.length === 0 && root.citeMax + root.citeNotes > 0   // "": answer.sources never came (cancelled)
 
-    visible: root.show && (root.list.length > 0 || root.uncited)
+    visible: root.show && (root.chips && root.list.length > 0 || root.uncited)
     spacing: Style.space(4)
 
     Flow {
         objectName: "basedOn"
-        visible: root.list.length > 0
+        visible: root.chips && root.list.length > 0
         width: parent.width
         spacing: Style.spacing.xs
         UiText { height: root.theme.ctl; verticalAlignment: Text.AlignVCenter; textFormat: Text.PlainText; text: "Based on"; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption }

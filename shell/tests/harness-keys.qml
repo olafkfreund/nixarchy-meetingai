@@ -11,6 +11,7 @@ ShellRoot {
         Component.onCompleted: overlay.open("{}")
     }
     Timer { interval: 2500; running: true; onTriggered: console.log("KEY open " + overlay.focusProbe(false)) }   // the composer has the focus on open
+    Timer { interval: 2700; running: true; onTriggered: { overlay.focusStart(); for (var i = 0; i < 30; i++) console.log("KEY main " + overlay.focusProbe(true)); } }   // the meeting view's own stops
     Timer { interval: 3000; running: true; onTriggered: overlay.showLibrary("candidate") }
     Timer {
         interval: 120; repeat: true; running: false

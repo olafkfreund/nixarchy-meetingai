@@ -37,6 +37,8 @@ names = set(re.findall(r'"([^"]+)"\)', " ".join(stops)))
 for need in ["record", "modePicker", "compactButton", "settings", "tab-candidate", "candidateNew", "attachCv", "attachJob", "generate", "questionText", "questionCompetency", "addQuestion", "deleteCandidate"]:
     if need not in names:
         bad.append(f"Tab never reached '{need}'")
+if not any(k.startswith("main ") and '"meetingOptions"' in k for k in keys):
+    bad.append("Tab never reached 'meetingOptions' in the meeting view")
 comp = next((k for k in keys if k.startswith("compact ")), "")
 if comp != 'compact {"before":false,"after":true,"noFocus":true}':
     bad.append(f"Ctrl+. must switch the full view to compact, without keyboard focus: {comp or 'no probe'}")

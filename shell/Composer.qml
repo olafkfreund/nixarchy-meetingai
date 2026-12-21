@@ -31,6 +31,8 @@ Item {
     signal quick()
     property var quote: null       // {line, label}: Ask put a transcript line here
     signal clearQuote()
+    property bool optionsOpen: false   // the meeting options (language, auto screenshots, series), closed until asked for
+    property string optionsLabel: ""   // the meeting language, on the button
     property bool team: false      // team meeting mode: show the series picker
     property var seriesList: []    // series.list rows
     property string seriesId: ""
@@ -161,7 +163,7 @@ Item {
         }
 
         RowLayout {   // series: only in team mode; "New series..." reveals a name field
-            visible: root.team
+            visible: root.team && root.optionsOpen
             width: parent.width
             spacing: root.theme.gap
             Keys.onEscapePressed: function(e) { if (newName.visible) { newName.text = ""; newName.visible = false; e.accepted = true; } else e.accepted = false; }   // cancels the name row first
@@ -213,13 +215,26 @@ Item {
             }
         }
 
-        IconButton {   // quick action, above the field
-            ts: root.theme.ts
-            iconText: root.iBulb
-            objectName: "quick"
-            text: "What should I say?"
-            tooltipText: "Ask for a suggested reply to the latest question"
-            onClicked: root.quick()
+        RowLayout {   // quick action on the left, meeting options on the right, above the field
+            width: parent.width
+            IconButton {
+                ts: root.theme.ts
+                iconText: root.iBulb
+                objectName: "quick"
+                text: "What should I say?"
+                tooltipText: "Ask for a suggested reply to the latest question"
+                onClicked: root.quick()
+            }
+            Item { Layout.fillWidth: true }
+            IconButton {
+                ts: root.theme.ts
+                iconText: String.fromCodePoint(root.optionsOpen ? 0xf0140 : 0xf0142)
+                objectName: "meetingOptions"
+                text: root.optionsLabel
+                tooltipText: "Language" + (root.recording ? ", auto screenshots" : "") + (root.team ? " and series" : "") + " for this meeting"
+                Accessible.name: "Meeting options"
+                onClicked: root.optionsOpen = !root.optionsOpen
+            }
         }
 
         Rectangle {   // one rounded field: attach and screenshot on the left, send on the right

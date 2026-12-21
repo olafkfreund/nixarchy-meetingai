@@ -144,7 +144,9 @@ While recording, the screen does not blank or lock for idle.
 
 **Compact view.** `SUPER + ALT + SHIFT + W`, the compact button in the
 header or `Ctrl+.` shrinks the overlay to the latest question and its
-answer (with Copy), top right, next to the call window. It takes no
+answer (with Copy), top right, next to the call window. It is one thin row
+while there is no answer, then as tall as the answer, up to the height you
+drag its bottom edge to; a longer answer scrolls. It takes no
 keyboard focus, so typing stays in the call, and clicks beside it reach the
 call. The card is see-through (turn on `layerRules.blur` to blur what is
 behind it), and while recording it shows two moving meters, **You** and
@@ -272,7 +274,8 @@ Pick one from the mode menu in the header.
 ### Team meetings
 
 Each team meeting belongs to a **series** (for example "Weekly platform
-sync"); choose or create one before you record.
+sync"); choose or create one before you record: press the language button
+above the question box to find the picker.
 
 - **Items:** actions, decisions and questions appear as you talk, as
   drafts, and are settled when you stop. Edit, mark done, drop, or unlink.
@@ -388,7 +391,7 @@ only, set `parakeet.enable = false` to leave the model out of the closure.
 ### Languages
 
 Parakeet detects the language itself and takes no language input. A meeting's
-language (the picker above the composer in the meeting view) sets the language of
+language (the button above the question box in the meeting view, right side) sets the language of
 answers and notes, over the answer language setting, and steers engines that
 accept a language. Choosing English clears the choice.
 
@@ -547,7 +550,7 @@ written again whenever its notes are regenerated:
 
 ### Automatic screenshots
 
-While recording a call, turn on **Auto screenshots** in the meeting view. It captures the meeting window only (`grim -T`), wherever it is and whatever covers it. It's off by default and has no global setting, so you choose it for each meeting. Auto-record never turns it on.
+While recording a call, press the language button above the question box and turn on **Auto screenshots**. It captures the meeting window only (`grim -T`), wherever it is and whatever covers it. It's off by default and has no global setting, so you choose it for each meeting. Auto-record never turns it on.
 
 It needs a meeting-mode that names the call's window (state file schema 2). With an older one, or when there is no meeting window or several windows could be it, it is refused with the reason. While on, it pauses, and says why, when the call ends or a stop countdown runs, the window closes (press it again to pick up the new window), a browser window shows another tab, the window is hidden and not repainting, or the screen is locked. It never falls back to the screen or another window. The manual region screenshot key still lets you drag an area.
 
