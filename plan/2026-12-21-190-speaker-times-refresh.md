@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 190
 tiers:
   1: "light — one interval in one file plus the matching test times; the speakers scenario checks it"
