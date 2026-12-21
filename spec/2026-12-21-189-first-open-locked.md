@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 189
 intent: intent/2026-12-21-189-first-open-locked.md
 ---
