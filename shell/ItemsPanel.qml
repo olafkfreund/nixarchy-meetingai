@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 // qmllint disable missing-property
 // ^ qs.Commons / qs.Ui expose nested QtObjects (Style.spacing, Color.popups) the linter cannot type
 import QtQuick
+import QtQuick.Controls
 import qs.Commons
 import qs.Commons as Commons
 
@@ -42,6 +43,8 @@ Rectangle {
     color: Qt.alpha(Commons.Color.accent, 0.12)
     Rectangle { width: Style.space(4); height: parent.height - root.theme.radius; anchors.verticalCenter: parent.verticalCenter; x: Style.spacing.xs; radius: width / 2; color: Commons.Color.accent }
     Flickable {
+        id: flick
+        ScrollBar.vertical: ScrollBar { objectName: "itemsBar"; policy: flick.contentHeight > flick.height + 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
         x: root.theme.padX; y: root.theme.padY
         width: parent.width - root.theme.padX * 2
         height: parent.height - root.theme.padY * 2

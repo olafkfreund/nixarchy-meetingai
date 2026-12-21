@@ -28,7 +28,7 @@ real_run=$XDG_RUNTIME_DIR
 export XDG_RUNTIME_DIR="$work/run"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 if [ "$scenario" != no-daemon ]; then   # no-daemon: nothing listens, to see the Setup card
-    python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/fake.log" $([ "$scenario" = r5 ] || echo --$scenario) --scale=$scale ${size:+--size=$size} &
+    python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/fake.log" $([ "$scenario" = r5 ] || echo --$scenario) --scale=$scale ${size:+--size=$size} ${COMPACT_SIZE:+--compact-size=$COMPACT_SIZE} &
 fi
 sleep 0.5
 env ${THEME:+HOME="$work/home"} timeout 30 quickshell -p "$work/cfg" 2> "$work/qs.err" | tee "$work/qs.out" | grep -av "GEO {" &   # quickshell logs (console.log too) to stdout
@@ -69,6 +69,7 @@ case $scenario in
     no-daemon) frames="1-no-daemon:0.5" ;;
     error) frames="1-waiting:11.2 2-failed:4" ;;
     team|team-minor) frames="1-items:3 1b-items-open:2.2 2-last-time:3.8 3-settings:4" ;;
+    team-answer) frames="1-answer:4.6" ;;   # before the harness filters the items at 9 s
     interviewer) frames="1-consent:0.1 2-bank:5.5 3-candidate:9.5 4-new:2 5-attach:2 6-delete:2" ;;   # banner at ~3.5 s, bank after consent at 6 s, Candidate tab after 16 s
     providers) frames="1-opencode-error:5.1 2-providers-tab:5.5" ;;   # opencode's list fails at ~8 s; the Providers tab opens at 13 s
     compact) frames="1-question:1 2-answering:2.4 3-ready:3" ;;   # before the harness opens Settings at 16 s
@@ -119,7 +120,7 @@ done
 if [ "$scenario" = window-states ]; then sleep 0.4; kill "$qs" 2>/dev/null || true; fi
 wait "$qs" || true
 # QML problems: an ERROR, a binding loop, a TypeError, a ReferenceError, any file.qml:line (our own GEO/PROV/KEY dumps are not problems)
-if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE |VOICE_CMD_|WATCH_ALERT |WATCH_SAVED |SPEAKERS_|SHOW_PROMPT |FALLBACK_TOAST '; then echo "FAIL: QML problems above" >&2; exit 1; fi
+if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE |VOICE_CMD_|WATCH_ALERT |WATCH_SAVED |SPEAKERS_|SHOW_PROMPT |FALLBACK_TOAST |TEAM_ANSWER '; then echo "FAIL: QML problems above" >&2; exit 1; fi
 case $scenario in
     stopping)
         python3 - "$work/qs.out" "$work/fake.log" <<'PY'
@@ -295,6 +296,15 @@ print(f"providers: {len(dumps)} switches checked, {len(bad)} problems")
 sys.exit(1 if bad else 0)
 PY
 fi
+if [ "$scenario" = team-answer ]; then   # #187: half the free height for the answer; the item list scrolls only when it is cut off
+    python3 - "$work/qs.out" <<'PY'
+import json, sys
+d = next((json.loads(l[l.index("TEAM_ANSWER ") + 12:]) for l in open(sys.argv[1], errors="replace") if "TEAM_ANSWER {" in l), None)
+if not d or abs(d["many"]["share"] - 0.5) > 0.01 or d["many"]["bar"] is not True or d["few"]["bar"] is not False:
+    sys.exit(f"FAIL (team-answer): want half the height, a scroll bar over many items and none over few: {d}")
+print("team-answer:", d)
+PY
+fi
 # MEETINGAI_GEOMETRY=1: the harness dumped every control and text; fail on misalignment, clipping, cut text, overflow
 if [ "${MEETINGAI_GEOMETRY:-}" = 1 ]; then
     grep -a "GEO {" "$work/qs.out" > "$out/geometry.log" || true
@@ -304,12 +314,17 @@ if [ "${MEETINGAI_GEOMETRY:-}" = 1 ]; then
         # and room for at least two lines of the answer once it has arrived
         grep -a '"n":"expandButton"' "$out/geometry.log" | grep -a '"n":"copyAnswer"' | grep -avq '"n":"settings"' \
             || { echo "FAIL (compact): no snapshot of the compact view with Copy and Full view" >&2; exit 1; }
-        python3 - "$work/qs.out" <<'PY' || exit 1
+        python3 - "$work/qs.out" "$scale" "${COMPACT_SIZE:-}" <<'PY' || exit 1
 import json, sys
 d = [json.loads(l[l.index("COMPACT ") + 8:]) for l in open(sys.argv[1], errors="replace") if "COMPACT {" in l]
-room = [x["answerRoom"] / x["answerLine"] for x in d if x.get("compact") and x.get("answerRoom", 0) > 0]
-if not room or max(room) < 2:
-    sys.exit(f"FAIL (compact): the answer gets {max(room) if room else 0:.1f} lines of room, want at least 2")
+done = [x for x in d if x.get("compact") and not x["answering"] and x["body"] > 0]   # finished, not a streaming frame
+done = [x for x in done if x["body"] == max(y["body"] for y in done)]   # the long answer; a two-line one needs only two
+room = [x["answerRoom"] / x["answerLine"] for x in done]
+if not room or min(room) < 3:
+    sys.exit(f"FAIL (compact): the finished answer gets {min(room) if room else 0:.1f} lines of room, want at least 3")
+scale, size = int(sys.argv[2]) / 100, sys.argv[3]
+if abs(done[-1]["scale"] - scale) > 0.01 or (size and done[-1]["compactKeys"][2:] != [int(v) for v in size.split("x")]):
+    sys.exit(f"FAIL (compact): the settings were not loaded: {done[-1]}")
 pos = [x for x in d if x.get("compact")]
 if not pos or not all(p["geom"]["x"] > p["screen"][0] / 2 and 0 < p["geom"]["y"] < p["screen"][1] / 4 and p["geom"]["x"] + p["geom"]["w"] <= p["screen"][0] for p in pos):
     sys.exit(f"FAIL (compact): the card must sit top right on the screen: {[(p['geom'], p['screen']) for p in pos][:2]}")

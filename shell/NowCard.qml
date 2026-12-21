@@ -18,27 +18,32 @@ Rectangle {
     required property var themedLinks
     // Collapsed: only the header line (Now · status · model), so the transcript gets the room.
     required property bool open
-    property bool collapsible: true   // the compact view keeps it open (#138)
+    property bool compact: false   // the compact view (#138): always open, no card chrome, only the question and the answer
+    readonly property real pad: root.compact ? 0 : root.theme.padY
+    readonly property real headH: root.compact ? 0 : nowHead.height + nowCol.spacing
+    function copyNow() { root.daemon.copy(root.daemon.stripCites(root.daemon.now.body, root.daemon.now.citeMax || 0, root.daemon.now.citeNotes || 0)); }
     signal toggled()
     readonly property string iDown: String.fromCodePoint(0xf0140)
     readonly property string iRight: String.fromCodePoint(0xf0142)
 
     readonly property real extras: (nowWait.visible ? nowWait.height + nowCol.spacing : 0) + (nowErr.visible ? nowErr.implicitHeight + nowCol.spacing : 0) + (nowSrc.visible ? nowSrc.height + nowCol.spacing : 0) + (nowRenamed.visible ? nowRenamed.implicitHeight + nowCol.spacing : 0) + (copyAnswer.visible ? copyAnswer.implicitHeight + nowCol.spacing : 0) + (draftGmail.visible ? draftGmail.implicitHeight + nowCol.spacing : 0)
     readonly property real answerRoom: nowFlick.visible ? nowFlick.height : 0   // tests: how much of the answer is on screen (#138)
-    readonly property real nowWant: !root.open ? nowHead.height + root.theme.padY * 2 : nowHead.height + (nowQ.visible ? nowQ.implicitHeight : 0) + answerText.height + nowCol.spacing * 2 + root.extras + root.theme.padY * 2
+    readonly property real qH: nowQ.visible ? nowQ.implicitHeight + nowCol.spacing : 0
+    readonly property real nowWant: !root.open ? nowHead.height + root.pad * 2 : root.headH + root.qH + answerText.height + root.extras + root.pad * 2
 
     radius: root.theme.radius
-    color: Qt.alpha(Commons.Color.accent, 0.12)
-    Rectangle { width: Style.space(4); height: parent.height - root.theme.radius; anchors.verticalCenter: parent.verticalCenter; x: Style.spacing.xs; radius: width / 2; color: Commons.Color.accent }
+    color: root.compact ? "transparent" : Qt.alpha(Commons.Color.accent, 0.12)
+    Rectangle { visible: !root.compact; width: Style.space(4); height: parent.height - root.theme.radius; anchors.verticalCenter: parent.verticalCenter; x: Style.spacing.xs; radius: width / 2; color: Commons.Color.accent }
     Column {
         id: nowCol
-        x: root.theme.padX; y: root.theme.padY
-        width: parent.width - root.theme.padX * 2
+        x: root.compact ? 0 : root.theme.padX; y: root.pad
+        width: parent.width - x * 2
         spacing: Style.space(8)
         Row {   // who and what, on one caption line: Now · Ready · provider model
             id: nowHead
+            visible: !root.compact
             spacing: root.theme.gap
-            IconButton { objectName: "nowToggle"; ts: root.theme.ts; anchors.verticalCenter: parent.verticalCenter; iconText: !root.collapsible ? "" : root.open ? root.iDown : root.iRight; enabled: root.collapsible; text: "Now"; tooltipText: !root.collapsible ? "" : root.open ? "Collapse the answer card" : "Expand the answer card"; onClicked: root.toggled() }
+            IconButton { objectName: "nowToggle"; ts: root.theme.ts; anchors.verticalCenter: parent.verticalCenter; iconText: root.open ? root.iDown : root.iRight; text: "Now"; tooltipText: root.open ? "Collapse the answer card" : "Expand the answer card"; onClicked: root.toggled() }
             UiText {
                 anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
@@ -54,7 +59,7 @@ Rectangle {
             visible: root.open && root.daemon.now.question !== ""
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
-            maximumLineCount: 2
+            maximumLineCount: root.compact ? 1 : 2
             elide: Text.ElideRight
             mayCut: true
             text: root.daemon.now.asker + " asked: " + root.daemon.now.question
@@ -91,7 +96,7 @@ Rectangle {
             id: nowFlick
             visible: root.open
             width: parent.width
-            height: Math.max(0, Math.min(answerText.height, root.height - nowHead.height - (nowQ.visible ? nowQ.implicitHeight : 0) - nowCol.spacing * 2 - root.extras - root.theme.padY * 2))
+            height: Math.max(0, Math.min(answerText.height, root.height - root.headH - root.qH - root.extras - root.pad * 2))
             contentHeight: answerText.height
             clip: true
             // a body taller than its box shows a scroll bar, so nobody reads half an answer without knowing
@@ -115,11 +120,11 @@ Rectangle {
             id: copyAnswer
             objectName: "copyAnswer"
             property bool copied: false
-            visible: root.open && root.daemon.now.body !== ""
+            visible: root.open && !root.compact && root.daemon.now.body !== ""   // compact: in its header
             ts: root.theme.ts
             text: copied ? "Copied" : "Copy"
             tooltipText: "Copy the answer"
-            onClicked: { root.daemon.copy(root.daemon.stripCites(root.daemon.now.body, root.daemon.now.citeMax || 0, root.daemon.now.citeNotes || 0)); copied = true; copiedAnswer.restart(); }
+            onClicked: { root.copyNow(); copied = true; copiedAnswer.restart(); }
             Timer { id: copiedAnswer; interval: 1500; onTriggered: copyAnswer.copied = false }
         }
         IconButton {   // a finished follow-up email as a Gmail draft, never sent (#154)
@@ -146,6 +151,7 @@ Rectangle {
             daemon: root.daemon
             theme: root.theme
             show: root.open
+            chips: !root.compact   // compact keeps only the "No meeting lines cited" caption
             sources: root.daemon.now.sources || ""
             citeMax: root.daemon.now.citeMax || 0
             citeNotes: root.daemon.now.citeNotes || 0

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stand-in for the nixarchy-meetingai daemon (stdlib only).
 
-usage: fake-daemon.py SOCKET_PATH LOG_PATH [--auto] [--live] [--live-since=MS_AGO] [--k8s] [--team] [--team-minor] [--interviewer] [--first-run] [--error] [--drop] [--stale] [--reask] [--call] [--providers] [--locked] [--export-ask] [--library] [--lines] [--bar] [--scale=PERCENT] [--size=WxH]
+usage: fake-daemon.py SOCKET_PATH LOG_PATH [--auto] [--live] [--live-since=MS_AGO] [--k8s] [--team] [--team-minor] [--interviewer] [--first-run] [--error] [--drop] [--stale] [--reask] [--call] [--providers] [--locked] [--export-ask] [--library] [--lines] [--bar] [--scale=PERCENT] [--size=WxH] [--compact-size=WxH] [--team-answer]
 
 --k8s is --live with one scene: Priya asks "Explain k8s and how it is working?", a real claude-sub haiku
 answer (fixtures/k8s-live-answer.md if present, else k8s-answer.md) streams in, then its real suggestions. --scale sets the text_scale setting.
@@ -46,7 +46,8 @@ sock_path, log_path = sys.argv[1], sys.argv[2]
 auto = "--auto" in sys.argv
 k8s = "--k8s" in sys.argv
 team_minor = "--team-minor" in sys.argv   # --team with every action minor: the Actions group holds only "Mentioned (n)"
-team = "--team" in sys.argv or team_minor
+team_answer = "--team-answer" in sys.argv   # --team with many items and a long answer to a typed question (#187)
+team = "--team" in sys.argv or team_minor or team_answer
 iv = "--interviewer" in sys.argv
 dropped = [False]
 first_run = "--first-run" in sys.argv   # no provider, speech not ready: the Setup card
@@ -241,6 +242,9 @@ settings.update(overlay_x=-1, overlay_y=-1, overlay_w=-1, overlay_h=-1, compact_
 size = next((a.split("=")[1] for a in sys.argv if a.startswith("--size=")), "")   # --size=WxH: start with a non-default card
 if size:
     settings.update(overlay_w=int(size.split("x")[0]), overlay_h=int(size.split("x")[1]))
+compact_size = next((a.split("=")[1] for a in sys.argv if a.startswith("--compact-size=")), "")   # --compact-size=WxH: a stored compact card
+if compact_size:
+    settings.update(compact_w=int(compact_size.split("x")[0]), compact_h=int(compact_size.split("x")[1]))
 # Round 5 protocol: in-memory profiles with documents.
 profiles = [
     {"name": "Backend interview", "selected": True, "personal_context": "Senior backend engineer, 8 years of Rust and Kafka.", "meeting_context": "Interview for a staff platform role at Acme; expect system design questions.",
@@ -480,6 +484,8 @@ if team or voice_command_sc:
         {"id": "i4", "meeting_id": "m2", "series_id": "s1", "kind": "action", "text": "Share the QA checklist", "owner": "Alex", "due": None, "status": "done", "source_line": 4, "t0": 160.0, "origin_item": None, "draft": 0, "created_at": "2026-10-27 10:05:00"},
         {"id": "i5", "meeting_id": "m2", "series_id": "s1", "kind": "action", "text": "Check the status page sometime", "owner": None, "due": None, "status": "open", "source_line": 6, "t0": 200.0, "origin_item": None, "draft": 0, "minor": True, "created_at": "2026-10-27 10:06:00"},
     ]
+    if team_answer:
+        ITEMS += [{**ITEMS[2], "id": f"m{n}", "kind": "action", "text": f"Follow up on task {n}"} for n in range(12)]
     if team_minor:
         for i in ITEMS:
             if i["kind"] == "action":
@@ -748,6 +754,8 @@ class Handler(socketserver.StreamRequestHandler):
         self.say("system", "Priya", "Did anyone finish the migration runbook from last week?", 740, 0.05)
         self.say("mic", "", "Almost, I will send it today.", 748, 0.05)
         time.sleep(0.5)
+        if team_answer:
+            return   # no callout: the item list alone decides the scroll bar
         self.send({"event": "earlier_item", "item": {"id": "e1", "kind": "action", "text": "Write the migration runbook", "created_at": "2026-10-20 10:00:00", "status": "open"}, "quote": "I will send it today.", "line": 2, "meeting": "m2", "new_item": "i1"})
 
     def stream_k8s(self):
@@ -779,9 +787,9 @@ class Handler(socketserver.StreamRequestHandler):
             self.send({"event": "answer.sources", "turn": turn, "sources": [{"kind": "line", "id": qrow["id"], "t0": qrow["t0"], "t1": qrow["t1"], "speaker": qrow["speaker"], "snippet": qrow["text"]}]})
             self.send({"event": "answer.done", "turn": turn, **typed_provider})
             return
-        for chunk in ["Say the number first: ", "**under a minute of lag** ", "is fine, past ten minutes ", "you page someone."]:
+        for chunk in ["Name the owner, the date and the open risk.\n\n"] * 30 if team_answer else ["Say the number first: ", "**under a minute of lag** ", "is fine, past ten minutes ", "you page someone."]:
             self.send({"event": "answer.delta", "turn": turn, "text": chunk, **typed_provider})
-            time.sleep(0.25)
+            time.sleep(0.02 if team_answer else 0.25)
         self.send({"event": "answer.done", "turn": turn, **typed_provider})
         for s in ["Who owns the alert?", "What is the retry policy?", "How do you replay?"]:
             self.send({"event": "suggestion", "turn": turn, "text": s})

@@ -159,7 +159,12 @@ Revert the PR. No stored data changes: `compact_h` keeps its meaning for the old
 
 ## Deviations
 
-None yet.
+- Step 1: compact's minimum width grows with the text size (300 px × scale), so the
+  single header row always holds the timer, both meters and three buttons.
+- Step 2: beside an answer the item list gets a quarter of the height but at least one
+  row's room (up to 45%); at 150% on the default card a plain quarter showed no item.
+- Step 2: `shell/tests/keys.sh` and `harness-keys.qml` changed too, not listed in
+  `files:`: they check that Tab reaches the options button.
 
 ## Evidence
 

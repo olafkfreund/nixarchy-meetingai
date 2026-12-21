@@ -359,6 +359,9 @@ want.update({
 # Draft in Gmail (#154): only for a finished follow-up email with gog ready.
 want.update({k: True for k in ("draftHiddenWhileStreaming", "draftShown", "draftHiddenNotReady", "draftSaving",
                                "draftResult", "draftReverted", "draftAfterRebuild", "draftHiddenForPlain")})
+# #187: options behind one button; compact is as tall as its answer.
+want.update({k: True for k in ("seriesErrorClosed", "compactStrip", "compactPending", "compactGrows", "compactBottom")})
+want["optionsToggle"] = "none meetingLanguage+seriesPick none"
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 drafts = [l.strip() for l in open(sys.argv[2]) if l.startswith("payload gmail.draft ")]
 if drafts != ['payload gmail.draft {"turn": 77}']:
@@ -369,8 +372,12 @@ gs, gc, gf, gr = d.get("geomStart", {}), d.get("geomCompact", {}), d.get("geomFu
 x, y, w, h = gs.get("geom", [0, 0, 0, 0])
 if gs.get("compact") != [-1, -1, -1, -1] or gs.get("overlay") != [-1, -1, -1, -1]:
     bad.append(f"geometry must start at defaults: {gs}")
-if gc.get("compact") != [x - 40, y + 40, w, h + 30] or gc.get("overlay") != [-1, -1, -1, -1]:
-    bad.append(f"compact move (-40,+40) and resize (+30) must be saved to compact_* only: start {gs.get('geom')}, got {gc}")
+if d.get("geomMove") != [x - 40, y + 40, w, -1]:
+    bad.append(f"a compact move must leave the stored height alone: {d.get('geomMove')}")
+if d.get("geomWide") != [x - 40, y + 40, w + 20, 200]:
+    bad.append(f"a compact width drag must leave the stored height alone: {d.get('geomWide')}")
+if gc.get("compact") != [x - 40, y + 40, w + 20, d.get("shownH", 0) + 30] or gc.get("overlay") != [-1, -1, -1, -1]:
+    bad.append(f"compact move (-40,+40), width (+20) and height (+30) must be saved to compact_* only: start {gs.get('geom')}, got {gc}")
 fx, fy, fw, fh = d.get("fullStart", [0, 0, 0, 0])
 if gf.get("overlay") != [fx - 30, fy - 20, fw + 60, fh] or gf.get("compact") != gc.get("compact"):
     bad.append(f"full move (-30,-20) and resize (+60) must be saved to overlay_* only: start {d.get('fullStart')}, got {gf}")
@@ -960,6 +967,8 @@ ShellRoot {
                 root.out.exportStatusErr = st2 ? String(st2.text) : "";
                 overlay.library = false;   // the meeting view: the picker needs visible items
             } else if (root.phase === 21) {
+                var mo = root.find(card, "meetingOptions");   // the picker sits behind it (#187)
+                if (mo) mo.clicked();
                 var ml = root.find(card, "meetingLanguage");
                 root.out.langPicker = !!ml;
                 root.out.langNoNb = ml ? JSON.stringify(ml.options).toLowerCase().indexOf("norw") < 0 && ml.options.length > 1 : false;

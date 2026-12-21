@@ -8,7 +8,7 @@ import "geometry.js" as Geo
 ShellRoot {
     id: root
     readonly property string scenario: Quickshell.env("SCENARIO")
-    readonly property bool customScenario: root.scenario === "voice-command" || root.scenario === "watch-alert" || root.scenario === "speakers" || root.scenario === "show-prompt" || root.scenario === "fallback-toast"
+    readonly property bool customScenario: root.scenario === "voice-command" || root.scenario === "watch-alert" || root.scenario === "speakers" || root.scenario === "show-prompt" || root.scenario === "fallback-toast" || root.scenario === "team-answer"
     property var snap: ({})
     property string lastWin: ""
     property int linesBefore: -1
@@ -109,6 +109,21 @@ ShellRoot {
         target: root.scenario === "voice-command" ? overlay : null
         function onToastTextChanged() { console.log("VOICE_CMD_SEEN " + JSON.stringify({ toast: overlay.toastText, filter: overlay.itemsFilter })); }
         function onItemsFilterChanged() { console.log("VOICE_CMD_SEEN " + JSON.stringify({ toast: overlay.toastText, filter: overlay.itemsFilter })); }
+    }
+    Timer { interval: 850; running: root.scenario === "window-states"; onTriggered: root.click(root.find(overlay.geometryRoot(), "meetingOptions")) }   // the window's name sits there (#187)
+    Timer { interval: 5000; running: root.scenario === "team-answer"; onTriggered: overlay.submit("What should I say?", []) }
+    function teamRoom() {
+        var now = root.find(overlay.geometryRoot(), "nowPanel");
+        return { share: now ? now.height / now.parent.avail : 0, bar: !!root.find(overlay.geometryRoot(), "itemsBar") };
+    }
+    Timer {   // team-answer: a long typed answer over many items, then a short list
+        interval: 9000; running: root.scenario === "team-answer"
+        onTriggered: { root.snap = { many: root.teamRoom() }; overlay.itemsFilter = "decision"; teamFew.start(); }
+    }
+    Timer {
+        id: teamFew
+        interval: 700
+        onTriggered: { root.snap.few = root.teamRoom(); console.log("TEAM_ANSWER " + JSON.stringify(root.snap)); Qt.quit(); }
     }
     Timer {   // after both injected events (live-shots.sh: ~3.4 s and ~4.9 s)
         interval: 5600; running: root.scenario === "voice-command"

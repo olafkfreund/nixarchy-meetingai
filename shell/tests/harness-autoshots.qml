@@ -29,6 +29,14 @@ ShellRoot {
         for (var i = 0; i < kids.length; i++) s += " " + texts(kids[i], (depth || 0) + 1);
         return s;
     }
+    function pressToggle(card) {   // the switch sits behind the options (#187); every check runs with them closed
+        var o = root.find(card, "meetingOptions");
+        if (o) o.clicked();
+        var t = root.find(card, "autoShots");
+        if (t) t.toggled();
+        if (o) o.clicked();
+        return !!t;
+    }
     Overlay { id: overlay; Component.onCompleted: overlay.open("{}") }
     Timer {
         interval: 500; repeat: true; running: true
@@ -36,9 +44,7 @@ ShellRoot {
             root.phase++;
             var card = overlay.geometryRoot(), b, ok;
             if (root.phase === 4) {
-                b = root.find(card, "autoShots");
-                root.out.toggle = !!b;
-                if (b) b.toggled();
+                root.out.toggle = !root.find(card, "autoShots") && root.pressToggle(card);
             } else if (root.phase === 5) {
                 ok = root.find(card, "confirmOk");
                 var t = root.texts(card);
@@ -46,9 +52,9 @@ ShellRoot {
                 if (ok) ok.clicked();
             } else if (root.phase === 6) {
                 root.out.refusal = String((root.find(card, "autoShotsNotice") || {}).text || "");
-                b = root.find(card, "autoShots");
-                if (b) b.toggled();
+                root.pressToggle(card);
             } else if (root.phase === 7) {
+                root.out.target = !!root.find(card, "windowIdentity");
                 root.out.noSecondConfirm = !root.find(card, "confirmOk");
                 root.out.onLabel = root.texts(card).indexOf("Auto screenshots · on · 12") >= 0;
                 Geo.dump(card, overlay.ctl, "autoshots", overlay.winW, overlay.winH);
@@ -57,7 +63,7 @@ ShellRoot {
                 root.client(overlay).send("test.pause", { paused: "window_closed" });
             } else if (root.phase === 8) {
                 root.out.paused = root.texts(card).indexOf("Auto screenshots · Paused: meeting window closed · 12") >= 0;
-                root.out.label = root.out.onLabel && root.out.paused && root.out.refusal.indexOf("no meeting window") >= 0;
+                root.out.label = root.out.onLabel && root.out.paused && root.out.target && !!root.find(card, "windowIdentity") && root.out.refusal.indexOf("no meeting window") >= 0;
                 root.client(overlay).send("test.limit", {});   // the daemon reaches 60 while on
             } else if (root.phase === 9) {
                 root.out.limit = root.texts(card).indexOf("limit reached (60)") >= 0;

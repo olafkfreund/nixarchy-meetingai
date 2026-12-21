@@ -54,6 +54,7 @@ Item {
         return Math.floor(t / 3600) + ":" + p(Math.floor(t / 60) % 60) + ":" + p(t % 60);
     }
     readonly property real ts: backend.textScale
+    FontMetrics { id: answerFm; font.family: metrics.family; font.pixelSize: metrics.nowBody }
     Theme { id: metrics; ts: root.ts }   // the one metric: control height, padding, radius, font sizes
     readonly property bool team: backend.settings.meeting_mode === "team_meeting"
     readonly property bool iv: backend.settings.meeting_mode === "interviewer"
@@ -108,8 +109,12 @@ Item {
     function toggleCompact() { root.setCompact(!root.compact); }
     // Card geometry. Settings overlay_x/y/w/h, or compact_x/y/w/h in compact (-1 = default), persist it; `live` overrides while dragging.
     readonly property string geomKey: root.compact ? "compact_" : "overlay_"
-    readonly property real minW: root.compact ? 300 : 520
-    readonly property real minH: root.compact ? 140 : 420
+    readonly property real minW: root.compact ? Math.round(300 * root.ts) : 520   // compact: its header row holds the timer, both meters and three buttons
+    readonly property real compactStrip: metrics.ctl + Style.spacing.sm * 2
+    readonly property real minH: root.compact ? root.compactStrip : 420
+    // Compact is as tall as its answer: a thin strip with none, at most the stored height, which always leaves room for four lines.
+    readonly property real compactWant: root.compactStrip + (compactNow.visible ? compactNow.nowWant + Style.spacing.xs : 0)
+    readonly property real compactFloor: root.compactStrip + Style.spacing.xs + compactNow.qH + compactNow.extras + answerFm.lineSpacing * metrics.leading * 4
     readonly property real edgeGap: Style.space(40)
     property var live: null
     // The area the card moves in: the window in full; the screen in compact, where the window is only the card.
@@ -117,16 +122,23 @@ Item {
     property real winH: 800
     onCompactChanged: win.syncArea()
     function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+    readonly property real cardW: {   // on its own: the text wraps in it, and compact's height follows the text
+        var s = root.live ? root.live.w : Number(backend.settings[root.geomKey + "w"]), mw = Math.max(root.minW, root.winW - root.edgeGap * 2);
+        return root.clamp(s > 0 ? s : root.compact ? Style.space(420) * root.ts : Style.space(900), root.minW, mw);
+    }
     readonly property var geom: {
         var s = backend.settings, r = root.live, k = root.geomKey, c = root.compact;
-        var mw = Math.max(root.minW, root.winW - root.edgeGap * 2), mh = Math.max(root.minH, root.winH - root.edgeGap * 2);
+        var mh = Math.max(root.minH, root.winH - root.edgeGap * 2);
         // compact's default grows with the text size, so a larger text still leaves room for the answer
-        var w = r ? r.w : (Number(s[k + "w"]) > 0 ? Number(s[k + "w"]) : Math.min(mw, c ? Style.space(420) * root.ts : Style.space(900)));
+        var w = root.cardW;
         var h = r ? r.h : (Number(s[k + "h"]) > 0 ? Number(s[k + "h"]) : Math.min(mh, c ? Style.space(220) * root.ts : Style.space(760)));
-        w = root.clamp(w, root.minW, mw); h = root.clamp(h, root.minH, mh);
+        h = root.clamp(h, root.minH, mh);
+        var cap = h;   // compact: the limit; the shown height follows the answer
+        if (c && !(r && r.sized)) h = Math.min(root.compactWant, Math.max(h, root.compactFloor), mh);
+        h = Math.ceil(h);
         var x = r ? r.x : (Number(s[k + "x"]) >= 0 ? Number(s[k + "x"]) : c ? root.winW - w - root.edgeGap : (root.winW - w) / 2);
         var y = r ? r.y : (Number(s[k + "y"]) >= 0 ? Number(s[k + "y"]) : c ? root.edgeGap : (root.winH - h) / 2);
-        return { x: root.clamp(x, 0, Math.max(0, root.winW - w)), y: root.clamp(y, 0, Math.max(0, root.winH - h)), w: w, h: h };
+        return { x: root.clamp(x, 0, Math.max(0, root.winW - w)), y: root.clamp(y, 0, Math.max(0, root.winH - h)), w: w, h: h, cap: cap };
     }
     property var grab: null
     // Pointer positions arrive in window coordinates; in compact the window moves with the card, so add its offset.
@@ -136,7 +148,7 @@ Item {
     function dragTo(edges, gx, gy) {
         var g = root.grab, o = g.r, p = root.screenPt(gx, gy), dx = p.x - g.gx, dy = p.y - g.gy;
         var mw = Math.max(root.minW, root.winW - root.edgeGap * 2), mh = Math.max(root.minH, root.winH - root.edgeGap * 2);
-        var n = { x: o.x, y: o.y, w: o.w, h: o.h };
+        var n = { x: o.x, y: o.y, w: o.w, h: o.cap, sized: edges.indexOf("t") >= 0 || edges.indexOf("b") >= 0 };
         if (edges === "m") { n.x = o.x + dx; n.y = o.y + dy; }
         if (edges.indexOf("r") >= 0) n.w = root.clamp(o.w + dx, root.minW, mw);
         if (edges.indexOf("b") >= 0) n.h = root.clamp(o.h + dy, root.minH, mh);
@@ -150,7 +162,8 @@ Item {
         if (!g) return;
         var k = root.geomKey;
         backend.setSetting(k + "x", Math.round(g.x)); backend.setSetting(k + "y", Math.round(g.y));
-        backend.setSetting(k + "w", Math.round(g.w)); backend.setSetting(k + "h", Math.round(g.h));
+        backend.setSetting(k + "w", Math.round(g.w));
+        if (!root.compact || g.sized) backend.setSetting(k + "h", Math.round(g.h));   // in compact the shown height is not the stored limit
         root.live = null;
     }
     function resetGeom() { var k = root.geomKey; ["x", "y", "w", "h"].forEach(function(e) { backend.setSetting(k + e, -1); }); }
@@ -278,7 +291,7 @@ Item {
             anchors: [win.anchors.top, win.anchors.left, win.anchors.bottom, win.anchors.right], fullAnchors: win.anchors.bottom && win.anchors.right, winSize: [win.width, win.height], margins: [win.margins.left, win.margins.top],
             screen: [root.winW, root.winH], geom: root.geom, noFocus: win.WlrLayershell.keyboardFocus === WlrKeyboardFocus.None,
             maskIsCard: win.mask.item === card, scrim: win.contentItem.children.some(function(c) { return c.objectName === "scrim" && c.visible; }),
-            answerRoom: compactNow.answerRoom, answerLine: metrics.nowBody, cardAlpha: card.color.a,
+            answerRoom: compactNow.answerRoom, answerLine: answerFm.lineSpacing * metrics.leading, strip: Math.ceil(root.compactStrip), scale: root.ts, answering: backend.answering, body: backend.now.body.length, cardAlpha: card.color.a,
             layer: win.WlrLayershell.layer === WlrLayer.Bottom ? 1 : win.WlrLayershell.layer === WlrLayer.Overlay ? 3 : -1,
             focus: win.WlrLayershell.keyboardFocus === WlrKeyboardFocus.None ? "none" : "onDemand", shown: win.visible,
             compactKeys: keys.map(function(k) { return Number(st["compact_" + k]); }), overlayKeys: keys.map(function(k) { return Number(st["overlay_" + k]); })
@@ -450,7 +463,7 @@ Item {
         BorderSurface {
             id: card
             x: root.compact ? 0 : root.geom.x; y: root.compact ? 0 : root.geom.y
-            width: root.geom.w
+            width: root.cardW
             height: root.geom.h
             radius: metrics.radius
             color: root.compact ? Qt.alpha(root.solid, 0.55) : root.solid   // compact is frosted (#159); blur is layerRules.blur
@@ -491,29 +504,32 @@ Item {
                         onDoubleClicked: { root.live = null; root.resetGeom(); }
                     }
                     UiText {
-                        anchors.left: parent.left; anchors.right: compactButtons.left; anchors.rightMargin: Style.spacing.xs
-                        anchors.verticalCenter: parent.verticalCenter
-                        textFormat: Text.PlainText; elide: Text.ElideRight
-                        text: "Meeting AI" + (backend.recording ? " · " + root.elapsed : "")
+                        id: compactTitle
+                        anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: backend.recording ? root.elapsed : compactNow.visible ? "Meeting AI" : "Meeting AI \u00b7 No answer yet"
                         color: Commons.Color.popups.text; opacity: metrics.dim; font.pixelSize: metrics.caption
+                    }
+                    Row {   // live audio for each side while recording (#159)
+                        id: compactMeters
+                        objectName: "compactMeters"
+                        visible: backend.recording
+                        anchors.left: compactTitle.right; anchors.leftMargin: metrics.gap
+                        anchors.right: compactButtons.left; anchors.rightMargin: metrics.gap
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: metrics.caption * 1.4
+                        spacing: Style.spacing.sm
+                        LevelMeter { daemon: backend; theme: metrics; side: "mic"; width: (compactMeters.width - compactMeters.spacing) / 2; height: compactMeters.height }
+                        LevelMeter { daemon: backend; theme: metrics; side: "system"; width: (compactMeters.width - compactMeters.spacing) / 2; height: compactMeters.height }
                     }
                     Row {
                         id: compactButtons
                         anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                         spacing: Style.spacing.xs
+                        IconButton { id: compactCopy; objectName: "copyAnswer"; property bool copied: false; visible: compactNow.visible && backend.now.body !== ""; ts: metrics.ts; iconText: String.fromCodePoint(copied ? 0xf012c : 0xf018f); tooltipText: "Copy the answer"; onClicked: { compactNow.copyNow(); copied = true; compactCopied.restart(); } Timer { id: compactCopied; interval: 1500; onTriggered: compactCopy.copied = false } }
                         IconButton { objectName: "expandButton"; ts: metrics.ts; iconText: String.fromCodePoint(0xf0293); tooltipText: "Full view"; onClicked: root.setCompact(false) }
                         IconButton { objectName: "compactClose"; ts: metrics.ts; iconText: String.fromCodePoint(0xf0156); tooltipText: "Close"; onClicked: root.close() }
                     }
-                }
-                Row {   // live audio for each side while recording (#159)
-                    id: compactMeters
-                    objectName: "compactMeters"
-                    visible: backend.recording
-                    width: compactView.width
-                    height: metrics.caption * 1.4
-                    spacing: Style.spacing.sm
-                    LevelMeter { daemon: backend; theme: metrics; side: "mic"; width: (compactMeters.width - compactMeters.spacing) / 2; height: compactMeters.height }
-                    LevelMeter { daemon: backend; theme: metrics; side: "system"; width: (compactMeters.width - compactMeters.spacing) / 2; height: compactMeters.height }
                 }
                 NowCard {
                     id: compactNow
@@ -523,17 +539,10 @@ Item {
                     status: root.status
                     themedLinks: root.themedLinks
                     open: true
-                    collapsible: false
+                    compact: true
                     visible: backend.now.turn >= 0 || backend.answering || backend.now.body !== "" || !!backend.now.error
                     width: parent.width
-                    height: parent.height - compactHeader.height - parent.spacing - (compactMeters.visible ? compactMeters.height + compactView.spacing : 0)
-                }
-                UiText {
-                    objectName: "compactEmpty"
-                    visible: !compactNow.visible
-                    width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap
-                    text: backend.recording ? "Listening…" : "No answer yet"
-                    color: Commons.Color.popups.text; opacity: metrics.dim; font.pixelSize: metrics.body
+                    height: parent.height - compactHeader.height - parent.spacing
                 }
             }
 
@@ -723,6 +732,7 @@ Item {
                         anchors.bottom: parent.bottom
                         width: parent.width
                         team: root.team
+                        optionsLabel: String(backend.state.meeting_language_label || "English")
                         seriesList: backend.series
                         seriesId: root.seriesId
                         seriesLocked: backend.recording
@@ -757,6 +767,7 @@ Item {
                         anchors.bottomMargin: Style.spacing.xs
                         width: parent.width
                         Select {
+                            visible: composer.optionsOpen
                             objectName: "meetingLanguage"
                             accessibleName: "Meeting language"
                             theme: metrics; width: Math.min(parent.width, 220)
@@ -774,7 +785,7 @@ Item {
                             onChanged: function(v) { backend.send("meeting.language.set", { language: v }); }
                         }
                         Row {
-                            visible: backend.recording
+                            visible: backend.recording && (composer.optionsOpen || autoShotsCheck.checked || !!(backend.state.autoshots && backend.state.autoshots.at_limit))   // on or at its limit: always shown
                             spacing: Style.spacing.xs
                             Check { id: autoShotsCheck; objectName: "autoShots"; ts: metrics.ts; accessibleName: "Auto screenshots"; checked: !!(backend.state.autoshots && backend.state.autoshots.on); onToggled: root.toggleAutoShots() }
                             UiText {
@@ -801,14 +812,14 @@ Item {
                         }
                         UiText {
                             objectName: "windowIdentity"
-                            visible: backend.recording
+                            visible: backend.recording && (composer.optionsOpen || autoShotsCheck.checked)   // while capturing, always say which window
                             width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap
                             readonly property var w: backend.state.call_window || {}
                             text: w.state === "bound" ? "Meeting window" + (w.class ? " \u00b7 " + w.class : "") : w.state === "ambiguous" ? "Several possible windows" : "No meeting window"
                             color: Commons.Color.popups.text; opacity: metrics.dim; font.pixelSize: metrics.caption
                         }
                         UiText { objectName: "autoShotsNotice"; visible: text !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.autoShotsNotice; color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
-                        UiText { objectName: "meetingLanguageHint"; visible: text !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: String(backend.state.language_hint || ""); color: Commons.Color.popups.text; opacity: metrics.dim; font.pixelSize: metrics.caption }
+                        UiText { objectName: "meetingLanguageHint"; visible: composer.optionsOpen && text !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: String(backend.state.language_hint || ""); color: Commons.Color.popups.text; opacity: metrics.dim; font.pixelSize: metrics.caption }
                     }
 
                     Column {   // ASK NEXT: up to 3 rows, each with a [1]/[2]/[3] badge
@@ -885,6 +896,7 @@ Item {
                     readonly property real avail: height - below - transcript.barHeight
                     NowCard {
                         id: nowPanel
+                        objectName: "nowPanel"
                         daemon: backend
                         theme: metrics
                         status: root.status
@@ -896,7 +908,7 @@ Item {
                         anchors.bottom: sugg.top
                         anchors.bottomMargin: root.tEmpty ? Style.spacing.md + convo.avail - height : Style.spacing.md   // nothing to list: rise to the hint line
                         width: parent.width
-                        height: !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * 0.35) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail
+                        height: !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * 0.5) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail
                     }
 
                     // Team meeting: replaces NOW. Last time drawer, "Earlier task?" callout, items by kind.
@@ -919,7 +931,7 @@ Item {
                         anchors.bottom: nowPanel.visible ? nowPanel.top : sugg.top
                         anchors.bottomMargin: Style.spacing.md
                         width: parent.width
-                        height: root.tList ? Math.min(want, convo.avail * (nowPanel.visible ? 0.4 : 0.7)) : Math.max(0, convo.avail - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0))
+                        height: root.tList ? Math.min(want, nowPanel.visible ? Math.min(convo.avail * 0.45, Math.max(convo.avail * 0.25, metrics.ctl * 3 + metrics.padY * 2)) : convo.avail * 0.7) : Math.max(0, convo.avail - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0))   // beside an answer: a quarter, but room for one item
                     }
 
                     Transcript {
@@ -1313,11 +1325,12 @@ Item {
             }
             Grip { edges: "l"; cursorShape: Qt.SizeHorCursor; x: 0; y: 12; width: 6; height: parent.height - 24 }
             Grip { edges: "r"; cursorShape: Qt.SizeHorCursor; x: parent.width - 6; y: 12; width: 6; height: parent.height - 24 }
-            Grip { edges: "t"; cursorShape: Qt.SizeVerCursor; x: 12; y: 0; width: parent.width - 24; height: 6 }
+            // compact hangs from its top edge and its height follows the answer: no top grips there
+            Grip { edges: "t"; visible: !root.compact; cursorShape: Qt.SizeVerCursor; x: 12; y: 0; width: parent.width - 24; height: 6 }
             Grip { edges: "b"; cursorShape: Qt.SizeVerCursor; x: 12; y: parent.height - 6; width: parent.width - 24; height: 6 }
-            Grip { edges: "tl"; cursorShape: Qt.SizeFDiagCursor; x: 0; y: 0; width: 12; height: 12 }
+            Grip { edges: "tl"; visible: !root.compact; cursorShape: Qt.SizeFDiagCursor; x: 0; y: 0; width: 12; height: 12 }
             Grip { edges: "br"; cursorShape: Qt.SizeFDiagCursor; x: parent.width - 12; y: parent.height - 12; width: 12; height: 12 }
-            Grip { edges: "tr"; cursorShape: Qt.SizeBDiagCursor; x: parent.width - 12; y: 0; width: 12; height: 12 }
+            Grip { edges: "tr"; visible: !root.compact; cursorShape: Qt.SizeBDiagCursor; x: parent.width - 12; y: 0; width: 12; height: 12 }
             Grip { edges: "bl"; cursorShape: Qt.SizeBDiagCursor; x: 0; y: parent.height - 12; width: 12; height: 12 }
 
             Confirm { id: confirm; theme: metrics; anchors.fill: parent; visible: confirm.opened && !root.compact }   // a pending question waits for the full view
