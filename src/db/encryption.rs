@@ -309,38 +309,18 @@ mod tests {
     #[test]
     fn an_open_keeps_the_lock_until_the_database_is_ready() {
         let path = path();
-        drop(open(&path).unwrap());
-        let key: [u8; 32] = fs::read(side(&path, ".key")).unwrap().try_into().unwrap();
-        let reader = unlock(&path, &key).unwrap();
-        reader
-            .execute_batch("CREATE TABLE t (x); BEGIN; SELECT * FROM t")
-            .unwrap();
-        // The switch to WAL mode now waits for this reader, so the open below stops inside `prepare`.
-        let opener = {
-            let path = path.clone();
-            std::thread::spawn(move || Database::open(path).map(drop))
-        };
         let probe = open_private(&side(&path, ".open.lock"), false).unwrap();
-        let held = || match probe.try_lock() {
-            Ok(()) => {
-                probe.unlock().unwrap();
-                false
-            }
-            Err(_) => true,
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        let mut streak = 0;
-        while streak < 50 && std::time::Instant::now() < deadline {
-            streak = if held() { streak + 1 } else { 0 };
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        reader.execute_batch("COMMIT").unwrap();
-        opener.join().unwrap().unwrap();
-        assert_eq!(
-            streak, 50,
-            "the lock was free while the database was being set up"
-        );
-        assert!(!held());
+        let db = Database::open_with(&path, |connection| {
+            assert!(
+                probe.try_lock().is_err(),
+                "the lock was free during the setup"
+            );
+            Database::prepare(connection)
+        })
+        .unwrap();
+        // Not `try_lock`: a process another test starts can hold a copy of the lock for a moment.
+        probe.lock().unwrap();
+        drop(db);
     }
 
     #[test]

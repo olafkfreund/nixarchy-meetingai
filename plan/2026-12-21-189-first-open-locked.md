@@ -80,9 +80,17 @@ Revert the commit. Nothing on disk changes.
 
 ## Deviations
 
-None yet.
+- Step 1, after the diff review: the test no longer uses a reader, a second thread and
+  timed probes, which could pass or fail by scheduling on a busy machine. `Database::open`
+  now calls a small private `open_with(path, prepare)`, and the test passes its own
+  `prepare` that checks the lock from inside, then runs the real one. No timing is left.
 
 ## Evidence
+
+- 1 red: `cargo test --lib an_open_keeps` with the lock dropped before `prepare` → rc 101, "the lock was free during the setup"
+- 1: `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` → rc 0
+- O1: `cargo test --lib db::` → `an_open_keeps_the_lock_until_the_database_is_ready` and `concurrent_first_opens_share_one_key` ok
+- O2: `RUST_TEST_THREADS=8 cargo test --workspace --no-fail-fast` → rc 0, 0 failed. With 128 threads, 2 to 4 tests outside `src/db/` fail on this branch and on unchanged main alike.
 
 ## Review triage
 
@@ -90,3 +98,5 @@ None yet.
 - codex r1 F1 [blocker] the test held the lock itself, so it passed even if `Database::open` dropped it too early => fixed (plan/2026-12-21-189-first-open-locked.md)
 - codex r1 F2 [blocker] 300 ms of silence does not prove that the second opener waits => fixed (plan/2026-12-21-189-first-open-locked.md)
 - codex r1 F3 the intent names the MCP server as an opener, but it uses the daemon's socket => fixed (plan/2026-12-21-189-first-open-locked.md)
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 the timed lock probe can pass or fail by scheduling alone => fixed (src/db/encryption.rs)
