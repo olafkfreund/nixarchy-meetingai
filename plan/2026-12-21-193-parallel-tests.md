@@ -22,23 +22,23 @@ dependencies: []
 
 ## Why
 
-`cargo test --lib` on p620 runs 128 tests at once and failed in every one of 11 full runs
+`cargo test --lib` on p620 runs 128 tests at once and failed in every one of 12 full runs
 on 2026-12-21, on unchanged `main` too. A red local run then says nothing about a change.
 Five causes, none of them a fault a user can meet:
 
 - **Two model catalogue tests (every run).** Their fake server gives up on a missing client
   after 5 s. The tests open a database first, which takes longer while 128 tests use the
   disk. Seen: "arrival ok=false after 5.00 s". With 60 s they passed four runs out of four.
-- **Daemon lock test (about half of the runs).** It drops the lock and takes it again at
+- **Daemon lock test (six runs in 12).** It drops the lock and takes it again at
   once. A process that another test starts holds a copy of the lock between its fork and
   its exec, so the lock can look taken for a moment. The error seen fits; the copy itself
   was not observed.
-- **Two chat process tests (about one run in five).** Seen: the run returned at once
+- **Two chat process tests (two runs in 12).** Seen: the run returned at once
   instead of running its script. `spawn` retries a script that is still "busy" for 100 ms
   only, while the audio code allows 2 s and notes that a busy host needs more than 0.5 s.
   This is the likely cause; the error text was not caught. One of the two also gives its
   script only 500 ms to start (seen: its pid file did not exist).
-- **One system audio test (one run in 11).** Its fake "new stream" event comes after a
+- **One system audio test (one run in 12).** Its fake "new stream" event comes after a
   fixed 0.6 s. When that is before the test has added the stream, nothing lists again for a
   minute. Read from the code and the wait that timed out.
 - **`concurrent_first_opens_share_one_key`:** fixed by #189 (PR #192), not here.
@@ -96,7 +96,8 @@ Risk: a test that really hangs takes up to 60 s to fail instead of 5 s.
    Traps: the cancel test must still prove that a cancel ends the run quickly
    Skills: none
 4. `src/audio/capture/system_audio.rs:1970`: the fake event script waits for a file that the
-   test creates after it has changed the stream list, instead of `sleep 0.6`
+   test creates after it has changed the stream list, instead of `sleep 0.6`, the way
+   `change_events_do_not_relist_but_new_ones_do` (`:2285`) already does
    → verify by `cargo test --lib audio::capture`
    Deps: none
    Traps: the backstop poll stays at 60 s, so that only the event can find the new streams
