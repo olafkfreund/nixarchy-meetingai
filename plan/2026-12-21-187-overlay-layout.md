@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 187
 tiers:
   1: "standard — compact layout and its height rule, checked by smoke.sh and live-shots compact"
