@@ -109,7 +109,7 @@ Item {
     function toggleCompact() { root.setCompact(!root.compact); }
     // Card geometry. Settings overlay_x/y/w/h, or compact_x/y/w/h in compact (-1 = default), persist it; `live` overrides while dragging.
     readonly property string geomKey: root.compact ? "compact_" : "overlay_"
-    readonly property real minW: root.compact ? Math.round(300 * root.ts) : 520   // compact: its header row holds the timer, both meters and three buttons
+    readonly property real minW: root.compact ? Math.min(Math.round(300 * root.ts), root.winW) : 520   // compact: its header row holds the timer, both meters and three buttons
     readonly property real compactStrip: metrics.ctl + Style.spacing.sm * 2
     readonly property real minH: root.compact ? root.compactStrip : 420
     // Compact is as tall as its answer: a thin strip with none, at most the stored height, which always leaves room for four lines.
@@ -908,7 +908,7 @@ Item {
                         anchors.bottom: sugg.top
                         anchors.bottomMargin: root.tEmpty ? Style.spacing.md + convo.avail - height : Style.spacing.md   // nothing to list: rise to the hint line
                         width: parent.width
-                        height: !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * 0.5) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail
+                        height: !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * (root.team ? 0.5 : 0.35)) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail
                     }
 
                     // Team meeting: replaces NOW. Last time drawer, "Earlier task?" callout, items by kind.
@@ -931,7 +931,7 @@ Item {
                         anchors.bottom: nowPanel.visible ? nowPanel.top : sugg.top
                         anchors.bottomMargin: Style.spacing.md
                         width: parent.width
-                        height: root.tList ? Math.min(want, nowPanel.visible ? Math.min(convo.avail * 0.45, Math.max(convo.avail * 0.25, metrics.ctl * 3 + metrics.padY * 2)) : convo.avail * 0.7) : Math.max(0, convo.avail - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0))   // beside an answer: a quarter, but room for one item
+                        height: root.tList ? Math.min(want, nowPanel.visible ? !root.team ? convo.avail * 0.4 : Math.min(convo.avail * 0.45, Math.max(convo.avail * 0.25, metrics.ctl * 3 + metrics.padY * 2)) : convo.avail * 0.7) : Math.max(0, convo.avail - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0))   // team, beside an answer: a quarter, but room for one item
                     }
 
                     Transcript {

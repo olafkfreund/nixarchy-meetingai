@@ -274,7 +274,8 @@ Pick one from the mode menu in the header.
 ### Team meetings
 
 Each team meeting belongs to a **series** (for example "Weekly platform
-sync"); choose or create one before you record.
+sync"); choose or create one before you record: press the language button
+above the question box to find the picker.
 
 - **Items:** actions, decisions and questions appear as you talk, as
   drafts, and are settled when you stop. Edit, mark done, drop, or unlink.

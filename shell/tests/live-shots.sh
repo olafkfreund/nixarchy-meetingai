@@ -58,10 +58,12 @@ print("%d,%d %dx%d" % (x + (w - cw) / 2, y + (h - ch) / 2, cw, ch))' $layer $siz
 }
 sleep 3.4; g=$(geom)
 # compact (#138): on Hyprland the layer is the card itself; headless reports the whole output, so take its top-right quarter
-if [ "$scenario" = compact ]; then
+compact_region() {   # the card's height follows the answer, so read it again before every crop
+    local lx ly lw lh
+    geom > /dev/null
     read -r lx ly lw lh < "$work/layer"
     if [ "$HEADLESS" = 1 ]; then g="$((${lx%.*} + ${lw%.*} / 2)),${ly%.*} $((${lw%.*} / 2))x$((${lh%.*} / 2))"; else g="${lx%.*},${ly%.*} ${lw%.*}x${lh%.*}"; fi
-fi
+}
 # name:seconds to wait before the crop (the harness opens Settings at 16 s)
 case $scenario in
     r5) frames="1-resized:1 2-profiles:4.5 3-prompts:4" ;;
@@ -87,6 +89,7 @@ case $scenario in
 esac
 for f in $frames; do
     sleep "${f#*:}"
+    [ "$scenario" != compact ] || compact_region
     region=$g
     case ${f%:*} in *-bar) read -r lx ly _ < "$work/layer"; region="$lx,$ly $(case $scenario in stopping|inactivity) echo 320 ;; *) echo 160 ;; esac)x36" ;; esac   # the bar widget pill, top left of the monitor
     case ${f%:*} in 1-chip|2-maybe|3-recording) read -r lx ly _ < "$work/layer"; region="$lx,$ly 320x36" ;; esac

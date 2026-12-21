@@ -165,8 +165,24 @@ Revert the PR. No stored data changes: `compact_h` keeps its meaning for the old
   row's room (up to 45%); at 150% on the default card a plain quarter showed no item.
 - Step 2: `shell/tests/keys.sh` and `harness-keys.qml` changed too, not listed in
   `files:`: they check that Tab reaches the options button.
+- Step 1, after the diff review: compact's minimum width never exceeds the screen, and
+  `live-shots.sh` reads the compact card's place again before every crop.
+- Step 2, after the diff review: the new height shares apply in team mode only; the
+  interviewer, the brief and voice-opened items keep 35% and 40%.
 
 ## Evidence
+
+- 1: `smoke.sh` desktop part → ok, keys compactStrip, compactPending, compactGrows, compactBottom, geomMove, geomWide, geomCompact
+- 1: `SCENARIO=compact live-shots.sh` at 100% and 150% → rc 0, 0 geometry problems
+- 2: `smoke.sh` in three parts, `keys.sh`, `call-state.sh` → rc 0
+- 2: `live-shots.sh` team, team-answer, team-minor, interviewer, stopping, window-states at 100% and 150% → rc 0
+- 2: `live-shots.sh` speakers at 100% and 150% → rc 1, the same failure on unchanged main (one live request seen, two wanted)
+- 3: README.md
+- O1: `COMPACT_SIZE=603x178 SCALE=140 SCENARIO=compact live-shots.sh` → 4.0 lines (122 px at 30.4 px a line); one failure in the loaded full run whose log was not kept, then 4 of 4 passes
+- O2: `smoke.sh` keys compactStrip and compactPending → true
+- O3: `smoke.sh` keys compactGrows, compactBottom, geomCompact → true
+- O4: `smoke.sh` keys optionsToggle and seriesErrorClosed, autoshots harness with the options closed → ok
+- O5: `SCENARIO=team-answer live-shots.sh` at 100% and 150% → share 0.5, bar over many items, none over few
 
 ## Review triage
 
@@ -179,3 +195,8 @@ Revert the PR. No stored data changes: `compact_h` keeps its meaning for the old
 - codex r1 F6 the export-flow smoke test looks up the language picker => fixed (plan/2026-12-21-187-overlay-layout.md)
 - codex r1 F7 compact would lose the uncited warning; O2 unclear for pending and failed => fixed (plan/2026-12-21-187-overlay-layout.md)
 - codex r1 F8 line references for sources and the README => fixed (plan/2026-12-21-187-overlay-layout.md)
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 compact's minimum width can exceed a very narrow screen at large text => fixed (shell/Overlay.qml)
+- codex-diff r1 F2 desktop crops reuse a stale card region, which could include other windows => fixed (shell/tests/live-shots.sh)
+- codex-diff r1 F3 the team height shares also changed interviewer mode and the brief => fixed (shell/Overlay.qml)
+- codex-diff r1 F4 the README did not say where the series picker is => fixed (README.md)
