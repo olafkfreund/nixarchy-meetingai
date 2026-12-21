@@ -1968,9 +1968,13 @@ done
         let (script, dir) = fake_streams("event", "", "");
         let list = listing(&[input(1, 7, "Firefox")]);
         let event = std::env::temp_dir().join(format!("fake-subscribe-{}", std::process::id()));
+        let trigger = dir.join("listed"); // the event waits until the list has changed
         std::fs::write(
             &event,
-            "#!/bin/sh\nsleep 0.6\necho \"Event 'new' on sink-input #5\"\nexec sleep 30\n",
+            format!(
+                "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\necho \"Event 'new' on sink-input #5\"\nexec sleep 30\n",
+                trigger.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&event, std::os::unix::fs::PermissionsExt::from_mode(0o755))
@@ -1989,6 +1993,7 @@ done
             input(5, 7, "Zoom"),
             input(6, 7, "NIXI")
         ));
+        std::fs::write(&trigger, "").unwrap();
         wait_until(|| runs_of(&dir, "5") == 1);
         thread::sleep(Duration::from_millis(300));
         assert_eq!((runs_of(&dir, "6"), runs_of(&dir, "device")), (0, 0));

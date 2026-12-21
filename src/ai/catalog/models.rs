@@ -473,7 +473,8 @@ mod tests {
         String::from_utf8_lossy(&data).into_owned()
     }
 
-    /// Serves the canned replies in order on loopback; gives up on a missing client after 5 s.
+    /// Serves the canned replies in order on loopback; gives up on a missing client after 60 s:
+    /// a test may open a database first, which takes seconds while a full run keeps the disk busy.
     fn server(replies: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
@@ -492,7 +493,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let mut seen = Vec::new();
             for (status, body) in replies {
-                let Ok(mut stream) = arrivals.recv_timeout(Duration::from_secs(5)) else {
+                let Ok(mut stream) = arrivals.recv_timeout(Duration::from_secs(60)) else {
                     return seen;
                 };
                 seen.push(read_request(&mut stream));

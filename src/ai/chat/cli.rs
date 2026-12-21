@@ -271,7 +271,9 @@ async fn list_output(
 
 /// Spawn, retrying ETXTBSY: a script just written can stay "busy" while another thread forks.
 pub(crate) async fn spawn(command: &mut Command) -> std::io::Result<tokio::process::Child> {
-    for _ in 0..5 {
+    // Tests write their scripts just before they run them; a full test run needs far longer.
+    let tries = if cfg!(test) { 100 } else { 5 };
+    for _ in 0..tries {
         match command.spawn() {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1022,15 +1024,15 @@ mod tests {
         };
         // Cancel only once the grandchild exists; a fixed delay raced the script under load.
         let cancel = async {
-            for _ in 0..500 {
-                if read_pid().is_some() {
-                    break;
+            for _ in 0..1000 {
+                if let Some(pid) = read_pid() {
+                    tx.send(true).unwrap();
+                    return (pid, std::time::Instant::now());
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            tx.send(true).unwrap();
+            panic!("the script never wrote the grandchild pid");
         };
-        let started = std::time::Instant::now();
         let run = run(
             script.to_str().unwrap(),
             Kind::Claude,
@@ -1040,10 +1042,9 @@ mod tests {
             Arc::new(rx),
             |_| std::future::ready(()),
         );
-        let (_, answer) = tokio::join!(cancel, run);
+        let ((pid, cancelled), answer) = tokio::join!(cancel, run);
         assert_eq!(answer.unwrap(), "");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        let pid = read_pid().expect("script wrote the grandchild pid");
+        assert!(cancelled.elapsed() < std::time::Duration::from_secs(5));
         // SAFETY: signal 0 only probes for existence. A killed orphan lingers until init reaps it.
         let alive = || unsafe { libc::kill(pid, 0) } == 0;
         for _ in 0..200 {
@@ -1151,21 +1152,35 @@ mod tests {
             Arc::new(rx),
             |_| std::future::ready(()),
         );
-        // The timeout drops the future mid-run.
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(500), run)
-                .await
-                .is_err()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        for name in ["pid", "self"] {
-            let pid: i32 = std::fs::read_to_string(dir.0.join(name))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            // SAFETY: signal 0 only probes for existence.
-            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{name} survived");
+        let read_pid = |name: &str| {
+            std::fs::read_to_string(dir.0.join(name))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+        };
+        let both_started = async {
+            for _ in 0..1000 {
+                if let (Some(child), Some(script)) = (read_pid("pid"), read_pid("self")) {
+                    return [("pid", child), ("self", script)];
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the script never wrote its pids");
+        };
+        // The select drops the run once both processes exist.
+        let pids = tokio::select! {
+            ended = run => panic!("the run ended by itself: {ended:?}"),
+            pids = both_started => pids,
+        };
+        for (name, pid) in pids {
+            // SAFETY: signal 0 only probes for existence. A killed orphan lingers until init reaps it.
+            let alive = || unsafe { libc::kill(pid, 0) } == 0;
+            for _ in 0..200 {
+                if !alive() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(!alive(), "{name} survived");
         }
     }
 
