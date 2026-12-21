@@ -65,7 +65,8 @@ for compact at 100% and team at 150%. The full view gained about 155 px.
   rounded up to a whole pixel (a fractional surface clips the bottom border).
   The floor is the header, the question, any extras and four answer lines, using
   `FontMetrics.lineSpacing`. `compact_h` therefore becomes the limit. No migration.
-- No binding loop: the width resolves in its own property, which never reads the
+- No binding loop (the first prototype had one; a separate width removed it in the
+  desktop smoke run, where only two checks this plan changes still fail): the width resolves in its own property, which never reads the
   content. The text wraps in that width, the content height follows, then the height,
   and last `y`, clamped with the shown height so a card near the bottom moves up as it grows.
 - The 140 px minimum goes: the lower bound is the header strip.
