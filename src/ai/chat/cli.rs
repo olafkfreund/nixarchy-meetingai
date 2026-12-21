@@ -1171,16 +1171,14 @@ mod tests {
             ended = run => panic!("the run ended by itself: {ended:?}"),
             pids = both_started => pids,
         };
+        // SAFETY: signal 0 only probes for existence. A killed orphan lingers until init reaps it.
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while pids.iter().any(|(_, pid)| alive(*pid)) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         for (name, pid) in pids {
-            // SAFETY: signal 0 only probes for existence. A killed orphan lingers until init reaps it.
-            let alive = || unsafe { libc::kill(pid, 0) } == 0;
-            for _ in 0..200 {
-                if !alive() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            assert!(!alive(), "{name} survived");
+            assert!(!alive(pid), "{name} survived");
         }
     }
 

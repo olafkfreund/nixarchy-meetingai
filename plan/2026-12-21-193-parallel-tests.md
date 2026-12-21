@@ -124,6 +124,14 @@ None yet.
 
 ## Evidence
 
+- 1: `cargo test --lib -- ai::catalog cli::tests ai::chat audio::capture` → rc 0
+- 2: `cargo test --lib -- ai::catalog cli::tests ai::chat audio::capture` → rc 0
+- 3: `cargo test --lib -- ai::catalog cli::tests ai::chat audio::capture` → rc 0
+- 4: `cargo test --lib -- ai::catalog cli::tests ai::chat audio::capture` → rc 0
+- O1: `cargo test --lib` with 128 threads on p620, five runs in a row on the final code → 929 passed, 0 failed each time; 12 of 12 runs failed before
+- O2: `RUST_TEST_THREADS=8 cargo test --workspace --no-fail-fast`, clippy and fmt → rc 0, 982 passed; the diff review found no other weakened assertion
+- O3: `git diff origin/fix/189-first-open-locked...HEAD -- src` → outside test code only the `cfg!(test)` limit in `spawn`
+
 ## Review triage
 
 - codex r1: 4 findings
@@ -131,3 +139,5 @@ None yet.
 - codex r1 F2 the cancel test could cancel before the grandchild exists and still pass => fixed (plan/2026-12-21-193-parallel-tests.md)
 - codex r1 F3 the lock test proves less than before and the plan did not say so => fixed (plan/2026-12-21-193-parallel-tests.md)
 - codex r1 F4 three line references were off by a few lines => fixed (plan/2026-12-21-193-parallel-tests.md)
+- codex-diff r1: 1 finding
+- codex-diff r1 F1 the two processes each got 2 s to end, the plan says 2 s for both => fixed (src/ai/chat/cli.rs)
