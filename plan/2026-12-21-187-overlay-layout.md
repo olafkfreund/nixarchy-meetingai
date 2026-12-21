@@ -14,12 +14,13 @@ files:
   - shell/NowCard.qml                 # compact form: no chrome, one-line question
   - shell/Composer.qml                # the options button, the series row behind it
   - shell/ItemsPanel.qml              # scroll bar
+  - shell/Sources.qml                 # compact keeps the uncited warning without the chips
   - shell/tests/harness-desktop.qml   # compact copy button, strip and height checks, options
   - shell/tests/harness-live.qml      # window-states opens the options
   - shell/tests/harness-autoshots.qml # opens the options
-  - shell/tests/live-shots.sh         # compact room at the reported size
-  - shell/tests/fake-daemon.py        # --compact-size
-  - shell/tests/ci.sh                 # runs the reported size
+  - shell/tests/live-shots.sh         # compact room at the reported size, team-answer
+  - shell/tests/fake-daemon.py        # --compact-size, --team-answer
+  - shell/tests/ci.sh                 # runs the reported size and team-answer
   - shell/tests/smoke.sh              # expected values
   - README.md
 dependencies: []
@@ -38,10 +39,10 @@ dependencies: []
 
 ## Proposed outcome
 
-- **O1.** At 140% and 603×178, a finished answer shows at least three lines in compact.
-- **O2.** Compact is one header row tall while there is no answer.
-- **O3.** Compact grows and shrinks with its answer, up to a limit; moving the card keeps the stored height.
-- **O4.** In the full view the set-once options sit behind one button; a running auto-screenshot, a reached limit, errors and stop warnings stay visible without it.
+- **O1.** At 140% with a stored size of 603×178, a finished long answer shows at least three full lines in compact (the card may be taller than 178).
+- **O2.** Compact is one header row tall while idle: no answer, no pending question and no error.
+- **O3.** Compact grows and shrinks with its answer, up to a limit, and stays on the screen; moving or widening the card keeps the stored height.
+- **O4.** In the full view the set-once options sit behind one button; a running auto-screenshot with its target window, a reached limit, errors and stop warnings stay visible without it.
 - **O5.** In team mode an answer may use half of the free height, and a cut-off item list shows a scroll bar.
 - **O6.** On Hyprland the compact card does not flicker while an answer streams.
 
@@ -58,21 +59,29 @@ for compact at 100% and team at 150%. The full view gained about 155 px.
 - `NowCard` gets `compact` in place of `collapsible`, whose only user is compact.
   It drops the tinted box, accent bar, padding, the "Now · Ready · model" line, its
   own Copy button and the source chips, and keeps the question to one line. The
-  Writing bar, errors with Retry and Draft in Gmail stay. Sources stay in the full view.
-- Height: `min(what the content wants, max(stored or default height, floor), screen)`.
+  Writing bar, errors with Retry, Draft in Gmail, "No meeting lines cited" and "Names
+  or lines changed after this answer" stay. Only the source chips are full view only.
+- Height: `min(what the content wants, max(stored or default height, floor), screen)`,
+  rounded up to a whole pixel (a fractional surface clips the bottom border).
   The floor is the header, the question, any extras and four answer lines, using
   `FontMetrics.lineSpacing`. `compact_h` therefore becomes the limit. No migration.
-- `geom.cap` carries the stored height, so moving the card (`dragTo("m")`) or
-  resizing its width saves the limit, not the shown height. A top or bottom drag
-  sets a new limit from the shown height.
+- No binding loop: the width resolves in its own property, which never reads the
+  content. The text wraps in that width, the content height follows, then the height,
+  and last `y`, clamped with the shown height so a card near the bottom moves up as it grows.
+- The 140 px minimum goes: the lower bound is the header strip.
+- In compact, releasing a drag writes `compact_h` only when the bottom edge was
+  dragged. A move or a width drag leaves the stored value alone, the -1 default included.
+- The three top grips are off in compact: the card hangs from its top edge, so a top
+  drag has no meaning when the content sets the height.
 
 **Full**
 
 - The row with "What should I say?" gets a button on the right, labelled with the
   meeting language. It toggles `Composer.optionsOpen`, closed at start. Language, its
   hint, the meeting window, the auto-screenshot switch and series show only when open.
-- Always visible when they apply: `stopNotice`, `autoShotsNotice`, and the
-  auto-screenshot row while it is on or at its limit. Series errors too.
+- Always visible when they apply: `stopNotice`, `autoShotsNotice`, series errors, and
+  the auto-screenshot row while it is on (paused too) or at its limit. While it is on,
+  `windowIdentity` stays as well, so the captured window is always named.
 - Team shares: NOW 0.35 → 0.5, Items 0.4 → 0.25 when both show. `ItemsPanel` gets the
   same scroll bar as NOW.
 
@@ -94,37 +103,39 @@ for compact at 100% and team at 150%. The full view gained about 155 px.
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 at least three answer lines at 140% and 603×178 | `live-shots.sh` compact with `COMPACT_SIZE=603x178 SCALE=140` | pre-merge |
-| O2 one header row with no answer | `smoke.sh` key `compactStrip` | pre-merge |
-| O3 height follows the answer, a move keeps the limit | `smoke.sh` keys `compactGrows` and `geomCompact` | pre-merge |
-| O4 options behind one button, warnings always visible | `smoke.sh` key `optionsToggle`, autoshots harness, live-shots stopping and window-states | pre-merge |
-| O5 more room for the answer in team mode | `check-geometry.py` on team at 100% and 150%, and a look at the crops | pre-merge |
+| O1 at least three answer lines at 140% and 603×178 | `live-shots.sh` compact with `COMPACT_SIZE=603x178 SCALE=140`: the last finished sample, visible height over the rendered line height, stored size and scale asserted | pre-merge |
+| O2 one header row while idle | `smoke.sh` keys `compactStrip`, and `compactPending` (a pending question and an error are taller) | pre-merge |
+| O3 height follows the answer, on screen, a move keeps the limit | `smoke.sh` keys `compactGrows`, `compactBottom` (grow and shrink at the bottom edge) and `geomCompact` (move, width and bottom drag each checked after its own release) | pre-merge |
+| O4 options behind one button, warnings always visible | `smoke.sh` key `optionsToggle`, and with the options closed: the autoshots harness (refusal, target, pause reason, limit), a series error, live-shots stopping | pre-merge |
+| O5 more room for the answer in team mode | new live-shots scenario `team-answer`: a long typed answer and enough items to overflow; NOW reaches half the free height, the Items scroll bar shows, and is off when the items fit | pre-merge |
 | O6 no flicker while an answer streams on Hyprland | the owner looks at one streamed answer after the deploy | post-merge |
 
 ## Steps
 
-1. `shell/NowCard.qml:20-124`, `shell/Overlay.qml:109-156` and `:472-538`: the compact
+1. `shell/NowCard.qml:20-166`, `shell/Sources.qml` (a `chips` switch), `shell/Overlay.qml:109-156`, `:472-538` and `:1316-1320`: the compact
    design above. Tests: `harness-desktop.qml` phase 59 looks for `copyAnswer` in the
-   card, not in `compactNow`; add `compactStrip` (window height equals the header strip
-   with no answer) and `compactGrows` (a longer answer makes the window taller, never
-   above the limit). `smoke.sh:363-382`: a move leaves `compact_h` as stored; a bottom drag
-   stores the shown height + 30. `fake-daemon.py:240` gets `--compact-size=WxH`,
+   card, not in `compactNow`; phase 63 splits into one phase per release, with a stored
+   limit that differs from the shown height; add `compactStrip`, `compactPending`,
+   `compactGrows` and `compactBottom`. `smoke.sh:363-382` follows. `live-shots.sh:310` stops
+   taking the best of all samples. `fake-daemon.py:240` gets `--compact-size=WxH`,
    `live-shots.sh` passes `COMPACT_SIZE`, and `ci.sh` runs 603x178 at 140%.
    → verify by `smoke.sh` and `live-shots.sh` compact at 100, 140 and 150%
    Deps: none
    Traps: start quickshell only through the scripts in `shell/tests`; fake data only,
-   the repo is public; `geom` must not read the window height (binding loop).
+   the repo is public; any "Binding loop" line fails the scripts; keep it so.
    Skills: none
 2. `shell/Composer.qml:34`, `:163-223`, `shell/Overlay.qml:719-812`, `:899`, `:922`,
    `shell/ItemsPanel.qml:44`: the full-view design above. Tests: add `optionsToggle`
-   (language and series hidden, shown after a press); `harness-live.qml` window-states
-   and `harness-autoshots.qml` open the options first.
-   → verify by `smoke.sh`, `live-shots.sh` team, stopping and window-states, `keys.sh`
+   (language and series hidden, shown after a press) and a series error with the options
+   closed; the export flow in `smoke.sh:963` presses the button before it changes the
+   language; `harness-autoshots.qml` opens the options only to press the switch, then
+   closes them for its checks; `harness-live.qml` window-states opens them; add `team-answer`.
+   → verify by `smoke.sh`, `live-shots.sh` team, team-answer, stopping and window-states, `keys.sh`
    Deps: 1 (same file)
    Traps: keep object names, the harnesses find controls by them; the button must be
    reachable with Tab.
    Skills: none
-3. `README.md:145-156` and `:550`: compact's height rule and header, and where language,
+3. `README.md:145-156`, `:391` and `:550`: compact's height rule and header, and where language,
    auto screenshots and series are now.
    → verify by reading it against the crops
    Deps: 1, 2
@@ -152,3 +163,13 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 8 findings
+- codex r1 F1 [blocker] content height depends on a width from the same binding; y must be clamped after the height; bottom edge unchecked => fixed (plan/2026-12-21-187-overlay-layout.md)
+- codex r1 F2 [blocker] the stored limit can be overwritten by the shown height; drags checked together; top drag => fixed (plan/2026-12-21-187-overlay-layout.md)
+- codex r1 F3 [blocker] the O1 check could pass on a streaming frame or two lines => fixed (plan/2026-12-21-187-overlay-layout.md)
+- codex r1 F4 [blocker] closed options would hide the captured window's name => fixed (plan/2026-12-21-187-overlay-layout.md)
+- codex r1 F5 [blocker] no fixture shows a typed answer in team mode => fixed (plan/2026-12-21-187-overlay-layout.md)
+- codex r1 F6 the export-flow smoke test looks up the language picker => fixed (plan/2026-12-21-187-overlay-layout.md)
+- codex r1 F7 compact would lose the uncited warning; O2 unclear for pending and failed => fixed (plan/2026-12-21-187-overlay-layout.md)
+- codex r1 F8 line references for sources and the README => fixed (plan/2026-12-21-187-overlay-layout.md)
