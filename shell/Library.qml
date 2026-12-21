@@ -693,7 +693,7 @@ Item {
     Timer { id: linesTimer; interval: 300; onTriggered: root.searchLines() }
     Timer {
         id: speakerStatsTimer
-        interval: 10200
+        interval: 11000   // QML timers can run about 4% fast; a tick under fetchSpeakerStats' 10 s is dropped
         repeat: true
         running: root.visible && root.tab === "restore" && root.client.recording && root.selectedId !== "" && root.selectedId === root.client.currentMeeting
         onTriggered: root.fetchSpeakerStats(root.selectedId)

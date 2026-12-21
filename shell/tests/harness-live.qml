@@ -173,7 +173,7 @@ ShellRoot {
             Qt.quit();
         }
     }
-    Timer {   // speakers: open live meeting, wait >= 10.2 s for 2nd stats request, then open past meeting
+    Timer {   // speakers: open live meeting, wait >= 11 s for 2nd stats request, then open past meeting
         interval: 1000; running: root.scenario === "speakers"
         onTriggered: overlay.showMeeting("2")
     }
@@ -192,8 +192,8 @@ ShellRoot {
             console.log("SPEAKERS_PAST " + JSON.stringify({ text: root.texts(root.find(card, "speakersCard")) }));
         }
     }
-    Timer {   // a full polling interval (10.2 s) after opening the past meeting: it must not be polled
-        interval: 24000; running: root.scenario === "speakers"
+    Timer {   // a full polling interval (11 s) after opening the past meeting: it must not be polled
+        interval: 25000; running: root.scenario === "speakers"
         onTriggered: Qt.quit()
     }
     Timer {   // show-prompt: open settings, click Show live prompt, inspect dialog
