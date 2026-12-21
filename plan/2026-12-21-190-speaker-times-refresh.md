@@ -68,4 +68,10 @@ None yet.
 
 ## Evidence
 
+- 1: 2227c8e
+- 1: `bash shell/tests/lint.sh` → rc 0
+- O1: `SCENARIO=speakers live-shots.sh` at 100% and 150%, five runs each → rc 0 ten times; the unchanged code failed three runs in a row (tick after 9.79 to 9.81 s)
+
 ## Review triage
+
+- codex-diff r1: 0 findings
