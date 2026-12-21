@@ -245,7 +245,20 @@ mod tests {
             Err(error) if error == "another daemon already owns the meeting database"
         ));
         drop(first);
-        drop(InstanceLock::acquire_database(&db).unwrap());
+        // A process another test starts holds a copy of the lock until its exec.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let again = loop {
+            match InstanceLock::acquire_database(&db) {
+                Err(error)
+                    if error == "another daemon already owns the meeting database"
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => break other,
+            }
+        };
+        drop(again.unwrap());
         std::fs::remove_file(db.with_extension("db.daemon.lock")).unwrap();
     }
 
