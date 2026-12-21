@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 193
 tiers:
   1: "light — one test timeout, checked by the full test run"
