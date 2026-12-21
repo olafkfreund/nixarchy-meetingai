@@ -94,8 +94,9 @@ fn migrate(path: &Path, key: &[u8; 32]) -> Result<()> {
     result
 }
 
-pub(super) fn open(path: &Path) -> Result<Connection> {
-    let _guard = lock(&side(path, ".open.lock"))?;
+/// Also returns the open lock: other openers wait until the caller drops it.
+pub(super) fn open(path: &Path) -> Result<(Connection, fs::File)> {
+    let guard = lock(&side(path, ".open.lock"))?;
     let existed = path.exists();
     let mut file = open_private(path, false)?;
     let size = file.metadata()?.len();
@@ -139,7 +140,7 @@ pub(super) fn open(path: &Path) -> Result<Connection> {
     if plaintext {
         migrate(path, &key)?;
     }
-    unlock(path, &key)
+    Ok((unlock(path, &key)?, guard))
 }
 
 #[cfg(test)]
@@ -302,6 +303,24 @@ mod tests {
         }
         let db = Database::open(path).unwrap();
         assert_eq!(conversations::list(db.connection(), 20).unwrap().len(), 8);
+    }
+
+    /// Another opener must not get in between the key check and the end of `prepare`.
+    #[test]
+    fn an_open_keeps_the_lock_until_the_database_is_ready() {
+        let path = path();
+        let probe = open_private(&side(&path, ".open.lock"), false).unwrap();
+        let db = Database::open_with(&path, |connection| {
+            assert!(
+                probe.try_lock().is_err(),
+                "the lock was free during the setup"
+            );
+            Database::prepare(connection)
+        })
+        .unwrap();
+        // Not `try_lock`: a process another test starts can hold a copy of the lock for a moment.
+        probe.lock().unwrap();
+        drop(db);
     }
 
     #[test]

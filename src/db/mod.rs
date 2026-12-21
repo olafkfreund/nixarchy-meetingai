@@ -36,12 +36,18 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::prepare(encryption::open(path.as_ref())?)
+        Self::open_with(path.as_ref(), Self::prepare)
+    }
+
+    /// Holds the open lock while `prepare` runs, so no other opener sees a half-made database.
+    fn open_with(path: &Path, prepare: impl FnOnce(Connection) -> Result<Self>) -> Result<Self> {
+        let (connection, _lock) = encryption::open(path)?;
+        prepare(connection)
     }
 
     /// Unlock a database `open` already prepared: per-connection pragmas only, no schema work.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
-        let connection = encryption::open(path.as_ref())?;
+        let (connection, _) = encryption::open(path.as_ref())?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
         Ok(Self { connection })
     }
