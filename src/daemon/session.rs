@@ -845,6 +845,8 @@ struct Inner {
     last_earlier: Option<Instant>,
     /// Earlier items already offered this session, so the callout moves on to a new one.
     shown_earlier: HashSet<String>,
+    /// A meeting whose rolling notes came back cut off, and when the next try for it may start.
+    chunk_wait: Option<(String, Instant)>,
     /// The calendar event on now (a conference link), when `calendar_enabled`.
     calendar: Option<super::calendar::Event>,
     /// The pre-meeting brief's event (#130): the next linked meeting, picked apart from `calendar`.
@@ -2184,6 +2186,7 @@ impl Daemon {
                 consent: false,
                 last_earlier: None,
                 shown_earlier: HashSet::new(),
+                chunk_wait: None,
                 calendar: None,
                 brief: None,
                 brief_timer: None,
@@ -2226,13 +2229,21 @@ impl Daemon {
         let profile = profile.to_owned();
         tokio::task::spawn_blocking(move || {
             loop {
-                let folder =
-                    profiles::folder(me.inner.lock().db.connection(), &profile).unwrap_or_default();
-                let result = if folder.is_empty() {
-                    index.forget(&profile)
-                } else {
-                    index.refresh(&profile, Path::new(&folder)).map(|_| ())
-                };
+                let folder = profiles::folder(me.inner.lock().db.connection(), &profile)
+                    .map_err(|e| e.to_string());
+                let result = folder.and_then(|folder| {
+                    if folder.is_empty() {
+                        return Ok(());
+                    }
+                    let still_set = || {
+                        profiles::folder(me.inner.lock().db.connection(), &profile)
+                            .map(|now| now == folder)
+                            .map_err(|e| e.to_string())
+                    };
+                    index
+                        .refresh(&profile, Path::new(&folder), still_set)
+                        .map(|_| ())
+                });
                 if let Err(error) = &result {
                     tracing::warn!(event = "project_scan_failed", %error);
                 }
@@ -2246,8 +2257,27 @@ impl Daemon {
                 scan.running = false;
                 break;
             }
+            me.clean_index(&index);
             me.emit("profiles.indexed", json!({"profile": profile}));
         });
+    }
+
+    /// Remove the indexed text of every profile without a project folder, in the background.
+    pub fn clean_projects(self: &Arc<Self>) -> JoinHandle<()> {
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            if let Some(index) = &me.project {
+                me.clean_index(index);
+            }
+        })
+    }
+
+    fn clean_index(&self, index: &project::Index) {
+        let keep =
+            || profiles::with_folder(self.inner.lock().db.connection()).map_err(|e| e.to_string());
+        if let Err(error) = index.clean(keep) {
+            tracing::warn!(event = "project_clean_failed", %error);
+        }
     }
 
     /// `project.search` and `project.read` (#180): read-only lookups in the selected
@@ -2301,14 +2331,22 @@ impl Daemon {
             );
         }
         let from = a.from_line.unwrap_or(1).max(1);
+        let skip = a.skip.unwrap_or(0);
         let read = {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || index.read(&profile, &path, from, 20_000))
+            tokio::task::spawn_blocking(move || index.read(&profile, &path, from, skip, 20_000))
                 .await
                 .map_err(|e| e.to_string())??
         };
         let (text, next) = read.ok_or("That file is not in the project index.")?;
-        Ok(json!({"path": path, "from_line": from, "text": text, "next_line": next}))
+        let (next_line, next_skip) = next.unzip();
+        Ok(json!({
+            "path": path,
+            "from_line": from,
+            "text": text,
+            "next_line": next_line,
+            "next_skip": next_skip,
+        }))
     }
 
     /// Add each listed profile's index state: files, partial, indexed_at, indexing, error.
@@ -2363,7 +2401,13 @@ impl Daemon {
 
     /// Excerpts from the selected profile's project folder for one turn (#180), searched
     /// outside the session lock. None without a profile, folder or match.
-    fn project_block(&self, query: &str, no_context: bool, recipe: bool) -> Option<String> {
+    fn project_block(
+        &self,
+        query: &str,
+        no_context: bool,
+        recipe: bool,
+        files: &[Attachment],
+    ) -> Option<String> {
         if no_context {
             return None;
         }
@@ -2381,8 +2425,12 @@ impl Daemon {
                 .iter()
                 .map(|d| d.text.chars().count())
                 .sum();
-            let used = g
-                .sources
+            // What `begin_send` will hold: a file that is already a source counts once.
+            let mut sources = g.sources.clone();
+            for file in files {
+                let _ = context::add(&mut sources, file.clone()); // `begin_send` refuses
+            }
+            let used = sources
                 .iter()
                 .map(|s| s.text.chars().count())
                 .sum::<usize>()

@@ -235,7 +235,16 @@ impl Daemon {
 
     /// Write a rolling-notes chunk when 8k characters or 5 minutes have built up.
     pub(super) fn spawn_chunk(self: &Arc<Self>, meeting: String) {
-        let job = self.register_notes(&mut self.inner.lock(), &meeting, NotesJobKind::Rolling);
+        let job = {
+            let mut g = self.inner.lock();
+            if g.chunk_wait
+                .as_ref()
+                .is_some_and(|(held, until)| *held == meeting && Instant::now() < *until)
+            {
+                return;
+            }
+            self.register_notes(&mut g, &meeting, NotesJobKind::Rolling)
+        };
         let Some(job) = job else {
             return;
         };
@@ -278,7 +287,15 @@ impl Daemon {
                     me.emit_state(&me.inner.lock());
                 }
                 match outcome {
-                    Err(error) => tracing::warn!(%error, "could not write a notes chunk"),
+                    Err(error) => {
+                        // Set while `job` still holds the meeting, so no waiting call gets in first.
+                        if error == engine::ChatError::CutOff.to_string() {
+                            let until =
+                                Instant::now() + Duration::from_secs_f64(recap::CHUNK_SECONDS);
+                            me.inner.lock().chunk_wait = Some((meeting.clone(), until));
+                        }
+                        tracing::warn!(%error, "could not write a notes chunk");
+                    }
                     Ok((made, continued)) => {
                         if made {
                             me.emit("notes.updated", json!({"meeting": meeting}));

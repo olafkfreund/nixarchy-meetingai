@@ -260,7 +260,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/library.log" --library &
 fake=$!
 sleep 0.5
-timeout 45 quickshell -p "$work/cfg" > "$work/library.out" 2> "$work/library.err" || true
+timeout 75 quickshell -p "$work/cfg" > "$work/library.out" 2> "$work/library.err" || true
 kill "$fake" 2>/dev/null || true
 if grep -aE "$qml_bad" "$work/library.err" "$work/library.out" | grep -av 'GEO {'; then echo "FAIL (library): QML errors above" >&2; exit 1; fi
 python3 "$here/tests/check-geometry.py" "$work/library.out"
@@ -280,6 +280,11 @@ for key in ("rows", "recapShown", "recapNoHash", "selectedBar", "beforeBump", "r
     want(key, True)
 for key in ("wide@w759u@100", "wide@n520x420@100", "wide@l520x420@100", "wide@w759u@150", "wide@n520x420@150", "wide@l520x420@150"):
     want(key, False)   # the wide threshold is 760 units of content width, times the text size
+for key in ("aboutKept", "briefUpdated", "duplicateRefused", "otherReplaced", "renameKept", "saveRefused", "typedOnKept",   # #207
+            "promptKept", "switchEmptied", "recapArrived", "lateIgnored", "savedThenUpdated", "promptSaveRefused", "resetReplaced", "failedGetNotSavable",
+            "errorCleared", "failedGetShown", "resetOtherKept"):
+    want(key, True)
+want("recapStored", "default recap prompt")
 want("noResultsEarly", False)
 want("emptyBefore", "Select a meeting to read its notes")
 want("chatEmpty", "Chats have no notes. Use Restore to open this one.")
@@ -522,6 +527,7 @@ want = {
     "nowOpenAfterAsk": True, "nowOpenAfterCatchUp": True,
     "pausedChip": "Paused", "pausedMenu": rec.replace("Pause", "Resume"), "timerFrozen": True, "recFrozen": True,
     "resumedChip": "Cloud", "resumedMenu": rec, "stoppedMenu": idle,
+    "menuConsentRan": "omarchy-shell meetingai show;", "menuOtherRan": "", "keyConsentOpened": True, "keyOtherOpened": False,
 }
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 log = [l.rstrip("\n") for l in open(sys.argv[2])]
@@ -547,6 +553,12 @@ notes = open(sys.argv[3], errors="replace").read()
 for text in ("Bookmarked", "Nothing to catch up on yet", "Nothing has been said yet", "Not recording"):
     if text not in notes:
         bad.append(f"notification missing {text!r}: {notes!r}")
+for text in ("menu consent reason", "menu local reason", "key consent reason", "key local reason"):
+    if "nixarchy-meetingai " + text not in notes:
+        bad.append(f"refused start not notified without its prefix: {text!r}: {notes!r}")
+starts = [l for l in log if l.startswith("record.start")]
+if starts != ["record.start title= reason=user"] * 5:
+    bad.append(f"want 5 plain record.start requests (never new): {starts}")
 if 'confirmText: "Quit"' not in open(sys.argv[4]).read():
     bad.append("the confirm button must read Quit")
 if bad:

@@ -358,6 +358,8 @@ struct ProjectReadArgs {
     path: String,
     /// First line to return (default 1); pass next_line from the last result to go on.
     from_line: Option<usize>,
+    /// Pieces at from_line to leave out; pass next_skip from the last result.
+    skip: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -610,13 +612,16 @@ impl Server {
     }
 
     #[tool(
-        description = "Read one file of the selected profile's project folder by the path project_search gave, up to 20000 characters from from_line; next_line says where to continue.",
+        description = "Read one file of the selected profile's project folder by the path project_search gave, up to 20000 characters from from_line; next_line and next_skip say where to continue: pass both, as from_line and skip.",
         annotations(read_only_hint = true)
     )]
     async fn project_read(&self, Parameters(a): Parameters<ProjectReadArgs>) -> CallToolResult {
         let mut args = json!({"path": a.path});
         if let Some(n) = a.from_line {
             args["from_line"] = n.into();
+        }
+        if let Some(n) = a.skip {
+            args["skip"] = n.into();
         }
         done(request("project.read", args).await.map(|data| {
             let text = data["text"].as_str().unwrap_or_default().to_owned();
@@ -663,21 +668,21 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     async fn meetings_list(&self, Parameters(a): Parameters<ListArgs>) -> CallToolResult {
-        done(request("session.list", json!({})).await.map(|all| {
-            let query = a.query.unwrap_or_default().to_lowercase();
+        let query = a.query.unwrap_or_default().trim().to_owned();
+        let limit = a.limit.unwrap_or(20).clamp(1, 100);
+        let args = json!({"query": query, "limit": limit});
+        done(request("session.list", args).await.map(|all| {
+            // An older daemon that still runs ignores the fields.
+            let query = crate::db::lower(&query);
             let meetings: Vec<Value> = all
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|m| m["kind"] == "meeting")
                 .filter(|m| {
-                    m["title"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .contains(&query)
+                    crate::db::lower(m["title"].as_str().unwrap_or_default()).contains(&query)
                 })
-                .take(a.limit.unwrap_or(20).clamp(1, 100))
+                .take(limit)
                 .cloned()
                 .collect();
             let text = meetings

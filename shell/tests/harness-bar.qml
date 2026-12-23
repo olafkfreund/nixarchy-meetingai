@@ -10,6 +10,7 @@ ShellRoot {
     property var out: ({})
     property string frozen: ""
     property string frozenRec: ""
+    property string ran: ""
     function labels() { return bar.menuModel.map(function(m) { return m.label; }).join("|"); }
 
     QtObject {   // stand-in for the shell's plugin host
@@ -33,7 +34,7 @@ ShellRoot {
         property bool foregroundAnimationEnabled: false
         function showTooltip(w, t) {}
         function hideTooltip(w) {}
-        function run(cmd) { console.log("RUN " + cmd); }
+        function run(cmd) { root.ran += cmd + ";"; console.log("RUN " + cmd); }
         function requestPopout(k) { activePopout = k; }
         function releasePopout(k) { activePopout = null; }
     }
@@ -73,6 +74,16 @@ ShellRoot {
         function() { bar.choose("record.stop"); },
         function() { service.pause(); },   // idle: "Not recording"
         function() { root.out.stoppedMenu = root.labels(); },
+        // A refused start (#207): from the bar menu, then from the record key.
+        function() { overlay.close(); ctl.send("test.bar", { start_error: "consent_required: menu consent reason" }); },
+        function() { root.ran = ""; bar.choose("record.start"); },
+        function() { root.out.menuConsentRan = root.ran; ctl.send("test.bar", { start_error: "local_only: menu local reason" }); },
+        function() { root.ran = ""; bar.choose("record.start"); },
+        function() { root.out.menuOtherRan = root.ran; ctl.send("test.bar", { start_error: "consent_required: key consent reason" }); },
+        function() { service.record(); },
+        function() { root.out.keyConsentOpened = overlay.opened; overlay.close(); ctl.send("test.bar", { start_error: "local_only: key local reason" }); },
+        function() { service.record(); },
+        function() { root.out.keyOtherOpened = overlay.opened; },
         function() { console.log("BAR " + JSON.stringify(root.out)); Qt.quit(); }
     ]
     Timer {
