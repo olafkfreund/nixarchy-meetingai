@@ -18,9 +18,9 @@ files:
   - src/daemon/server.rs
   - shell/Client.qml
   - shell/Library.qml
+  - shell/Overlay.qml
   - shell/tests/fake-daemon.py
   - shell/tests/harness-lines.qml
-  - shell/tests/harness-providers.qml
   - shell/tests/smoke.sh
 dependencies: []
 ---
@@ -28,8 +28,8 @@ dependencies: []
 # Plan: slow work never holds up Stop or replaces a newer session (#199)
 
 Two fixes from a code review. "Transcribe again" no longer reopens the meeting when its
-notes are done; it swaps the lines when it saves them. Slow commands run alongside later
-ones on the same connection, and each belongs to the moment it was received. Line numbers
+notes are done; it swaps the lines when it saves them. Slow commands start in order, up to
+their first wait, and then run alongside later ones on the same connection. Line numbers
 are for `438bd2d`; `session.rs` and `server.rs` are in `src/daemon/`. The manager does all
 steps in one session, because each builds on the one before or shares its files.
 
@@ -41,7 +41,7 @@ steps in one session, because each builds on the one before or shares its files.
 | O2 In the same meeting, the new lines are shown and the answer, sources and screenshot are kept | step 1 tests and step 2 shell test | pre-merge |
 | O3 Stop, Pause and Cancel take effect while a slow command runs on the same connection | step 4 tests | pre-merge |
 | O4 A screenshot that finishes after Clear or a session change is dropped | step 3 tests | pre-merge |
-| O5 A question sent after a screenshot request still includes that screenshot | step 4 tests | pre-merge |
+| O5 A question sent after a screenshot request still includes that screenshot | step 3 and step 4 tests | pre-merge |
 
 ## Rules for every step
 
@@ -50,64 +50,65 @@ steps in one session, because each builds on the one before or shares its files.
 - `<test>` below means `RUST_TEST_THREADS=8 nix develop --command cargo test --lib <name>`.
 - Before each commit: the whole library suite and clippy. Run the test binary in parts (`daemon::session` in two halves, the rest apart).
 - If the build says "Permission denied" on a sherpa-onnx library, run `chmod u+w` on `target/debug/**/lib*.so*`.
-- Tests wait for events, replies or a released hook, never for a fixed time to pass.
+- Tests wait for events, replies, state or a released hook, never for a fixed time to pass. Every such wait has a deadline of 10 seconds, so that a test on the old code fails and does not hang.
 - The repository is public: invented names and text only. No artificial load on p620.
 - Local-only never becomes weaker: no test that expects a refusal may be loosened.
 
 ## Steps
 
 1. **New lines go in when they are saved (O1, O2).**
-   - Split from `session_restore` (`session.rs:8490-8527`) a helper `load_lines(g, id, duration)`: it reads the last 500 lines, sets `transcript`, `speaker_names`, `meeting_offset`, `last_elapsed` and `speaker_offset`, and returns the rows. It reads everything from the database before it changes `g`. `session_restore` emits the rows as `transcript.final`, as today.
-   - `retranscribe_run` (`:6796-6815`): in the block that calls `replace_lines`, when `resume_meeting` is this meeting, call `load_lines` and then `refresh_restored_source` (`:8612`). Emit nothing for the rows. If `load_lines` fails, log it and go on: the lines are saved.
-   - Remove `open` and the `session_restore` call after the notes. `transcript.replaced` is sent as today, after the lock.
+   - Split from `session_restore` (`session.rs:8490-8527`) a helper `load_lines(g, id, duration)`: it reads the last 500 lines, sets `transcript`, `speaker_names`, `meeting_offset`, `last_elapsed` and `speaker_offset`, and emits the lines as `transcript.final`. It does all its reading before it changes or emits anything.
+   - `retranscribe_run` (`:6796-6815`): emit `transcript.replaced` inside the block that calls `replace_lines`. Then, when `resume_meeting` is this meeting, call `load_lines` and `refresh_restored_source` (`:8612`). If `load_lines` fails, log it and go on: the lines are saved.
+   - Remove `open` and the `session_restore` call after the notes.
    → verify by `<test> retranscribe`. The notes stub answers only when the test releases it.
-     - Moved away: with the notes held, open another meeting; press New with a local-only candidate; open a chat. Each has a source, a waiting screenshot and an answer still streaming. After `retranscribe.done`, all of these, `series`, `candidate`, `consent`, `local_only` and `resume_meeting` are as before, and no `session.reset` was sent.
-     - Stayed: before the notes are released, `transcript` and the restored source hold the new text and not the old. After it, the streaming answer finishes, an extra source and the screenshot are still there, and the restored source has the new recap.
-     - Guard: transcribing a meeting that is not open changes nothing in the session.
+     - Moved away, with the notes held: open another meeting; press New with a local-only candidate; open a chat. Then give each a source, a waiting screenshot and a streaming answer, and start watching events. After `retranscribe.done`, all of these, `series`, `candidate`, `consent`, `local_only` and `resume_meeting` are as before, and there was no `session.reset`.
+     - Stayed, with the notes held: `transcript` and the restored source hold the new text and not the old; `transcript.replaced` came before the new lines. After the release, the streaming answer finishes, an extra source and the screenshot are still there, and the restored source has the new recap.
+     - Guard: transcribing a meeting that is not open changes nothing in the session and sends no `transcript.final`.
    Deps: none
-   Traps: no condition on `recording`: a start on this meeting is refused while it is transcribed again (`:5904`), and a start of a new one resets the session itself. Interviews cannot be transcribed again (`:6646`), so the local-only candidate is always in the other session. `refresh_restored_source` adds nothing when the user removed that source; keep that.
+   Traps: no condition on `recording`: a start on this meeting is refused while it is transcribed again (`:5904`), and a start of a new one resets the session itself. Interviews cannot be transcribed again (`:6646`), so the local-only candidate is always in the other session. `refresh_restored_source` adds nothing when the user removed that source; keep that. Do not touch `cite`: it belongs to the running answer.
    Skills: none
 
 2. **The shell shows the new lines (O2).**
-   - `Client.qml` `onEvent` (`:396`): on `transcript.replaced` for `currentMeeting`, call a new `reloadLines()`. It sets `quote` to null, `viewingPast` to false and `pastNew` to 0, marks answers `changedAfter` as `transcript.edited` does (`:456`), calls `refreshItems`, and loads the pages with `transcript.get`.
-   - `rebuild` (`:301`) and `reloadLines` share the paging. `rebuild` clears every row on the first page; `reloadLines` removes only rows with a `lineId`.
-   - A counter raised by each load and by `resetSession` makes a late page do nothing.
-   → verify by `bash shell/tests/smoke.sh` and `bash shell/tests/lint.sh` in `nix develop .#shell`. `harness-lines.qml` with new `fake-daemon.py` test commands: after `transcript.replaced`, the old lines are gone, the new ones are there once and in order, the asked and answer rows and the current answer are still there, and the quote chip is gone. For another meeting nothing changes. A `transcript.get` reply held until after a `session.reset` adds nothing.
+   - `Client.qml` `onEvent` (`:396`): on `transcript.replaced` for `currentMeeting`, remove every row whose `who` is not `asked`, `answer`, `notice` or `error`; set `viewingPast` to false and `pastNew` to 0; clear `quote`, `lastAsk.line` and `earlierItem`; mark answers `changedAfter` as `transcript.edited` does (`:456`); call `refreshItems`.
+   - A counter raised there and in `resetSession`; the replies in `rebuild` (`:301`) and `openLine` (`:332`) do nothing when it has changed.
+   → verify by `bash shell/tests/smoke.sh` and `bash shell/tests/lint.sh` in `nix develop .#shell`. `harness-lines.qml` with new `fake-daemon.py` test commands: after `transcript.replaced` and three `transcript.final`, the old lines, a partial and a line without an id are gone, the new ones are there once and in order, the asked and answer rows and the current answer are still there, and the quote chip is gone. For another meeting nothing changes. An `openLine` reply held until after the replacement adds nothing.
    Deps: 1
-   Traps: start quickshell only through `headless.sh`. Without the counter, two loads at once would add lines twice. The row limit removes from the top, so in a long meeting the chat rows go first, as when reopening it.
+   Traps: start quickshell only through `headless.sh`. Rows for unsaved lines have no `lineId`, so choose rows by `who`.
    Skills: none
 
-3. **A slow command belongs to the moment it was received (O4, part of O3).**
-   - `session.rs`: `pub struct Receipt { send: u64, capture: u64 }`, a counter `capture_epoch: AtomicU64`, and `pub fn receive(&self, cmd: &str) -> Receipt`. For `screenshot.capture`, `receive` raises the counter and returns the new value; otherwise it reads both.
-   - `handle` keeps its signature and calls a new `handle_at(receipt, …)` with `self.receive(cmd)`. The receipt goes on to `dispatch`. The refusals for agents stay in front, in one place.
-   - `chat_send` gets the received `send` value and uses it at `:4198` when `bound` is not set. `catch_up` (`:2860`), `ask_recent` (`:2908`) and `recipes_run` (`:10570`) get it too: under their first lock, a changed `send_epoch` returns the existing `{"turn": null, "cancelled": true}`, before any other error.
-   - `screenshot.capture` (`:11580`): return `{"capture": false}` before opening the picker when the counter has moved on. Check it again under the lock that stores the image. The pause check stays.
-   - `reset_session` (`:8095`) takes `keep_capture: bool`. When false, it drops the waiting screenshot and raises the counter; when true, it does neither. `reset_session_keeping_capture` (`:8129`) passes `agent` and loses its own copy; the callers at `:9026` and `:10281` pass false. `capture.clear` raises the counter too.
-   - `server.rs`: call `receive` when the command is read, and `handle_at` in both branches.
-   - Test hook `hold: Mutex<HashMap<String, oneshot::Receiver<()>>>` under `cfg(test)`, awaited at the start of `handle_at` for the named command. In tests, `screenshot.capture` takes its image from `chat_capture` when that is set.
-   → verify by `<test> receipt`:
-     - `screenshot.capture` held, then `capture.clear`, `session.new`, `session.restore` or a second capture; after release the held one stores nothing and replies `false`, and the second capture is kept.
-     - Guards: with an agent's `session.new` in between, the owner's screenshot is kept; with a pause in between, it is refused.
-     - Over a socket, `chat.send` held, `chat.cancel` sent and answered, then released: the reply says cancelled and the provider stub gets no request. The same with `session.new`.
-     - `handle` for catch up, ask about the last minutes and recipes: held, then cancelled, then released: cancelled, no request.
+3. **One picker, and questions that start in line (O4, O5).**
+   - `session.rs` `Inner`: `picking: Option<Picking { wanted: bool, pause_gen }>`. `Daemon`: `picker_changed: Notify` and `question_gate: tokio::sync::Mutex<()>`.
+   - `screenshot.capture` (`:11580`): before its first wait and in one lock, refuse when paused; if a picker is open, set `wanted` and the current `pause_gen` and wait for that picker; otherwise set `picking`. A guard clears `picking` and wakes the waiters on every exit, also after a panic. The image is stored only when it is still wanted and `pause_gen` is unchanged; a changed pause gives today's error, an unwanted one the reply `{"capture": false}`.
+   - A helper `drop_capture(g)` clears the waiting screenshot, sets `wanted` to false and wakes the waiters. `capture.clear` and `reset_session` (`:8095`) use it. `reset_session` takes `keep_capture: bool`; `reset_session_keeping_capture` (`:8129`) passes `agent` and loses its own copy; the callers at `:9026` and `:10281` pass false. `chat.cancel` (`:11555`) wakes the waiters after it raises `send_epoch`.
+   - `chat_send` (`:4190`), unless `agent`: read `epoch` first, as today, then take `question_gate` and hold it until `begin_send` returns. Then wait while a picker is open and wanted. The wait enables its `Notified` before it checks, and returns `cancelled()` as soon as `send_epoch` differs from `epoch`.
+   - `chat_send`: check `send_epoch` in the lock that adds the attachments (`:4232`). Keep the image of `grab_screen(false)` in a local variable, used in place of `pending_capture.take()`; drop it when `pause_gen` changed (`:4266`).
+   - Test hook: `picker: Mutex<Option<…>>` under `cfg(test)`, an async stand-in for `grab_screen` in `screenshot.capture` that tells the test it was entered and returns when released. Add it first, so the tests can run on the old code.
+   → verify by `<test> picker`:
+     - Picker entered, then `capture.clear`, `session.new` or `session.restore`, then released: no screenshot, reply `false`. Red on the old code.
+     - Guards: an agent's `session.new` in between keeps it; an agent's refused `screenshot.capture` and a malformed one change nothing; a pause and resume in between refuses it.
+     - Picker open and a second request: entered once, both replies `true`. After Clear and a second request, the result is kept.
+     - Picker open and two questions with different texts: after the release the stub gets the first with the image, then the second without; the second is the current turn. Red on the old code, where the first leaves without an image.
+     - Picker open and one question: `chat.cancel` and `session.new` each give a cancelled reply while the picker stays open, and `capture.clear` lets it go out without an image.
+     - A question with an attachment whose session is replaced while the file is read: the new session has no source from it. Same for its own screenshot.
+     - Guard: an agent's question does not wait and gets no image. A spoken question keeps the epoch from before the voice check (`:7750`).
    Deps: none
-   Traps: the server must take the receipt before it reads the next line, not inside the spawned task. `autoshots.start` keeps its own receipt. Raise the counter under the `inner` lock in `capture.clear` and the reset, so a finishing capture cannot slip between the check and the store. `chat.cancel` raises `send_epoch` already (`:11558`).
+   Traps: never hold `inner` while waiting for the gate or the picker. `notify_waiters` wakes only those already registered, so check after `enable()`. Raise and change state first, then wake. `begin_send` checks the epoch and the meeting itself; keep both.
    Skills: none
 
-4. **The slow list gets the missing commands, and a question waits for its screenshot (O3, O5).**
+4. **The slow list gets the missing commands, and each starts in order (O3, O5).**
    - `server.rs:97`: add `series.suggest`, `series.accept`, `screenshot.capture`, `gmail.draft`, `providers.status`, `chat.catch_up`, `chat.ask_recent` and `recipes.run`.
-   - The connection keeps `last_capture: Option<watch::Receiver<()>>`. The task of a `screenshot.capture` owns the sender, and dropping it means done, also after a panic. A question (`chat.send`, `chat.catch_up`, `chat.ask_recent`, `recipes.run`) and a further `screenshot.capture` copy the receiver when they are read and wait for it in their own task.
-   - `Library.qml:662`: a request counter, as in `fetchSeries` (`:344`), so only the latest provider status is used.
-   → verify by `<test> socket_order`, on a real socket pair with `server::client`:
-     - For each of the eight commands: hold it and send `record.stop` on the same connection. The reply to Stop comes first and the recording has ended. The same with `record.pause` and `chat.cancel` for one command.
-     - Hold `screenshot.capture`, send `chat.send`, release: one request at the stub, with the image. The same for `recipes.run`. With `chat.cancel` or `session.new` before the release: no request.
-     - Two captures: the second picker does not open before the first is done, and the second image is the one kept.
-     - Two `series.accept` at once with the calendar lookup held by a fake `gog`: one series, one refusal.
-     - Guard: quick commands sent together are answered in order.
-     - Shell: in `harness-providers.qml` a late older status does not replace the newer one.
+   - For the commands on the list: box and pin the future that handles the command and sends the reply, poll it once in the read loop with `std::future::poll_fn`, and `tokio::spawn` it when it is not finished. The epoch for `autoshots.start` and the calendar guard stay as they are.
+   - `Library.qml:662` and `Overlay.qml:370`: a request counter as in `fetchSeries` (`Library.qml:344`), so only the latest provider status is used.
+   - `Client.qml` `ask` (`:245`): handle a `cancelled` reply as `askCommand` does (`:270`).
+   → verify by `<test> socket_order`, on a socket pair with `server::client`:
+     - For each of the eight commands, held at its real wait: a fake `gog` for the two series commands and the draft, the open picker for the screenshot, catch up, ask about the last minutes and recipes, and a test hold in `providers_status`. Send `record.stop` on the same connection: its reply comes before the release and the recording is stopping. The same with `record.pause` and `chat.cancel` for one command. Red on the old code, by the deadline.
+     - `chat.send` and `chat.cancel` written together, 200 times: no request reaches the stub. On the old code this may pass by luck; then record it as a guard.
+     - `gmail.draft` and `session.new` together: the draft is still made. `recipes.run` and an edit of that recipe together: the old text is sent. Guards: both hold on the old code because it waits.
+     - Guards: two `series.accept` give one series and one refusal; quick commands sent together are answered in order.
+     - Shell, in `harness-lines.qml`: a late older provider status does not replace the newer one, in the Library and in the overlay; a typed question with a `cancelled` reply stops waiting.
      - Also `cargo test --test daemon_flow`, `smoke.sh` and `lint.sh`.
    Deps: 3
-   Traps: the wait belongs in the spawned task; in the read loop it would hold up Stop again. A capture must copy the old receiver before it stores its own. `server::client` becomes `pub(super)` for the tests, which sit in `session.rs` because its helpers are private there. `skip_chat_clis` keeps `providers.status` from starting real programs.
+   Traps: the reply is part of the polled future, so a finished one replies in order; sending can itself wait when the client reads slowly, and then the task takes over. The future is polled again by its task, which registers the new waker. Nothing on the list may block a thread before its first wait. `server::client` becomes `pub(super)` for the tests, which sit in `session.rs` because its helpers are private there. `skip_chat_clis` keeps `providers.status` from starting real programs.
    Skills: none
 
 ## Post-merge
@@ -127,6 +128,8 @@ Revert the merge commit. Nothing is stored in a new form and the protocol is unc
 - Accepting a series and removing it at once can leave it set, when the calendar lookup is still running. Accepting and then starting a recording can be refused with "Recording in progress."
 - An answer that is running while its lines are replaced can cite lines that no longer exist.
 - An old shell that is still running with a new daemon shows the old lines until the meeting is reopened.
+- A region picker that is left open holds the owner's questions, from any connection, until it is used or closed, or Cancel, Clear or New is pressed.
+- Two questions within the screenshot delay wait one after the other.
 - Asking for a Gmail draft twice makes two drafts, as today.
 
 ## Deviations
@@ -139,4 +142,16 @@ None yet.
 
 ## Review triage
 
-None yet.
+Codex (gpt-6.2-astra) reviewed the first draft (`8ddf570`): NOT READY. "Fixed" here means changed in the spec and this plan.
+
+- codex r1: 10 findings
+- codex r1 F1 [blocker] a cancelled question can still add its attachment or screenshot to the next session => fixed (step 3)
+- codex r1 F2 [blocker] a refused request can discard the owner's screenshot, and an agent's question would wait for the picker => fixed (steps 3 and 4)
+- codex r1 F3 [blocker] waiting for the last picker does not decide which question gets the image or the answer => fixed (step 3, one picker and one line)
+- codex r1 F4 [blocker] a pause and resume can be missed, and the hold did not test an open picker => fixed (steps 3 and 4)
+- codex r1 F5 [blocker] loading pages from the shell can mix rows of windows, live lines or meetings => fixed (steps 1 and 2, the daemon sends the lines)
+- codex r1 F6 partial rows, rows without an id and other references to old lines stay => fixed (step 2)
+- codex r1 F7 resuming a long meeting can reuse a speaker number, in today's code too => rejected: not caused by this change; reported to the owner for the batch of remaining bugs
+- codex r1 F8 the overlay's provider status and a cancelled typed question are not covered => fixed (step 4)
+- codex r1 F9 other commands lose the order of what they read => fixed (step 4, first part runs in order)
+- codex r1 F10 some tests hang or pass on the old code, and one harness is never run => fixed (rules, steps 3 and 4)
