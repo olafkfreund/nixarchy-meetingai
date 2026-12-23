@@ -14319,6 +14319,7 @@ async fn held_start(
 #[tokio::test]
 async fn the_clock_starts_when_the_sources_are_open() {
     let d = daemon();
+    let mut first = None;
     for meeting in ["new", "resumed"] {
         let (release, start) = held_start(&d).await;
         let released = Instant::now();
@@ -14330,6 +14331,8 @@ async fn the_clock_starts_when_the_sources_are_open() {
             "{meeting}: the clock started {:?} before the sources were open",
             released - started
         );
+        let id = d.inner.lock().meeting_id.clone();
+        assert_eq!(first.get_or_insert(id.clone()), &id, "{meeting}");
         stop_and_settle(&d).await;
     }
 }
