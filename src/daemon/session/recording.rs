@@ -282,7 +282,10 @@ impl Daemon {
         impl Drop for RecordingSlot<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    self.daemon.inner.lock().recording = None;
+                    let mut g = self.daemon.inner.lock();
+                    g.recording = None;
+                    // Also restores a screenshot the shell cleared on session.reset.
+                    self.daemon.emit_state(&g);
                 }
             }
         }
@@ -478,8 +481,7 @@ impl Daemon {
                     id
                 }
                 Err(error) => {
-                    // An agent's reset kept a screenshot; the shell cleared its indicator on session.reset.
-                    self.emit_state(g);
+                    // The slot's drop locks again.
                     drop(guard);
                     return Err(error);
                 }
@@ -1327,6 +1329,9 @@ impl Daemon {
         }
         if self.local_now(&g) {
             return Err("local_only: record.tap is refused during a local-only interview".into());
+        }
+        if g.meeting_id.is_none() {
+            return Err("The recording is still starting; try again in a moment".into());
         }
         if g.tap.is_some() {
             return Err("record.tap is already running; stop it first".into());

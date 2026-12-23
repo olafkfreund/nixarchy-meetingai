@@ -7449,13 +7449,8 @@ async fn retranscribe_refuses_a_language_the_engine_does_not_support() {
     assert!(done.get("error").is_none(), "{done}");
 }
 
-#[tokio::test]
-async fn record_tap_needs_a_recording_and_refuses_local_only() {
-    let d = daemon();
-    let tap = json!({"path": "/nonexistent-tap/x.wav", "seconds": 5});
-    let err = d.handle("record.tap", tap.clone(), None).await.unwrap_err();
-    assert!(err.contains("running recording"), "{err}");
-    d.inner.lock().recording = Some(Recording {
+fn reserved_recording() -> Recording {
+    Recording {
         started: Instant::now(),
         since_ms: 0,
         stop: Arc::new(AtomicBool::new(false)),
@@ -7473,12 +7468,22 @@ async fn record_tap_needs_a_recording_and_refuses_local_only() {
         pre: None,
         ended: None,
         start_waiting: false,
-    });
+    }
+}
+
+#[tokio::test]
+async fn record_tap_needs_a_recording_and_refuses_local_only() {
+    let d = daemon();
+    let tap = json!({"path": "/nonexistent-tap/x.wav", "seconds": 5});
+    let err = d.handle("record.tap", tap.clone(), None).await.unwrap_err();
+    assert!(err.contains("running recording"), "{err}");
+    d.inner.lock().recording = Some(reserved_recording());
     d.local_only.store(true, Ordering::Relaxed);
     let err = d.handle("record.tap", tap, None).await.unwrap_err();
     assert!(err.starts_with("local_only: "), "{err}");
     // A running tap closes when the session turns local-only, and a second tap is refused.
     d.local_only.store(false, Ordering::Relaxed);
+    d.inner.lock().meeting_id = Some("m".into());
     let path = std::env::temp_dir().join(format!("tap-s-{}.wav", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let args = json!({"path": path, "seconds": 5});
@@ -8502,6 +8507,86 @@ async fn a_failed_start_frees_the_recording_slot() {
     d.fail_open.store(false, Ordering::Relaxed);
     d.handle("record.start", json!({}), None).await.unwrap();
     d.handle("record.stop", json!({}), None).await.unwrap();
+}
+
+fn last_recording_state(events: &mut tokio::sync::broadcast::Receiver<Value>) -> Value {
+    let mut last = Value::Null;
+    while let Ok(event) = events.try_recv() {
+        if event["event"] == "state" {
+            last = event["recording"].clone();
+        }
+    }
+    last
+}
+
+#[tokio::test]
+async fn an_early_start_failure_announces_that_nothing_is_recording() {
+    let d = daemon();
+    d.fail_open.store(true, Ordering::Relaxed);
+    let mut events = d.subscribe();
+    d.handle("record.start", json!({}), None).await.unwrap_err();
+    assert_eq!(last_recording_state(&mut events), json!(false));
+}
+
+#[tokio::test]
+async fn capture_that_cannot_open_announces_that_nothing_is_recording() {
+    let root = std::env::temp_dir().join(format!("nm-unit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let d = Daemon::new(Options {
+        db_path: root.join("t.db"),
+        vault_dir: root,
+        capture: true,
+    })
+    .unwrap();
+    d.inner.lock().system = false;
+    for (key, value) in [
+        ("speech_base_url", "http://127.0.0.1:9"),
+        ("speech_model", "m"),
+        ("speech_provider", "openai-compatible-stt"),
+        ("input_device", "cpal:id:nonexistent-device-id-987654"),
+    ] {
+        d.handle("settings.set", json!({"key": key, "value": value}), None)
+            .await
+            .unwrap();
+    }
+    let mut events = d.subscribe();
+    let err = d.handle("record.start", json!({}), None).await.unwrap_err();
+    assert!(err.contains("nonexistent-device-id"), "{err}");
+    assert_eq!(last_recording_state(&mut events), json!(false));
+}
+
+#[tokio::test]
+async fn a_failed_resume_announces_that_nothing_is_recording() {
+    let d = daemon();
+    d.inner.lock().resume_meeting = Some("no-such-meeting".into());
+    let mut events = d.subscribe();
+    let err = d.handle("record.start", json!({}), None).await.unwrap_err();
+    assert!(err.starts_with("Could not resume the meeting"), "{err}");
+    assert_eq!(last_recording_state(&mut events), json!(false));
+}
+
+#[tokio::test]
+async fn record_tap_waits_for_the_capture_to_open() {
+    let d = daemon();
+    let path = std::env::temp_dir().join(format!("tap-w-{}.wav", uuid::Uuid::new_v4()));
+    let args = json!({"path": path, "seconds": 5});
+    // A reserved slot without a meeting: capture is still opening.
+    d.inner.lock().recording = Some(reserved_recording());
+    let err = d
+        .handle("record.tap", args.clone(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "The recording is still starting; try again in a moment"
+    );
+    assert!(!path.exists());
+    d.inner.lock().recording = None;
+    d.fail_open.store(true, Ordering::Relaxed);
+    d.handle("record.start", json!({}), None).await.unwrap_err();
+    d.handle("record.tap", args, None).await.unwrap_err();
+    assert!(d.inner.lock().tap.is_none());
+    assert!(!path.exists());
 }
 
 #[tokio::test]
