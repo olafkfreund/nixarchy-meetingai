@@ -1020,6 +1020,9 @@ class Handler(socketserver.StreamRequestHandler):
             if cmd == "record.start" and iv and not (state["consent"] or req.get("args", {}).get("consent")):
                 self.send({"id": req["id"], "ok": False, "error": "consent_required: Tell the candidate this interview is being recorded and transcribed, and screenshots may be captured."})
                 continue
+            if cmd == "record.start" and bar and state.get("start_error"):   # set by test.bar
+                self.send({"id": req["id"], "ok": False, "error": state["start_error"]})
+                continue
             if cmd == "record.start":
                 state.update(recording=True, since=int(time.time() * 1000), meeting="m-%d" % next(MEETINGS), stopping=None, inactivity_chip=None, handoff=None, handoff_pending=False)
                 if bar:
