@@ -8679,6 +8679,10 @@ impl Daemon {
             || g.rolling.contains_key(id)
         {
             return Err("The meeting's notes are still processing. Try again shortly.".into());
+        // Deleting the current chat resets the session, recording state included.
+        if g.chat.conversation_id() == Some(id) {
+            Self::require_idle(g)?;
+        }
         }
         Ok(())
     }
@@ -8690,6 +8694,8 @@ impl Daemon {
         conversations::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         meetings::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         self.drop_audio(g, id);
+            // Again here: an export-confirmed delete lets go of the lock after its check.
+            Self::require_idle(g)?;
         Ok(json!({}))
     }
 
@@ -25444,6 +25450,58 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
 
     #[tokio::test]
     async fn notes_get_reports_discardable_only_when_a_discard_would_succeed() {
+    /// #195: the delete reset the time offset, so new lines landed on top of the old ones.
+    #[tokio::test]
+    async fn deleting_the_current_chat_waits_for_the_recording() {
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        let chat = |q: &str| {
+            let mut g = d.inner.lock();
+            let g = &mut *g;
+            g.chat.begin(Some(&g.db), q).unwrap();
+            g.chat.finish();
+            g.chat.conversation_id().unwrap().to_owned()
+        };
+        let other = chat("first");
+        d.handle("session.new", json!({}), None).await.unwrap();
+        let delete = |id: &str| d.handle("session.delete", json!({"id": id}), None);
+
+        d.handle("session.restore", json!({"id": m}), None)
+            .await
+            .unwrap();
+        let current = chat("second");
+        assert_ne!(other, current);
+        assert_eq!(start_meeting(&d, json!({})).await, m, "resumed");
+        d.inner.lock().meeting_offset = 60.0;
+        assert!(
+            delete(&current)
+                .await
+                .unwrap_err()
+                .contains("Stop the current recording")
+        );
+        assert_eq!(d.inner.lock().meeting_offset, 60.0);
+        delete(&other).await.unwrap();
+        assert_eq!(d.inner.lock().meeting_offset, 60.0);
+
+        // Still writing the last lines.
+        let recording = d.inner.lock().recording.take();
+        d.inner.lock().finishing_meeting = Some(m.clone());
+        assert!(
+            delete(&current)
+                .await
+                .unwrap_err()
+                .contains("Finishing the previous transcript")
+        );
+        {
+            let mut g = d.inner.lock();
+            assert_eq!(g.meeting_offset, 60.0);
+            g.finishing_meeting = None;
+            g.recording = recording;
+        }
+        finish_and_settle(&d, &m).await;
+        delete(&current).await.unwrap();
+    }
+
         let d = daemon();
         let m = short_meeting(&d).await;
         let discardable = |d: Arc<Daemon>, m: String| async move {
