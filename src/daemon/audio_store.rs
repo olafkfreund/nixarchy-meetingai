@@ -22,6 +22,10 @@ const VERSION: u8 = 1;
 /// Interleaved stereo samples per chunk: 60 s at 16 kHz, two channels.
 const CHUNK_SAMPLES: usize = crate::audio::SAMPLE_RATE as usize * 60 * 2;
 const MANIFEST: &str = "manifest";
+/// Magic, version and offset.
+const HEADER: usize = 13;
+/// What a chunk file holds besides its samples: header, nonce and authentication tag.
+const OVERHEAD: u64 = HEADER as u64 + 12 + 16;
 
 /// One decrypted chunk: where it starts in the meeting, and its interleaved samples.
 #[derive(Debug, Clone, PartialEq)]
@@ -163,6 +167,32 @@ impl AudioStore {
         };
         paths.sort();
         Ok(paths.into_iter().map(|(_, p)| p).collect())
+    }
+
+    /// The (start, end) seconds each chunk covers, from its header and size: nothing is decrypted.
+    pub fn spans(&self, meeting: &str) -> io::Result<Vec<(f64, f64)>> {
+        let dir = self.meeting_dir(meeting, false)?;
+        self.chunk_paths_in(&dir)?
+            .iter()
+            .map(|path| {
+                let mut file = open_private(path, false)?;
+                let mut header = [0; HEADER];
+                file.read_exact(&mut header)?;
+                let sealed = file.metadata()?.len().checked_sub(OVERHEAD);
+                if &header[..4] != MAGIC || header[4] != VERSION {
+                    return Err(refuse("not a kept-audio chunk"));
+                }
+                let bytes = sealed.ok_or_else(|| refuse("not a kept-audio chunk"))?;
+                let start = f64::from_le_bytes(header[5..].try_into().expect("8 bytes"));
+                let seconds = bytes as f64 / 4.0 / f64::from(crate::audio::SAMPLE_RATE);
+                Ok((start, start + seconds))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn folder_for_test(&self, meeting: &str) -> PathBuf {
+        self.meeting_dir(meeting, false).unwrap()
     }
 
     /// How many chunks the meeting's audio has.
@@ -489,6 +519,31 @@ mod tests {
         for d in [dir, outside, linked] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn spans_match_the_decrypted_chunks_across_a_resume() {
+        let dir = data_dir();
+        let store = Arc::new(AudioStore::open(&dir).unwrap());
+        let m = meeting();
+        for (offset, frames) in [(0.0, 16_000 * 61), (75.5, 8_000)] {
+            let mut writer = store.writer(&m, offset).unwrap();
+            writer.push(&vec![0.1; frames * 2]).unwrap();
+            writer.finish().unwrap();
+        }
+        let decrypted: Vec<(f64, f64)> = store
+            .chunks(&m)
+            .unwrap()
+            .map(|c| {
+                let c = c.unwrap();
+                (c.offset, c.offset + c.samples.len() as f64 / 2.0 / 16_000.0)
+            })
+            .collect();
+        assert_eq!(decrypted, [(0.0, 60.0), (60.0, 61.0), (75.5, 76.0)]);
+        assert_eq!(store.spans(&m).unwrap(), decrypted);
+        fs::write(store.folder_for_test(&m).join("1.chunk"), b"short").unwrap();
+        assert!(store.spans(&m).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

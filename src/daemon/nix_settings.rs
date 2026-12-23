@@ -43,8 +43,8 @@ pub fn read(path: &Path) -> Option<NixSettings> {
         .ok()
 }
 
-/// The same rules as `settings.set` (a known key) plus a check on the typed values.
-fn valid(key: &str, value: &str) -> bool {
+/// A known key with a value its type accepts; `settings.set` uses the same check.
+pub(super) fn valid(key: &str, value: &str) -> bool {
     Settings::is_key(key)
         && match key {
             "meeting_mode" => MeetingMode::parse(value).is_some(),
@@ -67,7 +67,9 @@ fn valid(key: &str, value: &str) -> bool {
             "chat_provider" | "live_provider" => {
                 ChatProvider::by_id(value).is_some() || value.starts_with("custom-")
             }
-            "speech_provider" => SttProvider::by_id(value).is_some(),
+            "speech_provider" => {
+                SttProvider::by_id(value).is_some() || value.starts_with("custom-")
+            }
             "inactivity_stop_minutes" => value.parse::<u32>().is_ok_and(|n| n <= 240),
             "catch_up_minutes" => value.parse::<u32>().is_ok_and(|n| (1..=60).contains(&n)),
             "brief_minutes" => value.parse::<u32>().is_ok_and(|n| n <= 10),
@@ -142,6 +144,56 @@ mod tests {
 
     fn get(db: &Database, key: &str) -> Option<String> {
         store::get(db.connection(), key).unwrap()
+    }
+
+    /// What the controls in `shell/*.qml` send, as text.
+    #[test]
+    fn settings_the_shell_sends_are_valid() {
+        for (key, value) in [
+            ("meeting_mode", "general"),
+            ("meeting_mode", "interview"),
+            ("meeting_mode", "team_meeting"),
+            ("meeting_mode", "interviewer"),
+            ("response_pace", "Fast"),
+            ("response_pace", "Balanced"),
+            ("response_length", "Auto"),
+            ("auto_response", "questions"),
+            ("chat_provider", "claude-sub"),
+            ("chat_provider", "custom-1"),
+            ("live_provider", "custom-1"),
+            ("speech_provider", "parakeet-local"),
+            ("speech_provider", "deepgram-stt"),
+            ("speech_provider", "openai-compatible-stt"),
+            ("speech_provider", "custom-1"),
+            ("chat_model", ""),
+            ("live_model", ""),
+            ("inactivity_stop_minutes", "0"),
+            ("inactivity_stop_minutes", "240"),
+            ("text_scale", "80"),
+            ("text_scale", "160"),
+            ("overlay_x", "-1"),
+            ("compact_h", "480"),
+            ("overlay_compact", "true"),
+            ("export_meetings", "false"),
+            ("export_folder", "/tmp/x"),
+            ("voice_check_paused", "true"),
+            ("voice_commands", "false"),
+            ("voice_command_phrase", ""),
+            ("personal_context", ""),
+            ("meeting_context", "a\nb"),
+            ("keep_audio", "true"),
+            ("keep_audio", "false"),
+        ] {
+            assert!(valid(key, value), "{key}={value}");
+        }
+        // Every default can be sent back unchanged from the settings page.
+        let db = Database::open_in_memory().unwrap();
+        Settings::default().save(&db).unwrap();
+        let all = store::all(db.connection()).unwrap();
+        // `recipes_seeded` and the like are not settings.
+        for (key, value) in all.into_iter().filter(|(key, _)| Settings::is_key(key)) {
+            assert!(valid(&key, &value), "{key}={value}");
+        }
     }
 
     #[test]

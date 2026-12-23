@@ -5,6 +5,10 @@ use crate::audio::{SAMPLE_RATE, encode_wav};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::mpsc::{self, error::SendTimeoutError};
 use tokio::sync::watch;
@@ -872,8 +876,13 @@ pub struct LiveTranscriber {
     updates: mpsc::Receiver<LiveEvent>,
     finish_tx: watch::Sender<bool>,
     worker: tokio::task::JoinHandle<()>,
+    /// Chunks a batch engine has answered, silent and failed ones too.
+    finished: Arc<AtomicU64>,
 }
 impl LiveTranscriber {
+    pub fn finished(&self) -> u64 {
+        self.finished.load(Ordering::Relaxed)
+    }
     pub async fn connect_config(config: &ProviderConfig) -> Result<Self, SttError> {
         Self::connect_config_with(config, SttHints::default()).await
     }
@@ -982,18 +991,28 @@ impl LiveTranscriber {
             updates,
             finish_tx,
             worker,
+            finished: Arc::default(),
         }
     }
     fn connect_batch(config: ProviderConfig, hints: SttHints) -> Self {
         let (pcm_tx, pcm_rx) = mpsc::channel(32);
         let (notify, updates) = mpsc::channel(EVENT_BACKLOG);
         let (finish_tx, finish_rx) = watch::channel(false);
-        let worker = tokio::spawn(batch_task(config, hints, pcm_rx, notify, finish_rx));
+        let finished = Arc::new(AtomicU64::new(0));
+        let worker = tokio::spawn(batch_task(
+            config,
+            hints,
+            pcm_rx,
+            notify,
+            finish_rx,
+            finished.clone(),
+        ));
         Self {
             pcm_tx,
             updates,
             finish_tx,
             worker,
+            finished,
         }
     }
     pub async fn push(&self, samples: &[f32]) -> Result<(), SttError> {
@@ -1232,6 +1251,7 @@ fn earliest_system(
     .reduce(f64::min)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn queue_chunks(
     pending: &mut Pending,
     waiting: &mut std::collections::VecDeque<BatchChunk>,
@@ -1240,6 +1260,7 @@ async fn queue_chunks(
     filter: &LineFilter,
     hints: &SttHints,
     tx: &mpsc::Sender<LiveEvent>,
+    finished: &Arc<AtomicU64>,
 ) {
     while pending.len() < MAX_IN_FLIGHT
         && let Some((channel, start, end, samples)) = waiting.pop_front()
@@ -1250,6 +1271,7 @@ async fn queue_chunks(
         let config = config.clone();
         let prompt = filter.prompt(channel, &hints.glossary);
         let hotwords = hints.hotwords.clone();
+        let finished = finished.clone();
         pending.push_back(Box::pin(async move {
             let first = transcribe_chunk(&config, &samples, &prompt, hotwords.as_deref()).await;
             let result = match first {
@@ -1257,6 +1279,8 @@ async fn queue_chunks(
                 Err(_) => transcribe_chunk(&config, &samples, &prompt, hotwords.as_deref()).await,
                 Ok(_) => first,
             };
+            // Here, not when it is handed on: an answer can wait behind an earlier slow one.
+            finished.fetch_add(1, Ordering::Relaxed);
             (channel, start, end, result)
         }));
     }
@@ -1328,6 +1352,7 @@ async fn batch_task(
     mut input: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<LiveEvent>,
     mut stop: watch::Receiver<bool>,
+    finished: Arc<AtomicU64>,
 ) {
     let mut chunks = BatchChunks::default();
     let mut filter = LineFilter::default();
@@ -1347,7 +1372,7 @@ async fn batch_task(
                     if !handle_chunk_result(done, &mut system_requests, &mut failing_since, &mut filter, &tx, &mut error).await {
                         break;
                     }
-                    queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx).await;
+                    queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx, &finished).await;
                     let earliest = earliest_system(&system_requests, &waiting, &chunks);
                     emit_lines(&tx, filter.tick(chunks.now(), earliest, open_only_system_end(&system_requests, &waiting, &chunks))).await;
                 }
@@ -1357,7 +1382,7 @@ async fn batch_task(
                 let pcm: Vec<i16> = block.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
                 waiting.extend(chunks.push(&pcm));
                 for channel in (0u8..).zip(chunks.take_opened()).filter_map(|(c, opened)| opened.then_some(c)) { let _ = tx.send(LiveEvent::SpeechStarted { channel }).await; }
-                queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx).await;
+                queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx, &finished).await;
                 let earliest = earliest_system(&system_requests, &waiting, &chunks);
                 emit_lines(&tx, filter.tick(chunks.now(), earliest, open_only_system_end(&system_requests, &waiting, &chunks))).await;
             } }
@@ -1373,6 +1398,7 @@ async fn batch_task(
             &filter,
             &hints,
             &tx,
+            &finished,
         )
         .await;
         while let Some(done) = pending.next().await {
@@ -1396,6 +1422,7 @@ async fn batch_task(
                 &filter,
                 &hints,
                 &tx,
+                &finished,
             )
             .await;
             let earliest = earliest_system(&system_requests, &waiting, &chunks);

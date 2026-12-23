@@ -625,3 +625,65 @@ async fn late_line_with_an_earlier_end_time_still_reaches_the_notes() {
     assert!(recap.content.contains("DECISION-LATE"), "{}", recap.content);
     assert_eq!(meetings::chunks(db.connection(), &id).unwrap().len(), 2);
 }
+
+/// #195: one assessment in an interview section hid that section for good.
+#[tokio::test]
+async fn an_interview_section_is_retried_once_and_a_withheld_one_can_be_refreshed() {
+    let path = std::env::temp_dir().join(format!("recap-guard-{}.db", uuid::Uuid::new_v4()));
+    let db = Database::open(&path).unwrap();
+    let c = db.connection();
+    let interview = nixarchy_meetingai::core::settings::MeetingMode::Interviewer;
+    let id = meetings::start(c, "t", "", "en", None, interview).unwrap();
+    let say = |t: f64| {
+        meetings::add_line(c, &id, "them", None, "I moved the database", t, t + 400.0).unwrap();
+    };
+    let bodies = || -> Vec<String> {
+        let chunks = meetings::chunks(c, &id).unwrap();
+        chunks.into_iter().map(|c| c.body).collect()
+    };
+    // Answers in order; every call beyond them fails.
+    let answering = |replies: &[(u16, &str)]| {
+        let mut replies: Vec<(u16, String)> =
+            replies.iter().map(|(s, r)| (*s, (*r).to_owned())).collect();
+        replies.reverse();
+        let replies = Arc::new(Mutex::new(replies));
+        let left = replies.clone();
+        let mut config = config();
+        config.base_url = fake_provider_with(Arc::new(Mutex::new(0)), move |_| {
+            Some(
+                replies
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .unwrap_or((400, "too many calls".into())),
+            )
+        });
+        (config, left)
+    };
+    const BAD: (u16, &str) = (200, "A strong candidate.");
+
+    say(0.0);
+    let (config, left) = answering(&[BAD, (200, "Moved the database.")]);
+    assert!(recap::maybe_chunk(&path, &id, &config, "en").await.unwrap());
+    assert_eq!(bodies(), ["Moved the database."]);
+    assert!(left.lock().unwrap().is_empty());
+
+    say(400.0);
+    let (config, left) = answering(&[BAD, BAD]);
+    assert!(recap::maybe_chunk(&path, &id, &config, "en").await.unwrap());
+    assert!(bodies()[1].starts_with("[withheld"), "{:?}", bodies());
+    assert!(left.lock().unwrap().is_empty());
+
+    // A provider error stays an error, and the section stays recoverable.
+    let (config, _) = answering(&[(400, "no")]);
+    assert!(
+        recap::refresh_chunks(&path, &id, &config, "en")
+            .await
+            .is_err()
+    );
+    let (config, left) = answering(&[BAD, (200, "Moved it again.")]);
+    let refreshed = recap::refresh_chunks(&path, &id, &config, "en").await;
+    assert_eq!(refreshed, Ok(1));
+    assert_eq!(bodies(), ["Moved the database.", "Moved it again."]);
+    assert!(left.lock().unwrap().is_empty());
+}

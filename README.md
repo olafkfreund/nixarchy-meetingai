@@ -191,6 +191,12 @@ To change a key, see [Keybindings](#keybindings). To pick how the copilot behave
 
 ## After the meeting
 
+A slow speech engine may still have speech to write down when you stop. It
+goes on for up to 2 minutes while text keeps arriving, and gives up after 30
+seconds without any. If another recording is waiting to start, it gets 15
+seconds; if the app is closing, 60. A notice says when it was cut short, and
+**Transcribe again** may then recover the rest if the audio was kept.
+
 When you stop:
 
 - **Notes ready.** A notification offers **Open** (the meeting's notes in
@@ -222,8 +228,10 @@ line nearest in time; they are not extracted a second time. Speaker names and
 The confirmation says what it costs: your transcript edits are lost,
 bookmarks move to the nearest new line, and an online engine receives the
 audio. It is not offered for interviews, or when the audio does not cover
-the whole meeting (recorded partly without keeping). **Delete audio** removes
-the kept audio at once.
+the whole meeting (recorded partly without keeping). It is refused, and the
+transcript stays as it was, when some lines have no kept audio (for example
+after a crash) or when the engine does not support the meeting's language.
+**Delete audio** removes the kept audio at once.
 
 **Back-to-back meetings.** With the calendar on, a recording that started
 for a call follows the calendar. When the next meeting with a Meet, Teams or
@@ -638,7 +646,7 @@ Mode is switched on (switching it on by hand is not a call).
 **Calendar (optional, off by default).** With `settings.calendarEnabled` the daemon runs
 `gog calendar events` (read-only, with your own `gog` login) for now plus or minus ten minutes, every five
 minutes while idle and whenever the call state changes. An event with a Meet, Teams or Zoom link names the
-session and is written to `$XDG_RUNTIME_DIR/nixarchy-meetingai/calendar.json` (mode 0600) for meeting-mode to
+session, also when the answer comes after the recording began (unless you named it yourself), and is written to `$XDG_RUNTIME_DIR/nixarchy-meetingai/calendar.json` (mode 0600) for meeting-mode to
 use as a confirmer. A missing or logged-out `gog` is silently skipped.
 
 **Privacy.** Window and event titles stay in memory, the two runtime files and the session name. They are

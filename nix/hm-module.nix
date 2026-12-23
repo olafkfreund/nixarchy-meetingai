@@ -549,6 +549,8 @@ in
           Environment = daemonEnv;
           Restart = "on-failure";
           RestartSec = 2;
+          # Stopping waits up to 120 seconds for the transcript and notes of a recording.
+          TimeoutStopSec = 130;
         }
         // lib.optionalAttrs (cfg.ollamaCloud.environmentFile != null) {
           EnvironmentFile = [ "-${cfg.ollamaCloud.environmentFile}" ];

@@ -91,11 +91,14 @@ async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
         let provider = (request.cmd == "models.list")
             .then(|| request.args.get("provider").cloned())
             .flatten();
+        // Counted from here, so a start that follows on this connection knows of it.
+        let calendar = (request.cmd == "calendar.refresh").then(|| daemon.calendar_running());
         let auto_epoch = (request.cmd == "autoshots.start").then(|| daemon.auto_start_received());
         if matches!(
             request.cmd.as_str(),
             "chat.send"
                 | "autoshots.start"
+                | "calendar.refresh"
                 | "screenshots.delete"
                 | "voice.enroll"
                 | "questions.generate"
@@ -115,6 +118,7 @@ async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
                         .handle(&request.cmd, request.args, request.origin.as_deref())
                         .await
                 };
+                drop(calendar);
                 let _ = out
                     .send(protocol::reply_for(&request.id, result, provider))
                     .await;
