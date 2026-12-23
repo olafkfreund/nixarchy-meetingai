@@ -372,8 +372,9 @@ only as long as you need it, and make hiring decisions yourself.
   A Claude command that sends nothing for 2 minutes, or a Codex or Antigravity
   command for 5 minutes, is stopped and counts as failed.
 - **Pictures:** a question with a new picture goes only to providers that can
-  read images. If your chosen provider can't, the question is refused and the
-  picture stays ready to send. Earlier pictures in the chat are left out.
+  read images. If your chosen provider can't, the question is refused and a
+  waiting screenshot stays ready to send. Earlier pictures in the chat are left
+  out.
 - **Cut-off answers:** when an answer reaches the provider's length limit, the
   text stays and the chat says that the answer is incomplete. No other provider
   is asked.
