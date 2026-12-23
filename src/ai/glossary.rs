@@ -147,8 +147,9 @@ impl Glossary {
     ) -> Option<String> {
         let owner = clean(owner)?;
         let lower = owner.to_lowercase();
-        if from_me && matches!(lower.as_str(), "you" | "me" | "i") {
-            return Some("You".into());
+        // Only the user's own line makes them the owner: anyone can say "can you" (#203).
+        if matches!(lower.as_str(), "you" | "me" | "i") {
+            return from_me.then(|| "You".into());
         }
         if matches!(lower.as_str(), "room" | "someone in the room") {
             return None;
@@ -285,6 +286,20 @@ mod tests {
         let block = g.block();
         assert!(block.chars().count() <= 1500);
         assert!(block.ends_with("\n</glossary>"));
+    }
+
+    #[test]
+    fn you_is_the_owner_only_on_the_users_own_line() {
+        let g = glossary(&["Kiran Rao"]);
+        let said = "kiran can you send it, i will tell me";
+        for word in ["You", "I", "me"] {
+            let owner = |line, from_me| g.canonical_owner(&Some(word.into()), said, line, from_me);
+            assert_eq!(owner(Some(said), true).as_deref(), Some("You"), "{word}");
+            assert_eq!(owner(Some(said), false), None, "{word}, someone else");
+            assert_eq!(owner(None, false), None, "{word}, no line");
+        }
+        let named = g.canonical_owner(&Some("Kiran".into()), said, Some(said), false);
+        assert_eq!(named.as_deref(), Some("Kiran Rao"));
     }
 
     fn glossary(names: &[&str]) -> Glossary {
