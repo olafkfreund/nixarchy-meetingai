@@ -1963,6 +1963,9 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
 
 - Audio is transcribed locally and not stored; transcripts, notes and keys are
   kept in an encrypted database in your data directory.
+- **Links in answers.** A link in an answer opens only when it is a web
+  address (`http` or `https`). Links to files or other apps do nothing,
+  because the text comes from a model.
 - **Apps left out of system audio.** The apps in "Leave out these apps' audio"
   (default `Nixi`, the voice assistant; `settings.captureExcludeApps`) are not
   recorded as the other side: system audio then records each other app's
