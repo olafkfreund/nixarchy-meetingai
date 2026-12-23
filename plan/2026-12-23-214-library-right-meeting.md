@@ -384,8 +384,74 @@ speakers that were removed with their meetings do not come back.
 
 ## Deviations
 
-None yet.
+- The branch holds #57, #211, #213 and #212, which are merged before it, so that all are tested
+  together. One commit per group; a rollback of one step reverts its neighbours too.
+- Step 1: two tests instead of one, and one more assertion (no "notes (updated).md" in a renumbered
+  folder).
+- Step 2: no command renames a meeting, so the test renames it in the database.
+- Step 3: the plan contradicts itself. It says that nothing but the mark is written when a profile
+  exists, and that `tests/old_data.rs` stays green, but that test expected a selected profile. The
+  manager followed the approved spec: the test no longer expects `selected_context_profile`, and the
+  file is not in `files:`. The old text stays in the settings.
+- Step 4: the meeting counts as open only after the lookup of its candidate, the last one that can
+  fail; found by a check agent.
+- Step 4: when loading fails, the session is reset again (ae5e082), so that no text of a half-loaded
+  meeting stays. Without this, the change above could leave a local-only interview's text unmarked.
+- Step 5: the README sentence is split into three.
+- Step 6: two test helpers also take a folder.
+- Step 7: the list of local-only meetings is read only for the two commands that use it. The answers
+  are the same.
 
 ## Evidence
 
+- 1: 8427945, 662c9e4
+- 1 red: `cargo test --lib core::export, old behaviour` → 0 passed, 2 failed; left ".../2026-10-30 Renumbered (2)", right ".../2026-10-30 Renumbered"
+- 1 red: `cargo test --lib deleting_tells_when, before 662c9e4` → "a link: {}"
+- 2: 8427945
+- 2 red: `cargo test --lib failed_export, new parameter ignored` → left ".../2026-12-23 New (2)", right ".../2026-12-23 New"
+- 3: 8427945
+- 3 red: `cargo test --lib migration_adds_no_profile, old behaviour` → an extra profile "My profile"
+- 3 red: `smoke.sh, old line in saveProfile` → "FAIL (library): typedOnKept: want True, got False"
+- 4: 35fad8e, ae5e082
+- 4 red: `cargo test --lib reopened_, old behaviour` → "8 sources, first opening: You can add up to 8 sources."; no `state` after a failed load; the old speaker name in the transcript
+- 4 red: `cargo test --lib reopened_meeting_is_left_when_the_next, old order of the lookups` → no state: ["candidates"]
+- 4 red: `cargo test --lib reopened_meeting_is_left_when_the_next, before ae5e082` → text left: ["candidates"]
+- 5: 35fad8e
+- 5 red: `cargo test --lib delet, old behaviour` → "the panel keeps the meeting"; the speaker names were still there
+- 6: 4bbf0db
+- 6 red: `cargo test --lib only_the_folder_that_is_set_is_used, old behaviour` → the text of the former folder was found and read; from_line 3 instead of 1
+- 7: 4bbf0db
+- 7 red: `cargo test --lib agent_origin_is_read_only, old behaviour` → left Err("This interview is local-only"), right Ok(["team item"])
+- 7 red: `cargo test --test mcp_flow meeting_status, old behaviour` → "This interview is local-only"
+- 8: `the full suite on c88cb6a, which has the same Rust code` → library 1133 passed, 0 failed, 6 ignored; every other part exit 0
+- 8: `the full suite on ae5e082` → library 1134 passed, 0 failed, 6 ignored; every other part exit 0
+- 8: `lint.sh and smoke.sh on c88cb6a, with #216` → both exit 0; call-state.sh and keys.sh run in CI
+- O1: `cargo test --lib core::export` → 34 passed
+- O2: `cargo test --lib a_picture_in_an_unrecognised_export` → passed
+- O3: `cargo test --lib failed_export` → passed
+- O4: `cargo test --lib profiles; smoke.sh` → passed
+- O5: `cargo test --lib reopened_` → 7 passed
+- O6: `cargo test --lib reopened_` → 7 passed
+- O7: `cargo test --lib reopened_` → 7 passed
+- O8: `cargo test --lib deleting_the_open_meeting` → passed
+- O9: `cargo test --lib speaker` → passed
+- O10: `cargo test --lib folder_that_is_set notes_get_project_excerpts` → passed
+- O11: `cargo test --lib folder_that_is_set` → passed
+- O12: `cargo test --lib agent_origin; cargo test --test mcp_flow` → passed
+
+Not proven here: a real restart that numbers the disks differently (the tests change the stored
+numbers), and a scan that ends exactly between the two queries of one read.
+
 ## Review triage
+
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- Check agent, group A: 1 finding: no message when the export folder was replaced by a link; fixed (662c9e4)
+- Check agent, group B: 2 findings, both fixed (35fad8e)
+- Check agent, group C: 0 findings
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 [blocker] after a failed candidate lookup a local-only interview's text stays without its mark => fixed (ae5e082)
+- claude-diff r1 F2 tests/old_data.rs is not in files: => fixed (recorded under Deviations)
+- claude-diff r1 F3 no message when a link or file replaced the export folder => fixed (662c9e4)
+- claude-diff r2 (the fixes of F1 and F3): 2 findings, none blocking; verdict READY
+- claude-diff r2 F1 a failed reopen can leave the profile of the meeting's chat selected => rejected: older than this change, and not meeting text
+- claude-diff r2 F2 no message when the export folder is on a disk that is not connected => fixed (README says so; the spec accepts a missing folder without a message)
