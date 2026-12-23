@@ -12375,6 +12375,27 @@ async fn agent_writes_pass_the_guard_in_interviewer_mode_without_a_candidate() {
         .await
         .unwrap_err();
     assert_eq!(err, guard::WITHHELD);
+
+    // The link of a filed item is text too.
+    let create = json!({"meeting": meeting, "kind": "action", "text": "send the task"});
+    let item = d.handle("items.create", create, None).await.unwrap();
+    let filed = |link: &str| json!({"id": item["id"], "filed": link});
+    let err = d
+        .handle(
+            "items.update",
+            filed("https://example.test/strong-candidate"),
+            Some("agent"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, guard::WITHHELD);
+    d.handle(
+        "items.update",
+        filed("https://example.test/issues/7"),
+        Some("agent"),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -462,7 +462,7 @@ impl Daemon {
                     meeting,
                     &raw,
                     keys,
-                    &[given("text"), given("owner"), given("due")],
+                    &[given("text"), given("owner"), given("due"), given("filed")],
                 )
             };
             if cmd == "items.update" {
