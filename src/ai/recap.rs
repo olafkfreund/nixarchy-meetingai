@@ -899,6 +899,27 @@ fn due(lines: &[LineRecord]) -> bool {
     chars >= CHUNK_CHARS || span >= CHUNK_SECONDS
 }
 
+/// One section's notes. `said` is set for an interview: those are guarded, retried once and
+/// then withheld.
+async fn section(
+    provider: &NotesProvider<'_>,
+    (system, user): (String, String),
+    said: Option<&[String]>,
+) -> Result<String, String> {
+    let Some(said) = said else {
+        return Ok(ask(provider, system, user).await?.text);
+    };
+    let body = guard::with_retry(said, |extra| {
+        let (system, user) = (format!("{system}\n\n{extra}"), user.clone());
+        async move { Ok(ask(provider, system, user).await?.text) }
+    })
+    .await;
+    match body {
+        Err(e) if e == guard::WITHHELD => Ok(WITHHELD_CHUNK.into()),
+        body => body,
+    }
+}
+
 /// Summarise uncovered lines into chunks. Without `force`, only while a slice is due.
 /// Returns how many chunks were written and the earlier items a team chunk continues.
 async fn chunk_pending(
@@ -957,10 +978,9 @@ async fn chunk_pending(
                 team_prompts(&slice, &open_items_text(&open), language, &names, glossary);
             parse_team_chunk(&ask(provider, system, user).await?.text)
         } else {
-            let (system, user) = slice_prompts(&slice, language, interview, &names, glossary);
-            let body = ask(provider, system, user).await?.text;
-            let hit = interview && guard::assessment(&body, &said).is_some();
-            (if hit { WITHHELD_CHUNK.into() } else { body }, Vec::new())
+            let prompts = slice_prompts(&slice, language, interview, &names, glossary);
+            let body = section(provider, prompts, interview.then_some(&said[..])).await?;
+            (body, Vec::new())
         };
         let chunk = NoteChunk {
             t0: slice[0].start_time,
@@ -1164,7 +1184,8 @@ async fn snapshot(path: &Path, id: &str) -> Result<Glossary, String> {
     .await
 }
 
-/// Rebuild only chunks whose covered lines were corrected after their inputs were read.
+/// Rebuild only chunks whose covered lines were corrected after their inputs were read, and
+/// withheld ones.
 pub async fn refresh_chunks(
     path: &Path,
     id: &str,
@@ -1212,7 +1233,7 @@ pub(crate) async fn refresh_chunks_checked(
                 rusqlite::params![owned, previous, chunk.last_line, chunk.read_at.as_deref().unwrap_or(&chunk.created_at)],
                 |r| r.get(0),
             )?;
-            if changed {
+            if changed || chunk.body == WITHHELD_CHUNK {
                 let read_at = c.query_row("SELECT strftime('%Y-%m-%d %H:%M:%f','now')", [], |r| r.get::<_, String>(0))?;
                 let lines = meetings::lines_after(c, &owned, previous)?
                     .into_iter()
@@ -1232,13 +1253,8 @@ pub(crate) async fn refresh_chunks_checked(
                 team_prompts(&lines, &open_items_text(&open), language, &names, glossary);
             parse_team_chunk(&ask(provider, system, user).await?.text).0
         } else {
-            let (system, user) = slice_prompts(&lines, language, interview, &names, glossary);
-            let body = ask(provider, system, user).await?.text;
-            if interview && guard::assessment(&body, &said).is_some() {
-                WITHHELD_CHUNK.into()
-            } else {
-                body
-            }
+            let prompts = slice_prompts(&lines, language, interview, &names, glossary);
+            section(provider, prompts, interview.then_some(&said[..])).await?
         };
         db(path, move |db| {
             meetings::update_chunk_body(db.connection(), chunk_id, &body, &read_at)

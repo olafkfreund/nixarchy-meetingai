@@ -106,15 +106,22 @@ fn unquoted(text: &str, said: &[String]) -> String {
     out
 }
 
-/// `\d+\s*(/|out of)\s*\d+`
+/// "7/10", "8.5 / 10", "3 out of 5": two plain numbers, the first no larger than the second.
+/// Not "24/7", "12/03" or "10.0.0.0/8".
 fn has_ratio(text: &str) -> bool {
     let t = text.to_lowercase();
     ["/", "out of"].into_iter().any(|sep| {
         t.match_indices(sep).any(|(i, _)| {
-            t[..i].trim_end().ends_with(|c: char| c.is_ascii_digit())
-                && t[i + sep.len()..]
-                    .trim_start()
-                    .starts_with(|c: char| c.is_ascii_digit())
+            let before = t[..i].trim_end();
+            let left = &before[before
+                .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+                .len()..];
+            let after = t[i + sep.len()..].trim_start();
+            let right = &after
+                [..after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len()];
+            left.ends_with(|c: char| c.is_ascii_digit())
+                && !right.starts_with('0')
+                && matches!((left.parse::<f64>(), right.parse::<f64>()), (Ok(a), Ok(b)) if a <= b)
         })
     })
 }
@@ -138,6 +145,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ratio_is_a_score_only_when_it_can_be_one() {
+        for score in [
+            "7/10",
+            "8.5/10",
+            "3 out of 5",
+            "rated 8 / 10.",
+            "10/10",
+            "0/5",
+        ] {
+            assert!(has_ratio(score), "{score}");
+        }
+        for other in [
+            "24/7",
+            "12/03",
+            "10.0.0.0/8",
+            "2026/12",
+            "and/or",
+            "10 out of 9",
+            "ran out of 5",
+            "/10",
+        ] {
+            assert!(!has_ratio(other), "{other}");
+        }
+    }
 
     #[test]
     fn flags_verdicts_and_passes_plain_probes() {
