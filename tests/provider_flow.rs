@@ -2,7 +2,7 @@
 use base64::Engine;
 use nixarchy_meetingai::ai::catalog::custom::CustomProvider;
 use nixarchy_meetingai::ai::catalog::presets::PRESETS;
-use nixarchy_meetingai::ai::engine::{TurnContext, http_client, stream_chat};
+use nixarchy_meetingai::ai::engine::{ChatError, TurnContext, http_client, stream_chat};
 use nixarchy_meetingai::ai::providers::ProviderConfig;
 use nixarchy_meetingai::ai::recap;
 use nixarchy_meetingai::ai::session::{ChatSession, chat_config};
@@ -210,7 +210,7 @@ async fn anthropic_preset_keeps_only_visible_text_and_sends_its_wire_details() {
             body["messages"][0]["content"][1]["source"]["data"],
             "cGl4ZWxzLWZvci10ZXN0"
         );
-        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["max_tokens"], 8192);
         assert_eq!(body["stream"], streaming);
     }
 }
@@ -661,4 +661,121 @@ async fn a_live_model_id_is_sent_untouched() {
     let body = seen.await.unwrap().json();
     assert_eq!(body["model"], model);
     assert!(body.get("reasoning_effort").is_none());
+}
+
+/// Runs one turn against a fixed reply from the wire's preset; returns the outcome and the text shown.
+async fn preset_turn(
+    wire: &str,
+    streaming: bool,
+    content_type: &'static str,
+    reply: String,
+) -> (Result<String, ChatError>, String) {
+    let (host, _seen) = serve(200, content_type, reply).await;
+    let preset = PRESETS.iter().find(|p| p.wire == wire).unwrap();
+    let mut credential = preset.draft();
+    credential.api_key = "sk-quartz-5150".into();
+    credential.base_url = format!("http://{host}/v1/messages");
+    let mut config = credential.to_config();
+    config.custom.as_mut().unwrap().streaming = streaming;
+    let mut shown = String::new();
+    let outcome = stream_chat(
+        &http_client("http://127.0.0.1"),
+        &config,
+        &question_turn("When do we ship?"),
+        &TurnContext::default(),
+        never_cancelled(),
+        |delta| shown.push_str(delta),
+    )
+    .await;
+    (outcome, shown)
+}
+
+/// The whole reply and the event stream (text, reason, end mark) of one wire.
+fn ending(wire: &str, text: &str, reason: &str) -> (String, Vec<String>) {
+    if wire == "openai" {
+        (
+            json!({"choices": [{"message": {"content": text}, "finish_reason": reason}]})
+                .to_string(),
+            vec![
+                json!({"choices": [{"delta": {"content": text}}]}).to_string(),
+                json!({"choices": [{"delta": {}, "finish_reason": reason}]}).to_string(),
+                "[DONE]".into(),
+            ],
+        )
+    } else {
+        (
+            json!({"content": [{"type": "text", "text": text}], "stop_reason": reason}).to_string(),
+            vec![
+                json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}})
+                    .to_string(),
+                json!({"type": "message_delta", "delta": {"stop_reason": reason}}).to_string(),
+                json!({"type": "message_stop"}).to_string(),
+            ],
+        )
+    }
+}
+
+fn sse(events: &[String]) -> String {
+    event_stream(&events.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+#[tokio::test]
+async fn a_reply_cut_off_at_the_length_limit_is_an_error_after_its_text() {
+    for (wire, reason) in [
+        ("openai", "length"),
+        ("anthropic", "max_tokens"),
+        ("anthropic", "model_context_window_exceeded"),
+    ] {
+        let (whole, events) = ending(wire, "Ship on", reason);
+        let (empty, _) = ending(wire, "", reason);
+        // The last text and the reason in one event, and no end mark.
+        let joined = if wire == "openai" {
+            sse(&[
+                json!({"choices": [{"delta": {"content": "Ship on"}, "finish_reason": reason}]})
+                    .to_string(),
+            ])
+        } else {
+            sse(&events[..2])
+        };
+        let json_type = "application/json";
+        let sse_type = "text/event-stream";
+        // A connection that breaks after the reason is still a cut-off answer.
+        let broken = "text/event-stream\r\nContent-Length: 100000";
+        let half = sse(&events[..2]) + "data: {\"usa";
+        for (case, streaming, content_type, reply, text) in [
+            ("whole", false, json_type, whole, "Ship on"),
+            ("whole without text", false, json_type, empty, ""),
+            ("stream", true, sse_type, sse(&events), "Ship on"),
+            ("no end mark", true, sse_type, joined, "Ship on"),
+            ("broken", true, broken, sse(&events[..2]), "Ship on"),
+            ("broken event", true, broken, half.clone(), "Ship on"),
+            ("closed in an event", true, sse_type, half, "Ship on"),
+        ] {
+            let (outcome, shown) = preset_turn(wire, streaming, content_type, reply).await;
+            assert!(
+                matches!(outcome, Err(ChatError::CutOff)),
+                "{reason}, {case}: {outcome:?}"
+            );
+            assert_eq!(shown, text, "{reason}, {case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_stops_on_its_own_still_succeeds() {
+    for (wire, reason) in [("openai", "stop"), ("anthropic", "end_turn")] {
+        let (whole, events) = ending(wire, "Ship on Thursday.", reason);
+        for (streaming, content_type, reply) in [
+            (false, "application/json", whole),
+            (true, "text/event-stream", sse(&events)),
+        ] {
+            let (outcome, shown) = preset_turn(wire, streaming, content_type, reply).await;
+            assert_eq!(
+                outcome.unwrap(),
+                "Ship on Thursday.",
+                "{reason} {streaming}"
+            );
+            assert_eq!(shown, "Ship on Thursday.");
+        }
+    }
 }

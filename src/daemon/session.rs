@@ -845,6 +845,8 @@ struct Inner {
     last_earlier: Option<Instant>,
     /// Earlier items already offered this session, so the callout moves on to a new one.
     shown_earlier: HashSet<String>,
+    /// A meeting whose rolling notes came back cut off, and when the next try for it may start.
+    chunk_wait: Option<(String, Instant)>,
     /// The calendar event on now (a conference link), when `calendar_enabled`.
     calendar: Option<super::calendar::Event>,
     /// The pre-meeting brief's event (#130): the next linked meeting, picked apart from `calendar`.
@@ -2184,6 +2186,7 @@ impl Daemon {
                 consent: false,
                 last_earlier: None,
                 shown_earlier: HashSet::new(),
+                chunk_wait: None,
                 calendar: None,
                 brief: None,
                 brief_timer: None,

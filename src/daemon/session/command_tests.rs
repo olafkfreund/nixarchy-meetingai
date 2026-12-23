@@ -581,10 +581,6 @@ async fn fallback_server(
     streaming: bool,
     before_reply: impl Fn() + Send + 'static,
 ) -> (String, Arc<AtomicUsize>) {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/test", listener.local_addr().unwrap());
     let body = if streaming {
         format!(
             "data: {}\n\ndata: [DONE]\n\n",
@@ -593,6 +589,19 @@ async fn fallback_server(
     } else {
         json!({"choices":[{"message":{"content":reply}}]}).to_string()
     };
+    body_server(status, body, before_reply).await
+}
+
+/// Answers every request with `body` as it is, and counts them.
+async fn body_server(
+    status: u16,
+    body: String,
+    before_reply: impl Fn() + Send + 'static,
+) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
     let response = format!(
         "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
@@ -746,6 +755,173 @@ async fn fallback_rolling_notes_stop_on_400() {
             .unwrap()
             .is_empty()
     );
+}
+
+const CUT_OFF: &str = "the answer was cut off at the provider's length limit";
+
+/// A chosen provider whose reply stops at the length limit, with a working one after it.
+/// Returns both request counts.
+async fn cut_off_providers(
+    d: &Arc<Daemon>,
+    streaming: bool,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let body = if streaming {
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"The dishes go"}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"length"}]})
+        )
+    } else {
+        json!({"choices":[{"message":{"content":"The dishes go"},"finish_reason":"length"}]})
+            .to_string()
+    };
+    let (url, first) = body_server(200, body, || {}).await;
+    let primary = local_custom(d, "openai", &url).await;
+    let mut custom = credentials::load(&d.vault, Kind::Chat, &primary)
+        .unwrap()
+        .unwrap();
+    custom.custom.as_mut().unwrap().streaming = streaming;
+    credentials::save(&d.vault, &custom).unwrap();
+    let (url, second) = fallback_server(200, "A whole answer.", true, || {}).await;
+    let mut cloud = credentials::Credential::chat("ollama-cloud", "invented-key");
+    cloud.base_url = url;
+    credentials::save(&d.vault, &cloud).unwrap();
+    d.inner.lock().settings.chat_provider = primary;
+    (first, second)
+}
+
+/// Asks in a named chat and returns the error event and the saved answer.
+async fn cut_off_question(d: &Arc<Daemon>) -> (Value, String) {
+    let chat = seed_finished_chat(&mut d.inner.lock(), "What went into the ceramic kiln?");
+    {
+        let mut g = d.inner.lock();
+        g.named_conversations.push(chat.clone());
+        g.settings.smart_follow_ups = false;
+    }
+    let mut events = d.subscribe();
+    d.handle(
+        "chat.send",
+        json!({"text": "When will the dishes cool?"}),
+        None,
+    )
+    .await
+    .unwrap();
+    let event = wait_for_event(&mut events, "answer.error").await;
+    let g = d.inner.lock();
+    let saved = crate::db::conversations::messages(g.db.connection(), &chat)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .content;
+    (event, saved)
+}
+
+#[tokio::test]
+async fn a_cut_off_answer_keeps_its_text_and_asks_no_other_provider() {
+    for streaming in [false, true] {
+        let d = daemon();
+        let (first, second) = cut_off_providers(&d, streaming).await;
+        let (event, saved) = cut_off_question(&d).await;
+        assert_eq!(
+            saved,
+            format!("The dishes go\n\n[Answer stopped before completion: {CUT_OFF}]")
+        );
+        assert_eq!(
+            event["message"],
+            format!("The answer is incomplete: {CUT_OFF}")
+        );
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_cut_off_checked_interview_answer_shows_no_partial_text() {
+    let d = daemon();
+    let (_, second) = cut_off_providers(&d, false).await;
+    d.inner.lock().settings.meeting_mode = MeetingMode::Interviewer;
+    let (event, saved) = cut_off_question(&d).await;
+    assert_eq!(
+        saved,
+        format!("No answer could be obtained from the provider ({CUT_OFF}).")
+    );
+    assert_eq!(
+        event["message"],
+        format!("Couldn't get an answer: {CUT_OFF}")
+    );
+    assert_eq!(second.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn cut_off_final_notes_fail_and_keep_the_earlier_ones() {
+    let d = daemon();
+    let meeting = ask_meeting(
+        &d,
+        "Workshop",
+        "2026-01-01 10:00:00",
+        "Earlier notes.",
+        &["The kiln is ready.", "Load the dishes.", "Close the kiln."],
+        None,
+    );
+    let (_, second) = cut_off_providers(&d, false).await;
+    d.finish_meeting_artifacts(&meeting, false, true).await;
+    let notes = d.notes_get(&meeting).unwrap();
+    assert_eq!(notes["status"], "failed");
+    assert_eq!(notes["text"], "Earlier notes.");
+    assert_eq!(notes["error"], CUT_OFF);
+    assert_eq!(second.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_cut_off_notes_piece_waits_before_the_next_try() {
+    let d = daemon();
+    let meeting = fallback_rolling_meeting(&d);
+    let (first, second) = cut_off_providers(&d, false).await;
+    let chunk = async |meeting: &str| {
+        d.spawn_chunk(meeting.to_owned());
+        fallback_rolling_done(&d, meeting).await;
+    };
+    for _ in 0..3 {
+        chunk(&meeting).await;
+    }
+    assert_eq!(first.load(Ordering::Relaxed), 1);
+    assert!(
+        meetings::chunks(d.inner.lock().db.connection(), &meeting)
+            .unwrap()
+            .is_empty()
+    );
+    // The wait is over.
+    d.inner.lock().chunk_wait = Some((meeting.clone(), Instant::now()));
+    chunk(&meeting).await;
+    assert_eq!(first.load(Ordering::Relaxed), 2);
+    // Another meeting is not held up.
+    d.inner.lock().chunk_wait = Some((
+        "another".to_owned(),
+        Instant::now() + Duration::from_secs(300),
+    ));
+    chunk(&meeting).await;
+    assert_eq!(first.load(Ordering::Relaxed), 3);
+    assert_eq!(second.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_cut_off_reply_passes_the_provider_test() {
+    let d = daemon();
+    let (url, _) = body_server(
+        200,
+        json!({"choices":[{"message":{"content":"Yes"},"finish_reason":"length"}]}).to_string(),
+        || {},
+    )
+    .await;
+    let tested = d
+        .handle(
+            "providers.test",
+            json!({"preset":"lm-studio", "endpoint":url}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tested["ok"], true, "{tested}");
 }
 
 #[tokio::test]

@@ -724,13 +724,14 @@ impl Daemon {
                 g.cite.clear();
                 g.answer_sources.clear();
                 g.draft_answer = None;
+                let partial = !g.chat.answer().trim().is_empty();
                 let text = g.chat.fail(Some(&g.db), &message);
                 if !text.is_empty() {
                     g.conversation.push(Message::assistant(text));
                 }
                 self.emit(
                     "answer.error",
-                    json!({"turn": turn, "message": if message == guard::WITHHELD { message } else { format!("Couldn't get an answer: {message}") }}),
+                    json!({"turn": turn, "message": if message == guard::WITHHELD { message } else if partial { format!("The answer is incomplete: {message}") } else { format!("Couldn't get an answer: {message}") }}),
                 );
             }
         }
