@@ -2328,14 +2328,22 @@ impl Daemon {
             );
         }
         let from = a.from_line.unwrap_or(1).max(1);
+        let skip = a.skip.unwrap_or(0);
         let read = {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || index.read(&profile, &path, from, 20_000))
+            tokio::task::spawn_blocking(move || index.read(&profile, &path, from, skip, 20_000))
                 .await
                 .map_err(|e| e.to_string())??
         };
         let (text, next) = read.ok_or("That file is not in the project index.")?;
-        Ok(json!({"path": path, "from_line": from, "text": text, "next_line": next}))
+        let (next_line, next_skip) = next.unzip();
+        Ok(json!({
+            "path": path,
+            "from_line": from,
+            "text": text,
+            "next_line": next_line,
+            "next_skip": next_skip,
+        }))
     }
 
     /// Add each listed profile's index state: files, partial, indexed_at, indexing, error.

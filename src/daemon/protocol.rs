@@ -467,6 +467,8 @@ pub struct ProjectRead {
     pub path: String,
     #[serde(default)]
     pub from_line: Option<usize>,
+    #[serde(default)]
+    pub skip: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]

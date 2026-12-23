@@ -3135,6 +3135,44 @@ async fn a_waiting_scan_of_a_replaced_folder_adds_no_project_folder_text() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+#[tokio::test]
+async fn agents_read_a_long_line_to_its_end() {
+    let d = daemon();
+    let (id, folder) = index_project(&d, "Work", "numbat").await;
+    let numbers: String = (0..12_000).map(|i| format!("{i} ")).collect();
+    let text = format!("one\ntwo\n{}\nlast\n", &numbers[..50_000]);
+    std::fs::write(folder.join("long.md"), &text).unwrap();
+    d.handle("profiles.select", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    project_scanned(&d, &id).await;
+    for origin in ["agent", "mcp"] {
+        let read = async |args| d.handle("project.read", args, Some(origin)).await.unwrap();
+        // Without `skip`: the first page, and the long line from its first piece.
+        let first = read(json!({"path": "long.md"})).await;
+        assert_eq!(first["text"].as_str().unwrap(), &text[..19_500]);
+        assert_eq!(first["next_line"], 3);
+        let again = read(json!({"path": "long.md", "from_line": 3})).await;
+        assert_eq!(again["text"], first["text"]);
+
+        let mut joined = String::new();
+        let mut args = json!({"path": "long.md"});
+        for page in 1.. {
+            assert!(page <= 10, "{origin}: still at {args}");
+            let part = read(args.clone()).await;
+            joined += part["text"].as_str().unwrap();
+            args["from_line"] = part["next_line"].clone();
+            args["skip"] = part["next_skip"].clone();
+            if part["next_line"].is_null() {
+                assert_eq!(part["next_skip"], Value::Null);
+                break;
+            }
+        }
+        assert!(joined == text, "{origin}: the pages are not the file");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 async fn notes_updated_after(d: &Arc<Daemon>, meeting: &str, kind: NotesJobKind) -> Value {
     let mut events = d.subscribe();
     let mut job = d

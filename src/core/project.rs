@@ -97,6 +97,9 @@ pub struct Chunk {
     pub text: String,
 }
 
+/// Text of a file, and the line and `skip` to continue with when more is left.
+pub type Page = (String, Option<(usize, usize)>);
+
 pub struct Index {
     path: PathBuf,
 }
@@ -436,15 +439,17 @@ impl Index {
 
 impl Index {
     /// An indexed file's text in line order from `from_line` (1-based), at most `max_chars`
-    /// characters, and the line to continue from when more is left. Only paths the scan
+    /// characters, without the first `skip` pieces found there: all pieces of a long line share
+    /// its number. Only paths the scan
     /// kept are readable, so secrets, ignored, oversize and outside files never are.
     pub fn read(
         &self,
         profile: &str,
         path: &str,
         from_line: usize,
+        skip: usize,
         max_chars: usize,
-    ) -> Result<Option<(String, Option<usize>)>, String> {
+    ) -> Result<Option<Page>, String> {
         let c = self.connection()?;
         let known: bool = c
             .query_row(
@@ -464,19 +469,30 @@ impl Index {
             .map_err(|e| e.to_string())?;
         let rows = s
             .query_map(params![profile, path, from_line as i64], |r| {
-                Ok((r.get::<_, i64>(0)? as usize, r.get::<_, String>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, String>(2)?,
+                ))
             })
             .map_err(|e| e.to_string())?;
         let mut text = String::new();
         let mut len = 0;
+        let mut before = Vec::new();
         for row in rows {
-            let (first, body) = row.map_err(|e| e.to_string())?;
+            let (first, last, body) = row.map_err(|e| e.to_string())?;
+            if before.len() < skip {
+                before.push(last);
+                continue;
+            }
             let n = body.chars().count();
             if len > 0 && len + n > max_chars {
-                return Ok(Some((text, Some(first))));
+                let skip = before.iter().filter(|last| **last >= first).count();
+                return Ok(Some((text, Some((first, skip)))));
             }
             text.extend(body.chars().take(max_chars - len));
             len += n.min(max_chars - len);
+            before.push(last);
         }
         Ok(Some((text, None)))
     }
@@ -1056,18 +1072,52 @@ mod tests {
         folder.write("ignored.md", b"x");
         folder.write(".gitignore", b"ignored.md\n");
         scan(&index, "p", &folder.0).unwrap();
-        let (first, next) = index.read("p", "docs/guide.md", 1, 3_000).unwrap().unwrap();
+        let (first, next) = index
+            .read("p", "docs/guide.md", 1, 0, 3_000)
+            .unwrap()
+            .unwrap();
         assert!(first.starts_with("line 1 of") && first.chars().count() <= 3_000);
-        let next = next.expect("more to read");
+        let (next, skip) = next.expect("more to read");
         let (rest, _) = index
-            .read("p", "docs/guide.md", next, 100_000)
+            .read("p", "docs/guide.md", next, skip, 100_000)
             .unwrap()
             .unwrap();
         assert!(rest.contains("line 400 of the guide"));
         for path in [".env", "ignored.md", "missing.md", "../x", "/etc/hostname"] {
-            assert_eq!(index.read("p", path, 1, 1_000).unwrap(), None, "{path}");
+            assert_eq!(index.read("p", path, 1, 0, 1_000).unwrap(), None, "{path}");
         }
-        assert_eq!(index.read("q", "docs/guide.md", 1, 1_000).unwrap(), None);
+        assert_eq!(index.read("q", "docs/guide.md", 1, 0, 1_000).unwrap(), None);
+    }
+
+    #[test]
+    fn reading_goes_on_inside_a_long_line() {
+        let (folder, _store, index) = setup();
+        let numbers: String = (0..12_000).map(|i| format!("{i} ")).collect();
+        let long = &numbers[..50_000];
+        // The second file has a piece that ends exactly at a line break.
+        let full = "x".repeat(CHUNK_CHARS - 1);
+        for (name, text) in [
+            ("a.md", format!("one\ntwo\n{long}\nlast\n")),
+            ("b.md", format!("{full}\n{full}\n{long}\nlast\n")),
+        ] {
+            folder.write(name, text.as_bytes());
+            scan(&index, "p", &folder.0).unwrap();
+            for max_chars in [CHUNK_CHARS, 20_000] {
+                let (mut line, mut skip, mut joined) = (1, 0, String::new());
+                let pages = 200_000 / max_chars;
+                for page in 1.. {
+                    assert!(page <= pages, "{name}: still at line {line}, skip {skip}");
+                    let (part, next) = index
+                        .read("p", name, line, skip, max_chars)
+                        .unwrap()
+                        .unwrap();
+                    joined += &part;
+                    let Some(next) = next else { break };
+                    (line, skip) = next;
+                }
+                assert!(joined == text, "{name}: the pages are not the file");
+            }
+        }
     }
 
     #[test]
