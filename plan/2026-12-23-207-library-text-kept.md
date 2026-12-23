@@ -162,6 +162,28 @@ Revert the merge commit and switch. Nothing stored changes.
 
 ## Evidence
 
+- 1: 1745c56
+- 1 red: `the Library section of smoke.sh, old Library.qml` → aboutKept, duplicateRefused, renameKept, saveRefused, typedOnKept False
+- 1 red: `the same section before the pin and the cleared error` → aboutKept, briefUpdated, duplicateRefused, otherReplaced, errorCleared False
+- 2: 1745c56
+- 2 red: `the Library section of smoke.sh, old Library.qml` → promptKept, switchEmptied, lateIgnored, promptSaveRefused, failedGetNotSavable False; recapStored held the answer prompt
+- 2 red: `the same section before the reset fix` → resetOtherKept False
+- 3: 3b19248
+- 3 red: `the bar section of smoke.sh, old QML` → no overlay, no notification of the four reasons, 3 instead of 5 plain starts
+- 3 red: `nix build .#checks.x86_64-linux.hm-binds, old key command` → error: hm-binds
+- 4: `shell/tests/smoke.sh, call-state.sh, keys.sh, lint.sh` → rc 0 each, on 1745c56
+- 4: `nix build .#checks.x86_64-linux.hm-binds --no-link` → rc 0
+- O1: `shell/tests/smoke.sh` → aboutKept, renameKept, typedOnKept, promptKept, resetOtherKept true
+- O2: `shell/tests/smoke.sh` → recapStored is the recap prompt; switchEmptied, lateIgnored, failedGetNotSavable true
+- O3: `shell/tests/smoke.sh` → duplicateRefused, saveRefused, promptSaveRefused, errorCleared true
+- O4: `shell/tests/smoke.sh` and hm-binds → four reasons notified, the overlay opens for consent only, 5 plain starts
+
+Not proven here: the start key through a real shell (post-merge). The check that a failed prompt
+load shows its error never had a failing run of its own.
+
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted: the codex subscription is out of quota; try later or use another backend)
+- codex-diff r1: not obtained (quota_exhausted: the codex subscription is out of quota; try later or use another backend)
+- Check agent, steps 1 and 2: 4 findings (stale error, lost text when the selection changes, silent failed load, reset of another prompt), all fixed in 1745c56; these fixes had no second review
+- Check agent, step 3: 0 findings
