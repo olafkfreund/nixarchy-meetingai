@@ -208,6 +208,39 @@ Revert the merge commit. Nothing stored changes.
 
 ## Evidence
 
+"Red" runs used the old behaviour with only the test hooks added, unless a line says otherwise.
+
+- 1: 3e7dbc5
+- 1: d294851
+- 1 red: `cargo test --lib speech::session` → 7 failed, among them a_slow_open_of_system_audio_keeps_every_sample_in_its_place and audio_lost_during_an_open_becomes_silence_and_one_notice
+- 1 red: `cargo test --lib a_microphone_queue_holds` → 448000 samples dropped, expected 0
+- 1 red: `cargo test --lib an_open_between a_wait_of_just` → both failed on the first version of this branch
+- 1 red: `cargo test --lib a_slow_open_of audio_lost_during` → the early system audio was missing on the first version of this branch
+- 2: 0ee862c
+- 2: d294851
+- 2 red: `cargo test --lib speech::stt::transcription` → 2 failed: failures_with_silence_between_them_do_not_end_the_recording, a_later_thrown_away_piece_does_not_hide_the_silence
+- 2 red: `cargo test --lib silence_before_a` → failed on the first version of this branch
+- 3: 3e7dbc5
+- 3: d294851
+- 3 red: `cargo test --lib system_audio` → 4 of the 5 new tests failed; after_the_fallback_a_named_output_stays passed already and is a guard
+- 3 red: `cargo test --lib an_output_that_cannot` → failed on the first version of this branch
+- 4: 3e7dbc5
+- 4 red: `cargo test --lib replaced` → 2 failed: no notice, and no replaced name
+- 5: 7d8039d
+- 5 red: `cargo test --lib announces record_tap capture_that_cannot_open` → 4 failed: the last state was missing or said recording, and the early tap was accepted
+- 6: `suite.sh (all workspace tests, doc tests, clippy, fmt) on d294851` → library 1026 passed, 0 failed, 5 ignored; every other part exit 0
+- 6: `shell/tests/smoke.sh, call-state.sh, lint.sh` → rc 0 each (they use a fake daemon; no shell file changed)
+- O1: `cargo test --lib speech::session` → passed
+- O2: `cargo test --lib speech::stt::transcription` → passed
+- O3: `cargo test --lib system_audio` → 43 passed
+- O4: `cargo test --lib replaced` → passed in the full run
+- O5: `cargo test --lib announces` → passed in the full run
+- O6: `cargo test --lib record_tap` → 2 passed
+
+Not proven: nothing ran with real audio, a real change of output or a slow real microphone. The
+pause that waits for a recorder started without a gate (d294851) and the `sync_pause` call after
+the second toggle have no test.
+
 ## Review triage
 
 - codex-plan r1: 6 findings
@@ -217,3 +250,9 @@ Revert the merge commit. Nothing stored changes.
 - codex-plan r1 F4 channel alignment and the assembler limit were not specified => fixed (plan/2026-12-23-205-recording-keeps-going.md)
 - codex-plan r1 F5 a later thrown-away piece hides a silent interval => fixed (plan/2026-12-23-205-recording-keeps-going.md)
 - codex-plan r1 F6 the fixtures cannot prove several checks => fixed (plan/2026-12-23-205-recording-keeps-going.md)
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 [blocker] system audio that arrives during the open is lost => fixed (d294851)
+- codex-diff r1 F2 [blocker] a silence before a thrown-away piece is not seen => fixed (d294851)
+- codex-diff r1 F3 a recorder can start while a pause gate is being attached => fixed (d294851)
+- codex-diff r1 F4 the success test passes without the success reset => fixed (d294851)
+- codex-diff r1 F5 the evidence was missing => fixed (plan/2026-12-23-205-recording-keeps-going.md)
