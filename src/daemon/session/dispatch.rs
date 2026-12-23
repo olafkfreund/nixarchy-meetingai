@@ -100,6 +100,15 @@ impl Daemon {
         {
             return Err("not allowed for agents".into());
         }
+        // The mode alone may be what holds back scores and asks for consent (#218).
+        if origin == Some("mcp")
+            && cmd == "settings.set"
+            && args["key"] == "meeting_mode"
+            && args["value"] != "interviewer"
+            && self.inner.lock().settings.meeting_mode == MeetingMode::Interviewer
+        {
+            return Err("Only the user can switch Interviewer mode off.".into());
+        }
         tracing::info!(origin, cmd);
         // Agents cannot give the candidate's consent, and cannot read a local-only interview.
         let mut args = args;

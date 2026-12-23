@@ -885,7 +885,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Change one safe setting: meeting_mode, response_pace, chat_provider, chat_model, live_provider, live_model or text_scale.",
+        description = "Change one safe setting: meeting_mode, response_pace, chat_provider, chat_model, live_provider, live_model or text_scale. Only the user can switch meeting_mode away from interviewer.",
         annotations(read_only_hint = false)
     )]
     async fn settings_set(&self, Parameters(a): Parameters<SettingArgs>) -> CallToolResult {
