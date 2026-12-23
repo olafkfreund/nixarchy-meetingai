@@ -1013,11 +1013,13 @@ async fn chunk_pending(
         let (owned, series) = (id.to_owned(), series.clone());
         continued.extend(
             db(path, move |db| {
-                meetings::add_chunk(db.connection(), &owned, &chunk)?;
+                // Together: a stored piece is not read again, so its items would be lost.
+                let tx = db.connection().unchecked_transaction()?;
+                meetings::add_chunk(&tx, &owned, &chunk)?;
                 let mut continued = Vec::new();
                 for (item, line, owner, due, earlier) in &stored {
                     let new_item = items::insert(
-                        db.connection(),
+                        &tx,
                         &NewItem {
                             meeting_id: &owned,
                             series_id: series.as_deref(),
@@ -1039,6 +1041,7 @@ async fn chunk_pending(
                         });
                     }
                 }
+                tx.commit()?;
                 Ok(continued)
             })
             .await?,
@@ -1125,7 +1128,12 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
             tracing::warn!(event = "project_scan_failed", %error);
         }
         let chunks = index
-            .search(&profile, &project_words(&title, &text), PROJECT_NOTES_CHARS)
+            .search(
+                &profile,
+                &folder,
+                &project_words(&title, &text),
+                PROJECT_NOTES_CHARS,
+            )
             .ok()?;
         let name = folder_display_name(&folder);
         let mut block = String::new();
@@ -2076,6 +2084,21 @@ mod tests {
             profiles::set_folder(db.connection(), "p", dir.to_str().unwrap()).unwrap();
         }
         assert_eq!(folder_still_set(&path, "p", stored), Ok(false));
+        // The new folder cannot be read, so the index still holds the first one.
+        {
+            let db = Database::open(&path).unwrap();
+            db.connection()
+                .execute(
+                    "UPDATE context_profiles SET project_folder='/nonexistent/two' WHERE id='p'",
+                    [],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            project_excerpts(&path, &meeting, false).await,
+            "",
+            "former folder"
+        );
         assert!(folder_still_set(&dir.join("missing.db"), "p", stored).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }

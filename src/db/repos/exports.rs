@@ -36,15 +36,21 @@ pub fn tracked(connection: &Connection, meeting_id: &str) -> Result<Option<Track
     .transpose()
 }
 
-/// Remember the destination before writing. Keep any published evidence for the same directory.
-pub fn begin_write(connection: &Connection, meeting_id: &str, dir: &str) -> Result<String> {
+/// Remember the destination before writing. Keep any published evidence for the same directory,
+/// also when it was `verified` and renamed.
+pub fn begin_write(
+    connection: &Connection,
+    meeting_id: &str,
+    dir: &str,
+    verified: bool,
+) -> Result<String> {
     let write_id = uuid::Uuid::new_v4().to_string();
     connection.execute(
         "INSERT INTO meeting_exports (meeting_id, dir, write_id) VALUES (?1, ?2, ?3)
          ON CONFLICT(meeting_id) DO UPDATE SET dir = excluded.dir, write_id = excluded.write_id,
-             notes_sha256 = CASE WHEN meeting_exports.dir = excluded.dir THEN meeting_exports.notes_sha256 END,
-             ownership = CASE WHEN meeting_exports.dir = excluded.dir THEN meeting_exports.ownership END",
-        params![meeting_id, dir, write_id],
+             notes_sha256 = CASE WHEN meeting_exports.dir = excluded.dir OR ?4 THEN meeting_exports.notes_sha256 END,
+             ownership = CASE WHEN meeting_exports.dir = excluded.dir OR ?4 THEN meeting_exports.ownership END",
+        params![meeting_id, dir, write_id, verified],
     )?;
     Ok(write_id)
 }

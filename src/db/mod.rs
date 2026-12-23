@@ -30,6 +30,14 @@ pub enum DbError {
 }
 pub type Result<T> = std::result::Result<T, DbError>;
 
+/// Lets one thread finish the start-up of SQLite and SQLCipher; call it before opening a connection.
+/// SQLite calls itself ready before SQLCipher is, and a key set in between is refused (#57).
+pub(crate) fn ready() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    // A failure here shows again in the open that follows.
+    STARTED.call_once(|| drop(Connection::open_in_memory()));
+}
+
 /// Lower case for all letters. A capital sigma at the end of a word becomes "ς" and elsewhere
 /// "σ", so a search would miss one of them.
 pub fn lower(text: &str) -> String {
@@ -84,6 +92,7 @@ impl Database {
     }
 
     pub fn in_memory() -> Result<Self> {
+        ready();
         Self::prepare(Connection::open_in_memory()?)
     }
 
@@ -262,6 +271,11 @@ impl Database {
                      PRAGMA user_version = 2;",
                 )?;
             }
+            // Deleting a meeting used to leave its speaker names behind (#214).
+            connection.execute_batch(
+                "DELETE FROM meeting_speakers WHERE NOT EXISTS
+                 (SELECT 1 FROM meetings WHERE id = meeting_speakers.meeting_id)",
+            )?;
             Ok(())
         })();
         match upgraded {
@@ -284,6 +298,7 @@ mod tests {
 
     #[test]
     fn capture_interrupted_column_is_added_without_reconciling_history() {
+        ready();
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(schema::SCHEMA).unwrap();
         c.execute_batch(
@@ -432,6 +447,7 @@ mod tests {
                    name TEXT NOT NULL,
                    PRIMARY KEY (meeting_id, speaker_key)
                  );
+                 INSERT INTO meetings (id) VALUES ('m1');
                  INSERT INTO meeting_speakers VALUES ('m1', '0', 'Old');",
             )
             .unwrap();
@@ -456,6 +472,26 @@ mod tests {
             )
             .unwrap();
         assert!(updated.is_some());
+    }
+
+    #[test]
+    fn deleting_left_speaker_names_when_the_database_opens() {
+        let dir = std::env::temp_dir().join(format!("nm-spk-left-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("h.db");
+        let kept = {
+            let db = Database::open(&path).unwrap();
+            let c = db.connection();
+            let kept = meetings::start(c, "Kept", "", "", None, Default::default()).unwrap();
+            meetings::name_speaker(c, &kept, "0", "Bo").unwrap();
+            meetings::name_speaker(c, "deleted", "0", "Ada").unwrap();
+            kept
+        };
+        let db = Database::open(&path).unwrap();
+        let c = db.connection();
+        assert_eq!(meetings::speaker_names(c, &kept).unwrap()["0"], "Bo");
+        assert!(meetings::speaker_names(c, "deleted").unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

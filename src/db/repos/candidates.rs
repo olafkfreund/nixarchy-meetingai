@@ -4,6 +4,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::meetings;
+use crate::core::settings::MeetingMode;
 use crate::db::Result;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -135,6 +137,14 @@ pub fn for_meeting(connection: &Connection, meeting_id: &str) -> Result<Option<C
         .optional()?)
 }
 
+/// An interview the user runs: recorded in Interviewer mode, or linked to a candidate.
+pub fn is_interview(connection: &Connection, meeting_id: &str) -> Result<bool> {
+    Ok(
+        meetings::mode(connection, meeting_id) == MeetingMode::Interviewer
+            || for_meeting(connection, meeting_id)?.is_some(),
+    )
+}
+
 pub fn for_conversation(connection: &Connection, conversation: &str) -> Result<Option<String>> {
     Ok(connection
         .query_row(
@@ -149,6 +159,17 @@ pub fn for_conversation(connection: &Connection, conversation: &str) -> Result<O
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// Does the chat belong to a meeting recorded in Interviewer mode?
+pub fn is_interview_chat(connection: &Connection, conversation: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meeting_conversations mc
+                       JOIN meetings m ON m.id = mc.meeting_id
+                       WHERE mc.conversation_id = ?1 AND m.mode = ?2)",
+        [conversation, MeetingMode::Interviewer.as_str()],
+        |r| r.get(0),
+    )?)
 }
 
 pub fn add_document(

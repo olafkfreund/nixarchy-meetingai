@@ -144,13 +144,16 @@ impl Daemon {
             };
             let requested_meeting =
                 around_meeting.or_else(|| args["meeting"].as_str().map(str::to_owned));
-            let use_current = requested_meeting.is_none();
-            let meeting = requested_meeting.or_else(|| {
+            // `items.list` never means the open session; `hide_interviews` filters a series.
+            let use_current = requested_meeting.is_none() && cmd != "items.list";
+            let meeting = if use_current {
                 g.meeting_id
                     .clone()
                     .or_else(|| g.finishing_meeting.clone())
                     .or_else(|| g.resume_meeting.clone())
-            });
+            } else {
+                requested_meeting
+            };
             let local = meeting.as_ref().is_some_and(|m| {
                 candidates::for_meeting(g.db.connection(), m)
                     .ok()
@@ -183,8 +186,10 @@ impl Daemon {
         let mut result = self
             .dispatch(cmd, args, origin == Some("mcp"), origin.unwrap_or("cli"))
             .await;
-        if let Ok(value) = &mut result {
-            self.hide_interviews(cmd, value);
+        if let Ok(value) = &mut result
+            && let Err(error) = self.hide_interviews(cmd, value)
+        {
+            result = Err(error);
         }
         if let (Ok(_), Some(text)) = (&result, notice) {
             self.emit("notice", json!({"text": text}));
@@ -192,19 +197,14 @@ impl Daemon {
         result
     }
 
-    /// Strip what a local-only interview leaves in replies to agents.
-    fn hide_interviews(&self, cmd: &str, value: &mut Value) {
+    /// Strip what a local-only interview leaves in replies to agents. An error when the
+    /// local-only meetings cannot be read and the reply may hold one.
+    fn hide_interviews(&self, cmd: &str, value: &mut Value) -> Result<(), String> {
+        let g = self.inner.lock();
+        let local = self.local_now(&g);
         if cmd == "state.get" {
             value["call_window"]["class"] = "".into();
-        }
-        let g = self.inner.lock();
-        let Ok(hidden) = candidates::local_only_ids(g.db.connection()) else {
-            return;
-        };
-        let is_hidden =
-            |v: &Value, key: &str| v[key].as_str().is_some_and(|id| hidden.contains(id));
-        match cmd {
-            "state.get" if self.local_now(&g) => {
+            if local {
                 value["calendar_title"] = Value::Null;
                 value["meeting"] = Value::Null;
                 value["candidate"] = Value::Null;
@@ -212,9 +212,21 @@ impl Daemon {
                 value["meeting_language"] = Value::Null;
                 value["meeting_language_label"] = Value::Null;
             }
+        }
+        if !matches!(cmd, "items.list" | "last_time.get") {
+            return Ok(());
+        }
+        let hidden = candidates::local_only_ids(g.db.connection()).map_err(|e| e.to_string())?;
+        let is_hidden =
+            |v: &Value, key: &str| v[key].as_str().is_some_and(|id| hidden.contains(id));
+        match cmd {
             "items.list" => {
+                // The open interview may have lost its link to the candidate.
+                let open = Self::context_meeting(&g).filter(|_| local);
                 if let Some(list) = value.as_array_mut() {
-                    list.retain(|i| !is_hidden(i, "meeting_id"));
+                    list.retain(|i| {
+                        !is_hidden(i, "meeting_id") && open.is_none_or(|m| i["meeting_id"] != m)
+                    });
                 }
             }
             "last_time.get" => {
@@ -230,6 +242,7 @@ impl Daemon {
             }
             _ => {}
         }
+        Ok(())
     }
 
     async fn dispatch(
@@ -839,19 +852,20 @@ impl Daemon {
             }
             "meetings.export" => {
                 let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
-                let busy = "The notes are being written; try again in a moment.";
-                let kind = self
-                    .inner
-                    .lock()
-                    .artifacts
-                    .get(&meeting)
-                    .map(|job| job.kind);
-                let _serial = match kind {
-                    Some(NotesJobKind::Finalize) => return Err(busy.into()),
-                    // Retry retains the last committed recap throughout provider work.
-                    Some(NotesJobKind::Regenerate) => None,
-                    _ => Some(self.notes.try_lock().map_err(|_| busy.to_owned())?),
+                let busy = {
+                    let g = self.inner.lock();
+                    match g.artifacts.get(&meeting) {
+                        // Retry retains the last committed recap throughout provider work.
+                        Some(job) => job.kind != NotesJobKind::Regenerate,
+                        None => {
+                            g.rolling.contains_key(&meeting)
+                                || g.finishing_meeting.as_deref() == Some(meeting.as_str())
+                        }
+                    }
                 };
+                if busy {
+                    return Err("The notes are being written; try again in a moment.".into());
+                }
                 let path = self.export_meeting(&meeting).await?;
                 Ok(json!({"path": path}))
             }

@@ -139,41 +139,45 @@ impl Daemon {
             _ => Ok(Vec::new()),
         }
         .map_err(|e| format!("The model's questions could not be read: {e}"))?;
-        let mut kept = Vec::new();
-        let mut dropped = 0;
         // A quote of 4+ words found in a document, ignoring case, line breaks and soft hyphens.
         let normalized: Vec<String> = documents.iter().map(|d| normalize(&d.text)).collect();
         let grounded = |source: &str| {
             let source = normalize(source);
             source.split(' ').count() >= 4 && normalized.iter().any(|d| d.contains(&source))
         };
-        {
+        let total = generated.len();
+        let usable: Vec<Generated> = generated
+            .into_iter()
+            .take(12)
+            .filter(|q| {
+                !q.text.trim().is_empty()
+                    && grounded(q.source.trim())
+                    && !judges(&q.text, q.competency.as_deref())
+            })
+            .collect();
+        let dropped = total - usable.len();
+        let mut kept = Vec::new();
+        // The old questions go only when new ones replace them, all in one transaction.
+        if !usable.is_empty() {
             let g = self.inner.lock();
-            let c = g.db.connection();
-            if generated.iter().any(|q| grounded(&q.source)) {
-                candidates::clear_unused_generated(c, candidate).map_err(|e| e.to_string())?;
-            }
-            dropped += generated.len().saturating_sub(12);
-            for q in generated.into_iter().take(12) {
-                let source = q.source.trim();
-                if q.text.trim().is_empty()
-                    || !grounded(source)
-                    || judges(&q.text, q.competency.as_deref())
-                {
-                    dropped += 1;
-                    continue;
-                }
+            let tx =
+                g.db.connection()
+                    .unchecked_transaction()
+                    .map_err(|e| e.to_string())?;
+            candidates::clear_unused_generated(&tx, candidate).map_err(|e| e.to_string())?;
+            for q in usable {
                 kept.push(
                     candidates::add_question(
-                        c,
+                        &tx,
                         candidate,
                         q.text.trim(),
-                        source,
+                        q.source.trim(),
                         q.competency.as_deref(),
                     )
                     .map_err(|e| e.to_string())?,
                 );
             }
+            tx.commit().map_err(|e| e.to_string())?;
         }
         self.emit("questions.updated", json!({"candidate": candidate}));
         Ok(json!({"questions": kept, "dropped": dropped}))
@@ -248,12 +252,7 @@ impl Daemon {
         if let Some(m) = &candidate.meeting_id {
             Self::check_meeting_delete(g, m)?;
         }
-        // Let in-flight notes and exports finish before deleting the interview.
-        let Ok(_serial) = self.notes.try_lock() else {
-            return Err(
-                "Notes are still being written for this interview. Try again shortly.".into(),
-            );
-        };
+        // The check above refuses for the interview's own notes jobs; an export must finish first.
         let Ok(_exporting) = self.exporting.try_lock() else {
             return Err("A meeting is being exported. Try again shortly.".into());
         };

@@ -98,7 +98,7 @@ ShellRoot {
         },
         function() { root.lib.load(); },
         function() {
-            root.out.saveRefused = root.lib.error !== "" && root.box("aboutText").text === "bad [refuse]" && root.lib.client.settings.personal_context !== "bad [refuse]";
+            root.out.saveRefused = root.lib.error !== "" && root.box("aboutText").text === "bad [refuse]" && root.lib.cur.personal_context !== "bad [refuse]";
             root.box("aboutText").text = "saved about";
             root.box("profileSave").clicked();
             root.box("aboutText").text = "typed on";   // before the answer
@@ -106,7 +106,8 @@ ShellRoot {
         function() { root.refresh(); },
         function() {
             root.out.errorCleared = root.lib.error === "";
-            root.out.typedOnKept = root.box("aboutText").text === "typed on" && root.lib.client.settings.personal_context === "saved about";
+            root.out.typedOnKept = root.box("aboutText").text === "typed on" && root.lib.cur.personal_context === "saved about"
+                && root.lib.client.settings.personal_context !== "saved about";   // #214: no copy in the old setting
             overlay.showLibrary("prompts");
         },
         function() { root.box("promptText").text = "typed prompt"; root.refresh(); },

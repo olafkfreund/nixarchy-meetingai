@@ -257,10 +257,6 @@ impl Daemon {
         .then(|| g.settings.research_allowed())
     }
 
-    pub(super) fn append_research_tools(system: &mut String) {
-        system.push_str("\n\nYou have read-only research tools. Look things up in the user's project folder with project_search and project_read first; use other tools only when the folder does not answer. Name the tool or file behind each fact you got from a tool.");
-    }
-
     /// Start one chat turn. Returns its turn number.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_send(
@@ -299,6 +295,10 @@ impl Daemon {
         if automatic && g.recording.is_none() {
             return Err("Not recording.".into());
         }
+        // The lock was free during the folder search: the user may have asked something meanwhile.
+        if automatic && g.chat.is_streaming() {
+            return Ok(None);
+        }
         if g.dictation.is_some() {
             return Err("Finish dictation before sending your message.".into());
         }
@@ -321,11 +321,7 @@ impl Daemon {
                     g.resume_meeting.as_deref(),
                 ]
                 .contains(&Some(meeting.as_str()));
-                if !open
-                    && candidates::for_meeting(c, &meeting)
-                        .map_err(|e| e.to_string())?
-                        .is_some()
-                {
+                if !open && candidates::is_interview(c, &meeting).map_err(|e| e.to_string())? {
                     return Err("Open that interview to ask about its lines.".into());
                 }
                 meetings::line(c, id)
@@ -520,10 +516,8 @@ impl Daemon {
         }
         // Research tools (#180): only on a turn the user asked for, with a project folder.
         // Only the Claude Code CLI acts on them; every other provider ignores the field.
+        // The prompt text about the tools is made in `cli.rs`, for that CLI alone.
         let research = self.research_tools_enabled(g, automatic, no_context);
-        if research.is_some() {
-            Self::append_research_tools(&mut system);
-        }
         let context = TurnContext {
             system: Some(system),
             images,
@@ -543,7 +537,7 @@ impl Daemon {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         g.cancel = Some(cancel_tx);
         g.automatic_inflight = automatic;
-        let guarded = Self::guarded(g);
+        let guarded = Self::answers_guarded(g);
         let said = Self::said_now(g);
         let origin = Self::chat_origin(g).expect("chat.begin stores a conversation");
         let me = self.clone();
@@ -792,7 +786,7 @@ impl Daemon {
         };
         let me = self.clone();
         let turn = g.turn;
-        let guarded = Self::guarded(g);
+        let guarded = Self::answers_guarded(g);
         let said = Self::said_now(g);
         g.follow_up_task = Some(tokio::spawn(async move {
             let Some(providers) = chain.split_first() else {
@@ -872,7 +866,7 @@ impl Daemon {
                 chain,
                 origin,
                 body,
-                Self::guarded(&g),
+                Self::answers_guarded(&g),
                 Self::said_now(&g),
                 remote,
             )
