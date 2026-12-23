@@ -2701,4 +2701,56 @@ mod tests {
         .unwrap();
         assert!(!discardable(c, &linked).unwrap());
     }
+
+    #[test]
+    #[ignore = "timing for #209, run by hand"]
+    fn search_cost() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let found = ["basalt", "cobalt", "marble", "quartz"];
+        let absent = ["granite", "obsidian", "pumice", "feldspar"];
+        let tx = c.unchecked_transaction().unwrap();
+        for m in 0..500 {
+            let id = start(c, "Orbit", "", "en", None, MeetingMode::General).unwrap();
+            for l in 0..1000 {
+                let text = match found.get(m % 25) {
+                    Some(word) if l == 500 => {
+                        format!("The crew put the {word} sample on the shelf and wrote its number on the list")
+                    }
+                    _ if l % 4 == 0 => {
+                        "På mötet gick alla igenom øvelsen och skrev en kort lista för nästa omgång".into()
+                    }
+                    _ => {
+                        "The crew checked the harbour lights and wrote a short list for the next round".into()
+                    }
+                };
+                add_line(c, &id, "them", None, &text, l as f64, l as f64 + 1.0).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let clock = std::time::Instant::now();
+        let hits = search(c, absent[0], 500).unwrap();
+        let one = clock.elapsed().as_millis();
+        assert!(hits.is_empty());
+
+        // The searches of `meetings_ask`.
+        let words = [found, absent].concat();
+        let clock = std::time::Instant::now();
+        let mut meetings = Vec::new();
+        for word in &words {
+            meetings.extend(search(c, word, 500).unwrap());
+        }
+        let mut lines = 0;
+        for m in meetings.iter().take(12) {
+            for word in &words {
+                lines += search_lines(c, word, Some(&m.id), 8).unwrap().len();
+            }
+        }
+        let eight = clock.elapsed().as_millis();
+        assert_eq!((meetings.len(), lines), (80, 12));
+
+        println!("search_cost one word: {one} ms");
+        println!("search_cost eight words: {eight} ms");
+    }
 }
