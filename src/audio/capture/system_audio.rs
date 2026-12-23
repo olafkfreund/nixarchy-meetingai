@@ -993,18 +993,20 @@ impl MixCtx {
         let next = (self.ops.sink)().unwrap_or_else(|| sink.clone());
         // Before the lock, so a slow lookup cannot delay a pause.
         let label = (next.1 != sink.1).then(|| describe(&next.1));
-        let gate = self
+        let slot = self
             .gate
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade);
-        // Under the recording's transition lock: neither a pause nor the close can complete
-        // between this check and the new recorders starting.
-        let current = match gate {
-            Some(gate) => gate.with_lock(|t| {
-                !t.closed() && self.replace_fallback(shared, &next.1, label, t.paused())
-            }),
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = match slot.as_ref().and_then(std::sync::Weak::upgrade) {
+            // Under the recording's transition lock: neither a pause nor the close can complete
+            // between this check and the new recorders starting.
+            Some(gate) => {
+                drop(slot);
+                gate.with_lock(|t| {
+                    !t.closed() && self.replace_fallback(shared, &next.1, label, t.paused())
+                })
+            }
+            // The held slot keeps a gate, and so a pause, out until the recorders have started.
             None => self.replace_fallback(shared, &next.1, label, false),
         };
         if current {

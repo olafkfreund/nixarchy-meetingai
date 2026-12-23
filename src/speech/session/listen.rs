@@ -452,7 +452,6 @@ impl ListenSession {
                     let (queue, hook) = sys_handle.pause_link(gate);
                     t.attach(gate, &queue, hook);
                 }
-                let _ = sys_handle.take(usize::MAX);
                 let sys_name = sys_handle.source().to_owned();
                 self.sys = Some(sys_handle);
                 self.assembler.configure_system(true);
@@ -1131,6 +1130,9 @@ mod tests {
         (session, queue, events)
     }
 
+    /// The marker in the system audio that arrives during [`open_for`].
+    const EARLY_SYSTEM: f32 = 0.7;
+
     /// Opening system audio takes `ms`, while the microphone delivers `mic`.
     fn open_for(
         session: &mut ListenSession,
@@ -1149,25 +1151,25 @@ mod tests {
             let sys = SystemAudio::moved_for_test("");
             sys.take_moved();
             sys.take_swapped();
-            sys.queue_handle_for_test().lock().unwrap().hold_for_test(2);
+            let early = sys.queue_handle_for_test();
+            early.lock().unwrap().hold_for_test(2);
+            // A recorder already delivers while its start is still being checked.
+            early
+                .lock()
+                .unwrap()
+                .push(&marked(100, &[200], EARLY_SYSTEM));
             Ok(sys)
         });
         pass(session, ms);
         events
     }
 
-    fn deliver_system(session: &ListenSession, samples: &[f32]) {
-        let sys = session.sys.as_ref().expect("system audio is open");
-        sys.queue_handle_for_test().lock().unwrap().push(samples);
-    }
-
-    /// Opens system audio for `ms` in a running session, delivers 100 ms of system audio, then
+    /// Opens system audio for `ms` in a running session, with 100 ms of it at the end, then
     /// pumps unless `stop_at_once`, and stops. The markers are 0.5 (microphone) and 0.7 (system).
     fn slow_open(ms: usize, stop_at_once: bool) -> Vec<SessionEvent> {
         let (mut session, queue, mut events) = running_session();
         let mic = marked(ms, &[1_000, ms * 16 - 700], 0.5);
         events.extend(open_for(&mut session, &queue, ms as u64, &mic, true));
-        deliver_system(&session, &marked(100, &[200], 0.7));
         if !stop_at_once {
             events.extend(session.pump());
             assert!(session.is_capturing());

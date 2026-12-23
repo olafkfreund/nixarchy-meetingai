@@ -1329,6 +1329,9 @@ async fn handle_chunk_result(
     streak.dropped.retain(|&(dropped_start, dropped_end)| {
         let before = dropped_start < start;
         if before {
+            if streak.since.is_some() && dropped_start - streak.lost_until >= ERROR_GAP {
+                streak.since = Some((dropped_start, Instant::now()));
+            }
             streak.lost_until = streak.lost_until.max(dropped_end);
         }
         !before
@@ -2256,10 +2259,26 @@ mod tests {
     #[tokio::test]
     async fn a_success_restarts_the_count() {
         let mut streak = ErrorStreak::default();
-        assert!(fail(&mut streak, 0, 0.0, 15.0).await);
-        assert!(answer(&mut streak, 0, 20.0, 35.0, Ok(String::new())).await);
-        assert!(fail(&mut streak, 0, 40.0, 55.0).await);
-        assert!(fail(&mut streak, 0, 56.0, 70.0).await);
+        for start in [0.0, 16.0, 31.0] {
+            assert!(fail(&mut streak, 0, start, start + 14.0).await);
+        }
+        assert!(answer(&mut streak, 1, 40.0, 47.0, Ok(String::new())).await);
+        // No gap of ten seconds here: only the success can restart the count.
+        assert!(fail(&mut streak, 0, 46.0, 60.0).await);
+        assert!(fail(&mut streak, 0, 61.0, 70.0).await);
+    }
+
+    #[tokio::test]
+    async fn silence_before_a_thrown_away_piece_restarts_the_count() {
+        let mut streak = ErrorStreak::default();
+        assert!(fail(&mut streak, 0, 0.0, 1.0).await);
+        throw_away(&mut streak, &[(61.0, 62.0)]).await;
+        assert!(fail(&mut streak, 0, 63.0, 64.0).await);
+        // From here speech is lost without a gap, counted from the thrown-away piece.
+        for start in [65.0, 80.0, 95.0] {
+            assert!(fail(&mut streak, 0, start, start + 14.0).await);
+        }
+        assert!(!fail(&mut streak, 0, 110.0, 122.0).await);
     }
 
     #[tokio::test]
