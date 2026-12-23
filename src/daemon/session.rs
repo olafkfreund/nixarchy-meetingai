@@ -2363,7 +2363,13 @@ impl Daemon {
 
     /// Excerpts from the selected profile's project folder for one turn (#180), searched
     /// outside the session lock. None without a profile, folder or match.
-    fn project_block(&self, query: &str, no_context: bool, recipe: bool) -> Option<String> {
+    fn project_block(
+        &self,
+        query: &str,
+        no_context: bool,
+        recipe: bool,
+        files: &[Attachment],
+    ) -> Option<String> {
         if no_context {
             return None;
         }
@@ -2381,8 +2387,12 @@ impl Daemon {
                 .iter()
                 .map(|d| d.text.chars().count())
                 .sum();
-            let used = g
-                .sources
+            // What `begin_send` will hold: a file that is already a source counts once.
+            let mut sources = g.sources.clone();
+            for file in files {
+                let _ = context::add(&mut sources, file.clone()); // `begin_send` refuses
+            }
+            let used = sources
                 .iter()
                 .map(|s| s.text.chars().count())
                 .sum::<usize>()
