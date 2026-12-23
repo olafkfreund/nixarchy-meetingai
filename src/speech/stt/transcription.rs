@@ -224,7 +224,7 @@ async fn transcribe_deepgram(
         &config.base_url
     };
     let url = deepgram_batch_url(endpoint, model, language)?;
-    let response = crate::core::network::speech_client()
+    let response = crate::core::network::speech_client(url.as_str())
         .post(url)
         .header("Authorization", format!("Token {}", config.api_key))
         .header("Content-Type", "audio/wav")
@@ -341,7 +341,7 @@ async fn transcribe_custom(
         }
         CustomBody::Raw => ("audio/wav".to_owned(), wav),
     };
-    let mut request = crate::core::network::speech_client().request(method, url);
+    let mut request = crate::core::network::speech_client(url.as_ref()).request(method, url);
     if let Some((name, value)) = custom.header(&config.api_key) {
         request = request.header(name, value);
     }
@@ -505,7 +505,7 @@ async fn transcribe_openai(
     if let Some(language) = language.filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("auto")) {
         form = form.text("language", language.to_owned());
     }
-    let mut request = crate::core::network::speech_client()
+    let mut request = crate::core::network::speech_client(endpoint.as_ref())
         .post(endpoint)
         .multipart(form);
     if !config.api_key.is_empty() {
@@ -1844,6 +1844,52 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// One engine per speech request in this file, all at `url`.
+    fn engines_at(url: &str) -> [crate::ai::providers::ProviderConfig; 3] {
+        use crate::ai::providers::ProviderConfig;
+        let mut deepgram = ProviderConfig::new("deepgram-stt", "key", "nova-3");
+        deepgram.base_url = url.to_owned();
+        let mut openai = ProviderConfig::new("openai-compatible-stt", "", "parakeet");
+        openai.base_url = url.to_owned();
+        let mut custom = ProviderConfig::new("custom-speech", "", "parakeet");
+        custom.base_url = url.to_owned();
+        custom.custom = Some(crate::ai::catalog::custom::CustomProvider {
+            request_format: "raw-wav".into(),
+            ..Default::default()
+        });
+        [deepgram, openai, custom]
+    }
+
+    #[tokio::test]
+    #[ignore = "run by local_speech_never_uses_the_proxy"]
+    async fn proxy_child() {
+        let server = crate::core::network::test_support::Counter::new(500, "");
+        for config in engines_at(&server.url) {
+            let _ = super::transcribe(&config, b"RIFFtest".to_vec(), None).await;
+        }
+        assert_eq!(server.hits(), 3);
+    }
+
+    #[test]
+    fn local_speech_never_uses_the_proxy() {
+        let child = "speech::stt::transcription::tests::proxy_child";
+        assert_eq!(crate::core::network::test_support::behind_proxy(child), 0);
+    }
+
+    #[tokio::test]
+    async fn a_speech_redirect_is_an_error_and_sends_nothing_on() {
+        use crate::core::network::test_support::Counter;
+        let other = Counter::new(200, "");
+        let first = Counter::new(307, &format!("Location: {}/x\r\n", other.url));
+        for config in engines_at(&first.url) {
+            let error = super::transcribe(&config, b"RIFFtest".to_vec(), None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("307"), "{}: {error}", config.id);
+        }
+        assert_eq!((first.hits(), other.hits()), (3, 0));
     }
 
     #[test]

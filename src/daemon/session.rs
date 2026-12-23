@@ -694,6 +694,8 @@ struct Inner {
     chat: ChatSession,
     turn: u64,
     turn_from_agent: bool,
+    /// The current turn was asked with "No context"; its follow-ups leave the same things out.
+    turn_no_context: bool,
     /// Provider and model answering the current turn.
     effective: (String, String),
     /// Effective provider is loopback ollama, so a silent start means "loading".
@@ -1384,7 +1386,7 @@ fn plan_chain(
 /// an ollama cloud model. An empty `base_url` means the provider's default, which is loopback.
 fn stays_local(config: &ProviderConfig) -> bool {
     let loopback = (config.base_url.is_empty() && config.id != "openai-compatible-stt")
-        || loopback_url(&config.base_url);
+        || crate::core::network::loopback_url(&config.base_url);
     let model = config.model.to_lowercase();
     // Ollama runs hosted models through a loopback server: `gpt-oss:120b-cloud`, `glm-4.7:cloud`.
     loopback
@@ -1393,22 +1395,12 @@ fn stays_local(config: &ProviderConfig) -> bool {
         && !model.ends_with(":cloud")
 }
 
-fn loopback_url(url: &str) -> bool {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .is_some_and(|h| {
-            h.eq_ignore_ascii_case("localhost")
-                || h.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
-}
-
 /// Whether any provider in a chat chain, fallbacks included, sends text off this machine.
 fn chat_leaves(chain: &[ProviderConfig]) -> bool {
     chain.iter().any(|c| !local_notes_provider(c))
 }
+
+const DICTATION_LEAVES: &str = "Local-only is on and your speech engine is not on this machine, so the dictation was not sent.";
 
 /// Whether a recording's speech engine sends audio off this machine. `stays_local` alone is not
 /// enough: a streaming custom engine sends to its `stream_url`.
@@ -1417,7 +1409,7 @@ fn speech_leaves(config: &ProviderConfig) -> bool {
         .custom
         .as_ref()
         .filter(|c| c.streaming)
-        .is_none_or(|c| loopback_url(&c.stream_url));
+        .is_none_or(|c| crate::core::network::loopback_url(&c.stream_url));
     !(local_speech(&config.id) && stays_local(config) && stream_local)
 }
 
@@ -1673,7 +1665,7 @@ fn locked_error(key: &str) -> String {
 }
 
 /// Loopback ollama: the one provider that may sit silent while a cold model loads.
-fn loopback_ollama(config: &ProviderConfig) -> bool {
+pub(crate) fn loopback_ollama(config: &ProviderConfig) -> bool {
     config.id == "ollama" && stays_local(config)
 }
 
@@ -2052,6 +2044,7 @@ impl Daemon {
                 chat: ChatSession::new(),
                 turn: 0,
                 turn_from_agent: false,
+                turn_no_context: false,
                 cancel: None,
                 request: None,
                 follow_up_task: None,
@@ -4451,6 +4444,7 @@ impl Daemon {
         }
         self.interrupt(g);
         g.turn_from_agent = agent;
+        g.turn_no_context = no_context;
         if g.conversation_response.is_none() {
             g.conversation_response = Some((
                 g.settings.response_length,
@@ -4509,7 +4503,13 @@ impl Daemon {
         let (cite, notes, transcript) = if no_context && quoted.is_none() {
             (Vec::new(), String::new(), Self::plain_transcript(g))
         } else {
-            self.cite_window(g, quoted)
+            let (mut cite, mut notes, transcript) = self.cite_window(g, quoted);
+            if no_context {
+                // A quoted line is sent; the generated notes are context.
+                cite.retain(|(label, _)| !label.starts_with('N'));
+                notes.clear();
+            }
+            (cite, notes, transcript)
         };
         let cite_max = cite
             .iter()
@@ -4627,12 +4627,8 @@ impl Daemon {
                     g.effective = (config.id.clone(), config.model.clone());
                     g.loading = loopback_ollama(config);
                 }
-                let client = if loopback_ollama(config) {
-                    recap::meeting_loading_client()
-                } else {
-                    recap::meeting_client(local_notes_provider(config))
-                };
-                engine::stream_chat_bounded(client, config, history, context, cancel, |delta| {
+                let client = engine::client_for(config);
+                engine::stream_chat_bounded(&client, config, history, context, cancel, |delta| {
                     let checkpoint = last.lock().elapsed() >= Duration::from_millis(150);
                     if checkpoint {
                         *last.lock() = Instant::now();
@@ -4777,10 +4773,16 @@ impl Daemon {
         )));
         let context = TurnContext {
             system: Some({
-                let (_, notes, _) = self.cite_window(g, None);
+                // What the question left out stays out here too.
+                let no_context = g.turn_no_context;
+                let notes = if no_context {
+                    String::new()
+                } else {
+                    self.cite_window(g, None).1
+                };
                 self.system_prompt(
                     g,
-                    false,
+                    no_context,
                     false,
                     &notes,
                     &Self::plain_transcript(g),
@@ -8064,8 +8066,8 @@ impl Daemon {
                 mic.stop();
             }
             // Local-only may have been switched on since dictation started.
-            if self.local_now(&g) && !local_speech(&dictation.speech.id) {
-                return Err("Your speech provider is unavailable.".into());
+            if self.local_now(&g) && speech_leaves(&dictation.speech) {
+                return Err(DICTATION_LEAVES.into());
             }
             (dictation.samples, dictation.speech)
         };
@@ -8920,7 +8922,7 @@ impl Daemon {
         context: &TurnContext,
     ) -> Result<String, String> {
         let (cancel, rx) = tokio::sync::watch::channel(false);
-        let client = engine::http_client();
+        let client = engine::client_for(config);
         let call = engine::stream_chat(&client, config, history, context, Arc::new(rx), |_| {});
         tokio::pin!(call);
         tokio::select! {
@@ -9587,7 +9589,7 @@ impl Daemon {
                     let mut config = config;
                     config.custom.as_mut().unwrap().streaming = false;
                     engine::stream_chat(
-                        &engine::http_client(),
+                        &engine::client_for(&config),
                         &config,
                         &[Message::user("Reply briefly.")],
                         &TurnContext::default(),
@@ -10118,7 +10120,7 @@ impl Daemon {
         let reply = tokio::time::timeout(
             Duration::from_secs(120),
             engine::stream_chat(
-                &engine::http_client(),
+                &engine::client_for(&config),
                 &config,
                 &[Message::user(prompt)],
                 &context,
@@ -13255,7 +13257,7 @@ mod command_tests {
                 std::thread::sleep(delay);
                 let _ = write!(
                     socket,
-                    "HTTP/1.1 200 Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 if String::from_utf8_lossy(&request).contains(marker) {
@@ -13472,6 +13474,124 @@ mod command_tests {
         let g = d.inner.lock();
         let saved = meetings::get(g.db.connection(), &meeting).unwrap().unwrap();
         assert_eq!(saved.title, "Ceramic Kiln Schedule");
+    }
+
+    /// Ollama on this machine that needs 31 s before its first answer, as a cold model does, with a
+    /// remote provider next in the chain. Returns both request counts.
+    async fn slow_local_model(d: &Arc<Daemon>) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (tell, told) = tokio::sync::oneshot::channel();
+        // Its own thread and runtime: a sleep in the test's runtime would also stop the timeouts.
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let cold = AtomicBool::new(true);
+                let server = fallback_server(200, "Ceramic Kiln Schedule", true, move || {
+                    if cold.swap(false, Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_secs(31));
+                    }
+                });
+                let _ = tell.send(server.await);
+                std::future::pending::<()>().await;
+            });
+        });
+        let (slow, first) = told.await.unwrap();
+        let (fast, second) = fallback_server(200, "Remote reply", true, || {}).await;
+        let mut local = credentials::Credential::chat("ollama", "");
+        local.base_url = slow;
+        credentials::save(&d.vault, &local).unwrap();
+        let mut cloud = credentials::Credential::chat("ollama-cloud", "invented-key");
+        cloud.base_url = fast;
+        credentials::save(&d.vault, &cloud).unwrap();
+        let mut g = d.inner.lock();
+        g.settings.chat_provider = "ollama".into();
+        g.settings.chat_model = "tiny".into();
+        let chain = d.chain(&g.settings, false, false);
+        assert!(loopback_ollama(&chain[0]), "{:?}", chain[0].id);
+        assert_eq!(chain[1].id, "ollama-cloud");
+        (first, second)
+    }
+
+    /// Finish a meeting against [`slow_local_model`] and return its title and recap.
+    async fn finish_on_slow_model(kind: NotesJobKind) -> (String, String) {
+        let d = daemon();
+        let meeting = ask_meeting(
+            &d,
+            "Workshop",
+            "2026-01-01 10:00:00",
+            "",
+            &["The kiln is ready.", "Load the dishes.", "Close the kiln."],
+            None,
+        );
+        let (first, second) = slow_local_model(&d).await;
+        let job = d
+            .register_notes(&mut d.inner.lock(), &meeting, kind)
+            .unwrap();
+        assert!(d.write_meeting_artifacts(job, false, false, "en").await);
+        assert_eq!(second.load(Ordering::Relaxed), 0, "text left the machine");
+        assert!(first.load(Ordering::Relaxed) >= 1);
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        (
+            meetings::get(c, &meeting).unwrap().unwrap().title,
+            meetings::recap(c, &meeting).unwrap().unwrap().content,
+        )
+    }
+
+    #[test]
+    fn chain_limit_adds_loading_time_only_for_local_ollama() {
+        let base = Duration::from_secs(20);
+        let config = |id: &str, model: &str| ProviderConfig::new(id, "", model);
+        let cloud = config("ollama-cloud", "tiny");
+        for (primary, fallbacks, extra) in [
+            (config("ollama", "tiny"), vec![], 300),
+            (cloud.clone(), vec![config("ollama", "tiny")], 300),
+            (cloud.clone(), vec![], 0),
+            (config("ollama", "tiny:cloud"), vec![cloud], 0),
+        ] {
+            assert_eq!(
+                recap::chain_limit(base, (&primary, &fallbacks)),
+                base + Duration::from_secs(extra),
+                "{} {}",
+                primary.id,
+                primary.model
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_local_model_still_writes_the_title() {
+        let (title, _) = finish_on_slow_model(NotesJobKind::Finalize).await;
+        assert_eq!(title, "Ceramic Kiln Schedule");
+    }
+
+    #[tokio::test]
+    async fn slow_local_model_still_writes_the_rolling_notes() {
+        let d = daemon();
+        let meeting = fallback_rolling_meeting(&d);
+        let (first, second) = slow_local_model(&d).await;
+        d.spawn_chunk(meeting.clone());
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while d.inner.lock().rolling.contains_key(&meeting) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(second.load(Ordering::Relaxed), 0, "text left the machine");
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        let g = d.inner.lock();
+        let chunks = meetings::chunks(g.db.connection(), &meeting).unwrap();
+        assert_eq!(chunks[0].body, "Ceramic Kiln Schedule");
+    }
+
+    #[tokio::test]
+    async fn slow_local_model_still_writes_the_recap() {
+        // Regenerating skips the title, so the recap request is the one that waits.
+        let (_, recap) = finish_on_slow_model(NotesJobKind::Regenerate).await;
+        assert!(recap.contains("Ceramic Kiln Schedule"), "{recap}");
     }
 
     #[tokio::test]
@@ -14378,6 +14498,95 @@ mod command_tests {
         }
     }
 
+    /// The request holding `marker` after the given turns, in a meeting with a profile, a profile
+    /// document and notes. Each turn is (text, no_context, quote the transcript line).
+    async fn sent_with_private_context(
+        marker: &'static str,
+        turns: &[(&str, bool, bool)],
+    ) -> String {
+        let d = daemon();
+        let request = image_test_provider(&d, marker).await;
+        let line = {
+            let mut g = d.inner.lock();
+            let c = g.db.connection();
+            let profile = profiles::Profile {
+                id: "p1".into(),
+                name: "Workshop".into(),
+                personal_context: "PRIVATE-ROLE".into(),
+                meeting_context: "PRIVATE-BRIEF".into(),
+            };
+            profiles::save(c, &profile).unwrap();
+            profiles::select(c, Some("p1")).unwrap();
+            profiles::add_document(c, "p1", "plan.txt", "PRIVATE-DOCUMENT").unwrap();
+            let meeting = meetings::start(c, "Open", "", "en", None, MeetingMode::General).unwrap();
+            let line =
+                meetings::add_line(c, &meeting, "them", None, "SPOKEN-LINE", 0.0, 1.0).unwrap();
+            let chunk = meetings::NoteChunk {
+                id: 0,
+                t0: 0.0,
+                t1: 1.0,
+                last_line: 0,
+                body: "PRIVATE-NOTES".into(),
+                created_at: String::new(),
+                read_at: None,
+            };
+            meetings::add_chunk(c, &meeting, &chunk).unwrap();
+            g.meeting_id = Some(meeting);
+            line
+        };
+        for (i, (text, no_context, quote)) in turns.iter().enumerate() {
+            // Only the last turn asks for follow-ups, so the marker finds that request.
+            d.inner.lock().settings.smart_follow_ups = i + 1 == turns.len();
+            let mut events = d.subscribe();
+            let mut args = json!({"text": text, "no_context": no_context});
+            if *quote {
+                args["line"] = json!(line);
+            }
+            d.handle("chat.send", args, None).await.unwrap();
+            wait_for_event(&mut events, "answer.done").await;
+        }
+        sent_request(request).await
+    }
+
+    const PRIVATE: [&str; 4] = [
+        "PRIVATE-ROLE",
+        "PRIVATE-BRIEF",
+        "PRIVATE-DOCUMENT",
+        "PRIVATE-NOTES",
+    ];
+    const FOLLOW_UPS: &str = "Return exactly three distinct";
+
+    #[tokio::test]
+    async fn no_context_covers_the_follow_ups() {
+        let sent = sent_with_private_context(FOLLOW_UPS, &[("Which kiln?", true, false)]).await;
+        for text in PRIVATE {
+            assert!(!sent.contains(text), "{text} was sent");
+        }
+        let sent = sent_with_private_context(FOLLOW_UPS, &[("Which kiln?", false, false)]).await;
+        for text in PRIVATE {
+            assert!(sent.contains(text), "{text} is missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_context_ends_with_its_turn() {
+        let turns = [("Which kiln?", true, false), ("Which glaze?", false, false)];
+        let sent = sent_with_private_context(FOLLOW_UPS, &turns).await;
+        assert!(PRIVATE.iter().all(|text| sent.contains(text)), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn no_context_with_a_quoted_line_leaves_the_notes_out() {
+        let sent = sent_with_private_context("Explain this", &[("Explain this", true, true)]).await;
+        assert!(
+            sent.contains("[1]") && sent.contains("SPOKEN-LINE"),
+            "{sent}"
+        );
+        for text in PRIVATE {
+            assert!(!sent.contains(text), "{text} was sent");
+        }
+    }
+
     #[tokio::test]
     async fn owner_attached_image_reaches_provider() {
         let d = daemon();
@@ -14530,6 +14739,70 @@ mod command_tests {
         assert_eq!(speech.language, "nb");
     }
 
+    /// Notes, ask across meetings and question generation, once each, at a custom provider at `url`.
+    async fn notes_ask_and_questions_at(url: &str) -> [String; 3] {
+        let d = daemon();
+        let id = local_custom(&d, "openai", &format!("{url}/v1/chat/completions")).await;
+        let (config, candidate) = {
+            let mut g = d.inner.lock();
+            g.settings.chat_provider = id;
+            let c = g.db.connection();
+            let candidate = candidates::create(c, "Workshop Guest").unwrap().id;
+            candidates::add_document(
+                c,
+                &candidate,
+                "cv",
+                "cv.txt",
+                "Fired kilns.",
+                None,
+                "text/plain",
+            )
+            .unwrap();
+            (d.chat_config(&g.settings, false).unwrap(), candidate)
+        };
+        let history = [Message::user("Which kiln?")];
+        // Notes, recaps, titles and follow-ups all go through attempt_chain.
+        let notes = recap::attempt_chain(
+            (&config, &[]),
+            &|_| Ok(None),
+            &history,
+            &TurnContext::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        let asked = Daemon::ask_once(&config, &history, &TurnContext::default())
+            .await
+            .unwrap_err();
+        let questions = d.questions_generate(&candidate).await.unwrap_err();
+        [notes, asked, questions]
+    }
+
+    #[tokio::test]
+    #[ignore = "run by local_notes_and_questions_never_use_the_proxy"]
+    async fn proxy_child() {
+        let server = crate::core::network::test_support::Counter::new(500, "");
+        notes_ask_and_questions_at(&server.url).await;
+        assert_eq!(server.hits(), 3);
+    }
+
+    #[test]
+    fn local_notes_and_questions_never_use_the_proxy() {
+        let child = "daemon::session::command_tests::proxy_child";
+        assert_eq!(crate::core::network::test_support::behind_proxy(child), 0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_does_not_pass_notes_or_questions_on() {
+        use crate::core::network::test_support::Counter;
+        let other = Counter::new(200, "");
+        let first = Counter::new(307, &format!("Location: {}/x\r\n", other.url));
+        for error in notes_ask_and_questions_at(&first.url).await {
+            assert!(error.contains("307"), "{error}");
+        }
+        assert_eq!((first.hits(), other.hits()), (3, 0));
+    }
+
     #[tokio::test]
     async fn dictation_rechecks_local_only_before_sending() {
         let d = daemon();
@@ -14543,9 +14816,68 @@ mod command_tests {
         });
         d.local_only.store(true, Ordering::Relaxed);
         let error = d.dictate_stop().await.unwrap_err();
-        assert_eq!(error, "Your speech provider is unavailable.");
+        assert_eq!(error, DICTATION_LEAVES);
         // Local-only admits Parakeet and refuses cloud ones.
         assert!(local_speech("parakeet-local") && !local_speech("deepgram-stt"));
+    }
+
+    #[tokio::test]
+    async fn on_off_settings_refuse_other_text_and_keep_their_value() {
+        let d = daemon();
+        for (key, stored) in [("export_meetings", "false"), ("voice_commands", "true")] {
+            Settings::set(&d.inner.lock().db, key, stored).unwrap();
+            for bad in ["on", "1", "True", ""] {
+                let sent = json!({"key": key, "value": bad});
+                let error = d.handle("settings.set", sent, None).await.unwrap_err();
+                assert!(error.contains("invalid value"), "{key}={bad}: {error}");
+                let g = d.inner.lock();
+                let now = crate::db::settings::get(g.db.connection(), key).unwrap();
+                assert_eq!(now.as_deref(), Some(stored), "{key}={bad}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dictation_checks_where_the_audio_goes() {
+        let batch = crate::core::network::test_support::Counter::new(500, "");
+        let custom = |url: &str, stream: &str| {
+            let mut config = ProviderConfig::new("custom-speech", "", "parakeet");
+            config.base_url = url.into();
+            config.custom = Some(crate::ai::catalog::custom::CustomProvider {
+                request_format: "raw-wav".into(),
+                streaming: !stream.is_empty(),
+                stream_url: stream.into(),
+                ..Default::default()
+            });
+            config
+        };
+        let openai = |url: &str| {
+            let mut config = ProviderConfig::new("openai-compatible-stt", "", "parakeet");
+            config.base_url = url.into();
+            config
+        };
+        let remote = "https://speech.invalid/v1";
+        for (speech, leaves) in [
+            (openai(remote), true),
+            (custom(remote, ""), true),
+            (custom(&batch.url, "wss://speech.invalid/listen"), true),
+            (openai(&batch.url), false),
+        ] {
+            let (id, before) = (speech.id.clone(), batch.hits());
+            let d = daemon();
+            d.inner.lock().dictation = Some(Dictation {
+                id: 1,
+                microphone: None,
+                samples: vec![0.1; 16_000],
+                started: Instant::now(),
+                meeting: false,
+                speech,
+            });
+            d.local_only.store(true, Ordering::Relaxed);
+            let error = d.dictate_stop().await.unwrap_err();
+            assert_eq!(error == DICTATION_LEAVES, leaves, "{id}: {error}");
+            assert_eq!(batch.hits() - before, usize::from(!leaves), "{id}");
+        }
     }
 
     #[test]
@@ -15107,7 +15439,7 @@ mod command_tests {
         c.base_url = url;
         c.custom.as_mut().unwrap().streaming = false;
         engine::stream_chat(
-            &engine::http_client(),
+            &engine::client_for(&c.to_config()),
             &c.to_config(),
             &[Message::user("hi")],
             &TurnContext::default(),

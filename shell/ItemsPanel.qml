@@ -91,7 +91,7 @@ Rectangle {
                 width: parent.width
                 spacing: Style.space(4)
                 UiText { width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.lastTime ? String(root.lastTime.title || "") + " · " + String(root.lastTime.started_at || "") : ""; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption; font.bold: true }
-                UiText { width: parent.width; textFormat: Text.MarkdownText; wrapMode: Text.Wrap; text: root.lastTime ? String(root.lastTime.recap || "") : ""; color: Commons.Color.popups.text; font.pixelSize: root.theme.body; lineHeight: root.theme.leading }
+                UiText { width: parent.width; textFormat: Text.MarkdownText; wrapMode: Text.Wrap; text: root.lastTime ? root.daemon.safeMarkdown(root.lastTime.recap || "") : ""; color: Commons.Color.popups.text; font.pixelSize: root.theme.body; lineHeight: root.theme.leading }
                 Repeater {
                     model: root.lastTime ? (root.lastTime.items || []) : []
                     UiText { required property var modelData; width: icol.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "- " + modelData.text; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.body }

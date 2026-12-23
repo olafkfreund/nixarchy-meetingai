@@ -187,7 +187,7 @@ async fn anthropic_preset_keeps_only_visible_text_and_sends_its_wire_details() {
             research: None,
         };
         let answer = stream_chat(
-            &http_client(),
+            &http_client("http://127.0.0.1"),
             &config,
             &question_turn("When do we ship?"),
             &context,
@@ -230,7 +230,7 @@ async fn custom_chat_provider_follows_its_method_header_and_reply_path() {
     });
 
     let answer = stream_chat(
-        &http_client(),
+        &http_client("http://127.0.0.1"),
         &config,
         &question_turn("Is staging ready?"),
         &TurnContext::default(),
@@ -498,7 +498,7 @@ async fn spoken_question_becomes_a_streamed_answer_in_a_finished_meeting() {
         research: None,
     };
     let answer = stream_chat(
-        &http_client(),
+        &http_client("http://127.0.0.1"),
         &config,
         &history,
         &context,
@@ -550,7 +550,7 @@ async fn provider_failures_reach_the_caller() {
         let (host, _seen) = serve(status, "text/event-stream", body).await;
         let (_keep, cancel) = watch::channel(false);
         let error = stream_chat(
-            &http_client(),
+            &http_client("http://127.0.0.1"),
             &ollama(&host, "k", "tiny"),
             &question_turn("status please"),
             &TurnContext::default(),
@@ -573,7 +573,7 @@ async fn cancelling_a_silent_provider_returns_at_once() {
         tokio::time::sleep(Duration::from_millis(80)).await;
         let _ = stop.send(true);
     });
-    let client = http_client();
+    let client = http_client("http://127.0.0.1");
     let context = TurnContext::default();
     let outcome = timeout(
         Duration::from_millis(800),
@@ -620,7 +620,7 @@ async fn deltas_are_delivered_while_the_provider_is_still_talking() {
 
     let mut deltas: Vec<String> = Vec::new();
     let answer = stream_chat(
-        &http_client(),
+        &http_client("http://127.0.0.1"),
         &config,
         &question_turn("print a snippet"),
         &TurnContext::default(),
@@ -649,7 +649,7 @@ async fn a_live_model_id_is_sent_untouched() {
     let (host, seen) = serve(200, "text/event-stream", reply).await;
     let model = "acme/zeta-7b:q4";
     stream_chat(
-        &http_client(),
+        &http_client("http://127.0.0.1"),
         &ollama(&host, "k", model),
         &question_turn("ping"),
         &TurnContext::default(),

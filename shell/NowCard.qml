@@ -108,7 +108,7 @@ Rectangle {
                 width: parent.width - Style.space(10)   // room for the scroll bar
                 textFormat: Text.MarkdownText
                 wrapMode: Text.Wrap
-                text: root.themedLinks(root.daemon.stripCites(root.daemon.now.body, root.daemon.now.citeMax || 0, root.daemon.now.citeNotes || 0))
+                text: root.themedLinks(root.daemon.safeMarkdown(root.daemon.stripCites(root.daemon.now.body, root.daemon.now.citeMax || 0, root.daemon.now.citeNotes || 0)))
                 color: Commons.Color.popups.text
                 linkColor: Commons.Color.accent
                 font.pixelSize: root.theme.nowBody

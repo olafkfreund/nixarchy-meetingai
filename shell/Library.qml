@@ -857,7 +857,7 @@ Item {
                         visible: !root.asking && root.askCard !== null && String(root.askCard.answer || "") !== ""
                         width: parent.width
                         textFormat: Text.MarkdownText; wrapMode: Text.Wrap
-                        text: root.askCard ? String(root.askCard.answer || "") : ""
+                        text: root.askCard ? root.client.safeMarkdown(root.askCard.answer || "") : ""
                         color: Commons.Color.popups.text; font.pixelSize: root.theme.body
                         onLinkActivated: function(link) { Qt.openUrlExternally(link); }
                     }
@@ -1474,7 +1474,7 @@ Item {
                             width: parent.width
                             textFormat: Text.MarkdownText
                             wrapMode: Text.Wrap
-                            text: root.capHeadings(root.notes)
+                            text: root.client.safeMarkdown(root.capHeadings(root.notes))
                             color: Commons.Color.popups.text
                             font.pixelSize: root.theme.body
                         }
