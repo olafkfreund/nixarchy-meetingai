@@ -538,6 +538,31 @@ pub fn delete(c: &Connection, meeting_id: &str) -> Result<()> {
 pub fn list(c: &Connection, limit: usize) -> Result<Vec<MeetingRecord>> {
     search(c, "", limit)
 }
+/// Meetings whose title contains `query` (all when empty), without local-only interviews.
+pub fn list_for_agents(c: &Connection, query: &str, limit: usize) -> Result<Vec<MeetingRecord>> {
+    let mut s = c.prepare(
+        "SELECT m.id,m.title,m.context,m.language,m.started_at,m.ended_at,m.duration_seconds,
+           (SELECT count(*) FROM meeting_lines l WHERE l.meeting_id=m.id),m.capture_interrupted
+         FROM meetings m
+         WHERE NOT EXISTS(SELECT 1 FROM candidates x WHERE x.meeting_id=m.id AND x.local_only=1)
+           AND (?1='' OR instr(lower(m.title),lower(?1))>0)
+         ORDER BY m.started_at DESC,m.rowid DESC LIMIT ?2",
+    )?;
+    Ok(s.query_map(params![query, limit as i64], |r| {
+        Ok(MeetingRecord {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            context: r.get(2)?,
+            language: chosen_language(&r.get::<_, String>(3)?).map(str::to_owned),
+            started_at: r.get(4)?,
+            ended_at: r.get(5)?,
+            duration_seconds: r.get(6)?,
+            line_count: r.get(7)?,
+            capture_interrupted: r.get(8)?,
+        })
+    })?
+    .collect::<std::result::Result<_, _>>()?)
+}
 pub fn get(c: &Connection, id: &str) -> Result<Option<MeetingRecord>> {
     Ok(c.query_row(
         "SELECT m.id,m.title,m.context,m.language,m.started_at,m.ended_at,m.duration_seconds,

@@ -663,8 +663,12 @@ impl Server {
         annotations(read_only_hint = true)
     )]
     async fn meetings_list(&self, Parameters(a): Parameters<ListArgs>) -> CallToolResult {
-        done(request("session.list", json!({})).await.map(|all| {
-            let query = crate::db::lower(&a.query.unwrap_or_default());
+        let query = a.query.unwrap_or_default().trim().to_owned();
+        let limit = a.limit.unwrap_or(20).clamp(1, 100);
+        let args = json!({"query": query, "limit": limit});
+        done(request("session.list", args).await.map(|all| {
+            // An older daemon that still runs ignores the fields.
+            let query = crate::db::lower(&query);
             let meetings: Vec<Value> = all
                 .as_array()
                 .into_iter()
@@ -673,7 +677,7 @@ impl Server {
                 .filter(|m| {
                     crate::db::lower(m["title"].as_str().unwrap_or_default()).contains(&query)
                 })
-                .take(a.limit.unwrap_or(20).clamp(1, 100))
+                .take(limit)
                 .cloned()
                 .collect();
             let text = meetings

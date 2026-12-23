@@ -9771,6 +9771,71 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
     );
 }
 
+#[tokio::test]
+async fn agent_meeting_list_searches_all_titles_and_counts_no_local_only_interview() {
+    let d = daemon();
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let add = |title: &str, started: &str| {
+            let id = meetings::start(c, title, "", "en", None, Default::default()).unwrap();
+            c.execute(
+                "UPDATE meetings SET started_at=?2 WHERE id=?1",
+                [id.as_str(), started],
+            )
+            .unwrap();
+            id
+        };
+        add("Økonomi review", "2020-01-01 00:00:00");
+        for i in 0..45 {
+            add("Weekly", &format!("2026-01-01 10:{i:02}:00"));
+        }
+        let hidden = add("Økonomi interview", "2026-02-01 10:00:00");
+        let cand = candidates::create(c, "Avery Example").unwrap();
+        candidates::link_meeting(c, &cand.id, &hidden).unwrap();
+        candidates::set_local_only(c, &cand.id, true).unwrap();
+        let unlinked = candidates::create(c, "Blake Example").unwrap();
+        candidates::set_local_only(c, &unlinked.id, true).unwrap();
+        conversations::create(c, "Chat", 1).unwrap();
+    }
+    let titles = |list: &Value, kind: &str| -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == kind)
+            .map(|v| v["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let own = d.handle("session.list", json!({}), None).await.unwrap();
+    let own = titles(&own, "meeting");
+    assert_eq!((own.len(), own[0].as_str()), (40, "Økonomi interview"));
+    let mut seen = Vec::new();
+    for origin in ["mcp", "agent"] {
+        let mut lists = Vec::new();
+        for args in [
+            json!({"query": " økonomi ", "limit": 1}),
+            json!({"limit": 100}),
+            json!({}),
+        ] {
+            lists.push(d.handle("session.list", args, Some(origin)).await.unwrap());
+        }
+        for list in &lists {
+            assert_eq!(titles(list, "chat"), ["Chat"]);
+            assert!(!titles(list, "meeting").contains(&"Økonomi interview".to_owned()));
+        }
+        let counts: Vec<_> = lists.iter().map(|l| titles(l, "meeting").len()).collect();
+        seen.push((origin, titles(&lists[0], "meeting").pop(), counts));
+    }
+    let found = Some("Økonomi review".to_owned());
+    assert_eq!(
+        seen,
+        [
+            ("mcp", found.clone(), vec![1, 46, 40]),
+            ("agent", found, vec![1, 46, 40]),
+        ]
+    );
+}
+
 fn call_reading(schema: u64, call: &str, since: f64, by: &str) -> CallReading {
     CallReading {
         present: true,
