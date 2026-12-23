@@ -256,6 +256,7 @@ profiles = [
 next_doc = [3]
 DEFAULT_PROMPTS = {"answer": "default answer prompt", "live_answer": "default live answer prompt", "follow_up": "default follow-up prompt", "recap": "default recap prompt"}
 prompts = {}
+PROMPT_DELAYS = []  # test.prompt_delay (#207): ms to wait before each next prompts.get answers; -1 refuses it
 PRESETS = [
     {"preset": "openai", "name": "OpenAI", "kind": "chat", "endpoint": "https://api.openai.com/v1/chat/completions", "model": "gpt-4.1-mini", "needs_key": True, "local": False},
     {"preset": "anthropic", "name": "Anthropic", "kind": "chat", "endpoint": "https://api.anthropic.com/v1/messages", "model": "claude-sonnet-5-5", "needs_key": True, "local": False},
@@ -396,12 +397,14 @@ def profiles_cmd(cmd, a):
         return True, profiles
     if cmd == "prompts.get":
         return True, {"text": prompts.get((a.get("mode"), a.get("kind")), DEFAULT_PROMPTS.get(a.get("kind"), ""))}
-    if cmd == "prompts.set":
+    if cmd == "prompts.set" and "[refuse]" not in a.get("text", ""):
         prompts[(a.get("mode"), a.get("kind"))] = a.get("text", "")
         return True, {}
     if cmd == "prompts.reset":
         prompts.pop((a.get("mode"), a.get("kind")), None)
         return True, {}
+    if cmd in ("prompts.set", "profiles.save") and "[refuse]" in json.dumps(a):   # #207: the test asks for a failed save
+        return False, "could not save"
     p = profile(a.get("name"))
     if cmd == "profiles.save":
         if p is None:
@@ -417,6 +420,8 @@ def profiles_cmd(cmd, a):
         for q in profiles:
             q["selected"] = q is p
     elif cmd == "profiles.rename":
+        if profile(a["new_name"]) is not None:
+            return False, "a profile with that name already exists"
         p["name"] = a["new_name"]
     elif cmd == "profiles.delete":
         profiles.remove(p)
@@ -1306,6 +1311,16 @@ class Handler(socketserver.StreamRequestHandler):
                         {"label": "Sam", "speaker_key": "0", "seconds": 140.0, "turns": 5},
                     ]
                 self.send({"id": req["id"], "ok": True, "data": stats})
+                continue
+            if cmd == "test.prompt_delay":
+                PROMPT_DELAYS[:] = req["args"]["ms"]
+                self.send({"id": req["id"], "ok": True, "data": {}})
+                continue
+            if cmd == "prompts.get" and PROMPT_DELAYS:
+                ms = PROMPT_DELAYS.pop(0)
+                ok, data = (False, "could not read") if ms < 0 else profiles_cmd(cmd, req.get("args", {}))
+                reply = {"id": req["id"], "ok": ok, **({"data": data} if ok else {"error": data})}
+                threading.Timer(max(ms, 0) / 1000, self.send, [reply]).start()
                 continue
             if cmd.startswith(("profiles.", "prompts.")):
                 if cmd in ("profiles.folder", "profiles.set_watch_rules"):

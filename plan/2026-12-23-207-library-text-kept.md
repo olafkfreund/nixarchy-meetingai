@@ -148,7 +148,17 @@ Revert the merge commit and switch. Nothing stored changes.
 
 ## Deviations
 
-None yet.
+- Step 1: a profile that is open only because it is the selected one is pinned as soon as its
+  text is edited. Otherwise restoring a chat, which selects another profile, replaced the text.
+- Step 1: a rename also changes the name in the local profile list, or the editor would fall
+  back to another profile until the new list arrives.
+- Step 1: the two context settings are sent only if the saved profile is still shown and
+  selected when the answer arrives.
+- Step 2: a prompt that cannot be loaded shows its error on the Prompts tab. Reset does not
+  touch another prompt that was opened before its answer.
+- Steps 1 and 2: each new request clears the previous error, as elsewhere in the Library.
+- Step 3: the `language_unsupported: ` prefix is removed too, as "Take notes" from a call does.
+- README.md did not need a change.
 
 ## Evidence
 
