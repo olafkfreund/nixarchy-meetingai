@@ -277,8 +277,48 @@ everything. Questions that were replaced meanwhile do not come back.
 
 ## Deviations
 
-None yet.
+- The branch holds #208 and #209 before they are on `main`, so that all are tested together.
+- Steps 2 and 3, and steps 4 and 5, are one commit each, because each pair was built in one worktree.
+- Step 1: the agent cases are separate tests, so that each showed its own failure. An agent's `filed`
+  link goes through the guard too (b9d356f); a check agent found that it did not. A link that hides
+  the words with percent signs still passes. A link with a part like `3/10` is refused in an
+  interview.
+- Step 2: one more test, for the case that must keep working.
+- Step 5: the text about the lookup tools now comes after the text of the interview guard in the
+  prompt, where it came before it. The wording is the same.
+- An agent can still switch Interviewer mode off through the settings during a recording. That was so
+  before, the plan did not cover it, and it is now #218.
 
 ## Evidence
 
+- 1: 0cdc2f1, b9d356f
+- 1 red: `cargo test --lib, answers_guarded as the old guarded` → 0 passed, 7 failed; "A strong candidate: hire [M1]." was given as an answer
+- 1 red: `cargo test --lib agent_writes_pass_the_guard_in_interviewer, link not checked` → the item was stored with the link https://example.test/strong-candidate
+- 2: bb2abf3
+- 2 red: `cargo test --lib, old behaviour` → 1 passed, 4 failed; left: [] right: ["Old question?"]
+- 3: bb2abf3
+- 3 red: `cargo test --lib imports_png, old behaviour` → left (1920, 640), right (3, 1)
+- 4: 9b17a04
+- 4 red: `cargo test --lib an_automatic_question_never, old behaviour` → left Ok(Some(2)), right Ok(None)
+- 5: 9b17a04
+- 5 red: `cargo test --lib only_claude_code_is_told, old behaviour` → (request, preview): left (true, true), right (false, false)
+- 6: `the full suite (all workspace tests, doc tests, clippy, fmt)` → on b9d356f: library 1105 passed, 0 failed, 6 ignored; every other part exit 0
+- O1: `cargo test --lib, ask and chat tests of step 1` → passed
+- O2: `cargo test --lib agent_writes_pass_the_guard an_agents_speaker_name` → passed
+- O3: `cargo test --lib, tests of step 2` → 5 passed
+- O4: `cargo test --lib an_automatic_question_never` → passed
+- O5: `cargo test --lib only_claude_code` → 2 passed
+- O6: `cargo test --lib imports_png` → passed
+
+Not proven here: a real model, the preview with the real Claude Code (after the merge), and the real
+moment in which an automatic question meets a running answer (the test calls `begin_send` itself).
+
 ## Review triage
+
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- Check agent, group A: 2 findings: the link of a filed item, fixed (b9d356f); the mode setting, #218
+- Check agents, groups B and C: 0 findings
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 no test shows that the real Claude Code request gets the text about the lookup tools; the preview takes another path => rejected: a test would need a false `claude` on the PATH of the whole test process, which disturbs the tests beside it; the PR asks for one real question after the merge
+- claude-diff r1 F2 with only the chat of an interview reopened, an answer that quotes the candidate can be withheld => rejected: it fails on the safe side, and chats linked to a candidate already did so
+- claude-diff r1 F3 the deviations are not committed with the code => rejected: they are in one commit at the end, before the PR
