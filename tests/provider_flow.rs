@@ -742,6 +742,7 @@ async fn a_reply_cut_off_at_the_length_limit_is_an_error_after_its_text() {
         // A connection that breaks after the reason is still a cut-off answer.
         let broken = "text/event-stream\r\nContent-Length: 100000";
         let half = sse(&events[..2]) + "data: {\"usa";
+        let malformed = format!("{half}\n\n");
         for (case, streaming, content_type, reply, text) in [
             ("whole", false, json_type, whole, "Ship on"),
             ("whole without text", false, json_type, empty, ""),
@@ -750,6 +751,7 @@ async fn a_reply_cut_off_at_the_length_limit_is_an_error_after_its_text() {
             ("broken", true, broken, sse(&events[..2]), "Ship on"),
             ("broken event", true, broken, half.clone(), "Ship on"),
             ("closed in an event", true, sse_type, half, "Ship on"),
+            ("malformed event", true, sse_type, malformed, "Ship on"),
         ] {
             let (outcome, shown) = preset_turn(wire, streaming, content_type, reply).await;
             assert!(

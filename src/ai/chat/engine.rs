@@ -345,7 +345,9 @@ impl StreamReader<'_> {
                 }
                 match self
                     .consume(line, &mut answer, &mut on_text, cancel_rx)
-                    .await?
+                    .await
+                    // After the length reason, any end is a cut-off answer.
+                    .map_err(|error| if cut { ChatError::CutOff } else { error })?
                 {
                     Flow::More => {}
                     Flow::CutOff => cut = true,
@@ -365,21 +367,16 @@ impl StreamReader<'_> {
 
         let leftover = trim_eol(&buffer);
         if !leftover.is_empty() {
-            let last = self
+            match self
                 .consume(leftover, &mut answer, &mut on_text, cancel_rx)
-                .await;
-            match last {
-                // Half an event after the reason: still a cut-off answer.
-                Err(_) if cut => return Err(ChatError::CutOff),
-                last => match last? {
-                    Flow::More => {}
-                    Flow::CutOff => cut = true,
-                    Flow::Finished if cut => return Err(ChatError::CutOff),
-                    Flow::Finished => {
-                        return non_blank(answer, "stream completed without an answer");
-                    }
-                    Flow::Cancelled => return Ok(answer),
-                },
+                .await
+                .map_err(|error| if cut { ChatError::CutOff } else { error })?
+            {
+                Flow::More => {}
+                Flow::CutOff => cut = true,
+                Flow::Finished if cut => return Err(ChatError::CutOff),
+                Flow::Finished => return non_blank(answer, "stream completed without an answer"),
+                Flow::Cancelled => return Ok(answer),
             }
         }
 
