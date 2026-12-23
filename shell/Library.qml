@@ -95,6 +95,7 @@ Item {
     property var exportAfterPick: null
     property string modelsText: ""
     property string modelsFor: ""   // the provider the Models button asked about; a reply for another one is stale
+    property int statusRequest: 0    // only the latest providers.status counts: a slow one can finish last
     property var status: ({})        // providers.status rows by id: ready / not installed / not logged in / no key, with the login command
     readonly property var stateLabels: ({ ready: "ready", not_installed: "not installed", not_logged_in: "not logged in", no_key: "no key" })
     property var presets: []        // presets.list rows
@@ -659,7 +660,8 @@ Item {
         root.reload();
         root.client.send("providers.list", {}, function(r) { if (r.ok) root.providers = r.data || []; });
         if (root.tab === "providers") {
-            root.client.send("providers.status", {}, function(r) { if (r.ok) { var m = {}; (r.data || []).forEach(function(row) { m[row.id] = row; }); root.status = m; } });
+            var request = ++root.statusRequest;
+            root.client.send("providers.status", {}, function(r) { if (r.ok && root.statusRequest === request) { var m = {}; (r.data || []).forEach(function(row) { m[row.id] = row; }); root.status = m; } });
             root.client.send("presets.list", {}, function(r) { if (r.ok) root.presets = r.data || []; });
         }
         if (root.tab === "settings") root.client.refreshVoice();

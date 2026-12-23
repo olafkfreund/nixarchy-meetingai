@@ -62,6 +62,7 @@ locked = "--locked" in sys.argv       # settings fixed by Nix: chat_provider, me
 voice_mode = "--voice" in sys.argv     # transcript.get room row, transcript.relabel, direct room final, and voice.* commands
 grounded = "--grounded" in sys.argv   # citations, search, old-window jump, rename, and stale suggestion
 NEXT_TURN = threading.Event()
+STATUS_RACE = []   # test.status_race (#199): the next providers.status answers late, with an older state
 bar = "--bar" in sys.argv             # the bar widget and the key commands (#126)
 BAR_FAIL = [False]
 lines_mode = "--lines" in sys.argv    # line actions (correct, bookmark, ask), meeting view, regenerate, and saved sources
@@ -1140,6 +1141,16 @@ class Handler(socketserver.StreamRequestHandler):
             data = state if cmd == "state.get" else settings if cmd == "settings.get" else DATA.get(cmd, {})
             if slow and cmd == "settings.get":
                 threading.Timer(2.5, self.send, args=({"id": req["id"], "ok": True, "data": settings},)).start()
+                continue
+            if lines_mode and cmd == "test.status_race":
+                STATUS_RACE[:] = ["older"]
+            if lines_mode and cmd == "providers.status":
+                late = bool(STATUS_RACE)
+                row = {"id": "race", "name": "Race", "state": STATUS_RACE.pop() if late else "newer", "login": ""}
+                threading.Timer(0.4 if late else 0, self.send, args=({"id": req["id"], "ok": True, "data": [row]},)).start()
+                continue
+            if lines_mode and cmd == "chat.send" and req["args"].get("text") == "cancel me":   # another client cancelled it
+                self.send({"id": req["id"], "ok": True, "data": {"turn": None, "cancelled": True}})
                 continue
             if cmd == "models.list":   # the reply carries the provider it answers, so a client can drop a stale one
                 p = req.get("args", {}).get("provider")

@@ -1,6 +1,12 @@
 //! Unix socket server: many clients, one broadcast of events.
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{
+    future::{Future, poll_fn},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::Arc,
+    task::Poll,
+};
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -36,7 +42,7 @@ pub async fn serve(path: &Path, daemon: Arc<Daemon>) -> std::io::Result<()> {
     result
 }
 
-async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
+pub(super) async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
     let (read, mut write) = stream.into_split();
     let (out, mut lines) = mpsc::channel::<String>(256);
     let writer = tokio::spawn(async move {
@@ -87,30 +93,39 @@ async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
                 continue;
             }
         };
-        // Slow requests run concurrently; other commands stay in order on this connection.
+        // Every command starts in order on this connection. A slow one runs up to its first wait
+        // here, so what it reads first is in order too, and waits in its own task.
         let provider = (request.cmd == "models.list")
             .then(|| request.args.get("provider").cloned())
             .flatten();
         // Counted from here, so a start that follows on this connection knows of it.
         let calendar = (request.cmd == "calendar.refresh").then(|| daemon.calendar_running());
         let auto_epoch = (request.cmd == "autoshots.start").then(|| daemon.auto_start_received());
-        if matches!(
+        let slow = matches!(
             request.cmd.as_str(),
             "chat.send"
+                | "chat.catch_up"
+                | "chat.ask_recent"
+                | "recipes.run"
                 | "autoshots.start"
                 | "calendar.refresh"
+                | "screenshot.capture"
                 | "screenshots.delete"
+                | "series.suggest"
+                | "series.accept"
+                | "gmail.draft"
                 | "voice.enroll"
                 | "questions.generate"
+                | "providers.status"
                 | "providers.test"
                 | "dictate.stop"
                 | "models.list"
                 | "notes.regenerate"
                 | "meetings.ask"
-        ) {
-            let daemon = daemon.clone();
-            let out = out.clone();
-            tokio::spawn(async move {
+        );
+        let mut run = Box::pin({
+            let (daemon, out) = (daemon.clone(), out.clone());
+            async move {
                 let result = if let Some(epoch) = auto_epoch {
                     daemon.auto_start_at(epoch, request.origin.as_deref()).await
                 } else {
@@ -122,14 +137,15 @@ async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
                 let _ = out
                     .send(protocol::reply_for(&request.id, result, provider))
                     .await;
-            });
-        } else {
-            let result = daemon
-                .handle(&request.cmd, request.args, request.origin.as_deref())
-                .await;
-            let _ = out
-                .send(protocol::reply_for(&request.id, result, provider))
-                .await;
+            }
+        });
+        if !slow {
+            run.await;
+        } else if poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx)))
+            .await
+            .is_pending()
+        {
+            tokio::spawn(run);
         }
     }
     forward.abort();

@@ -331,6 +331,35 @@ impl Drop for CheckGuard {
     }
 }
 
+/// A `screenshot.capture` that is running, usually an open region picker.
+struct Picking {
+    /// Cleared by Clear and a session change: the result is dropped.
+    wanted: bool,
+    region: bool,
+    pause_gen: u64,
+    /// What came of it, for the requests that share it. Also tells one picker from the next.
+    done: Captured,
+}
+
+type Captured = tokio::sync::watch::Receiver<Option<Result<bool, String>>>;
+
+/// Dropping it (even on a panic) ends the wait for the picker.
+struct PickerGuard(Arc<Daemon>, Captured);
+
+impl Drop for PickerGuard {
+    fn drop(&mut self) {
+        let mut g = self.0.inner.lock();
+        if g.picking
+            .as_ref()
+            .is_some_and(|p| p.done.same_channel(&self.1))
+        {
+            g.picking = None;
+        }
+        drop(g);
+        self.0.picker_changed.notify_waiters();
+    }
+}
+
 /// Longest notes wait for a voice check, so a stuck one cannot stop them.
 const CHECK_WAIT: Duration = Duration::from_secs(10);
 
@@ -363,6 +392,12 @@ const AUTO_PHRASES: [&str; 9] = [
 
 #[cfg(test)]
 type ChatCapture = Box<dyn Fn() -> Result<CapturedImage, String> + Send + Sync>;
+#[cfg(test)]
+type PickerHook = Arc<
+    dyn Fn() -> futures_util::future::BoxFuture<'static, Result<CapturedImage, String>>
+        + Send
+        + Sync,
+>;
 #[cfg(test)]
 type AutoCapture = Box<dyn Fn(&Target) -> Result<(Vec<u8>, Vec<u8>), String> + Send + Sync>;
 #[cfg(test)]
@@ -710,6 +745,7 @@ struct Inner {
     watch: Watch,
     sources: Vec<Attachment>,
     pending_capture: Option<CapturedImage>,
+    picking: Option<Picking>,
     autoshots: Option<AutoShots>,
     // Recording.
     recording: Option<Recording>,
@@ -837,6 +873,10 @@ pub struct Daemon {
     pub shutdown: Notify,
     /// Bumped by Cancel and a session reset: a `chat.send` still preparing (screenshot delay) drops out.
     send_epoch: AtomicU64,
+    /// The picker closed or is no longer wanted, or `send_epoch` changed.
+    picker_changed: Notify,
+    /// The owner's questions start one at a time, in the order they came.
+    question_gate: tokio::sync::Mutex<()>,
     autoshots_epoch: AtomicU64,
     elig_gen: AtomicU64,
     /// Running chat turns whose provider chain can leave the machine: Cloud stays on while any runs.
@@ -855,6 +895,12 @@ pub struct Daemon {
     recognise_hook: Mutex<Option<RecogniseHook>>,
     #[cfg(test)]
     chat_capture: Mutex<Option<ChatCapture>>,
+    /// Tests: stands in for the region picker of `screenshot.capture`.
+    #[cfg(test)]
+    picker: Mutex<Option<PickerHook>>,
+    /// Tests: `providers.status` waits here.
+    #[cfg(test)]
+    status_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
     auto_unlocked: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
     #[cfg(test)]
@@ -1990,6 +2036,8 @@ impl Daemon {
             tx,
             shutdown: Notify::new(),
             send_epoch: AtomicU64::new(0),
+            picker_changed: Notify::new(),
+            question_gate: tokio::sync::Mutex::new(()),
             autoshots_epoch: AtomicU64::new(0),
             elig_gen: AtomicU64::new(0),
             remote_turns: Arc::new(AtomicUsize::new(0)),
@@ -2003,6 +2051,10 @@ impl Daemon {
             recognise_hook: Mutex::new(None),
             #[cfg(test)]
             chat_capture: Mutex::new(None),
+            #[cfg(test)]
+            picker: Mutex::new(None),
+            #[cfg(test)]
+            status_hold: Mutex::new(None),
             #[cfg(test)]
             auto_unlocked: Mutex::new(None),
             #[cfg(test)]
@@ -2055,6 +2107,7 @@ impl Daemon {
                 watch: Watch::default(),
                 sources: Vec::new(),
                 pending_capture: None,
+                picking: None,
                 autoshots: None,
                 recording: None,
                 stopping: None,
@@ -4197,6 +4250,19 @@ impl Daemon {
             .as_ref()
             .map_or_else(|| self.send_epoch.load(Ordering::Relaxed), |(_, e)| *e);
         let cancelled = || Ok(json!({"turn": null, "cancelled": true}));
+        let dropped = || self.send_epoch.load(Ordering::Relaxed) != epoch;
+        // Held until the question has started. An open picker is for the first one in line.
+        let _turn = if agent {
+            None
+        } else {
+            let turn = self.question_gate.lock().await;
+            self.picker_wait(|g| dropped() || !g.picking.as_ref().is_some_and(|p| p.wanted))
+                .await;
+            if dropped() {
+                return cancelled();
+            }
+            Some(turn)
+        };
         let recipe_meeting = args
             .recipe
             .clone()
@@ -4208,9 +4274,12 @@ impl Daemon {
         }
         let mut imported = Vec::new();
         for path in args.attachments {
-            let item = tokio::task::spawn_blocking(move || context::import(Path::new(&path)))
-                .await
-                .map_err(|e| e.to_string())??;
+            let import = tokio::task::spawn_blocking(move || context::import(Path::new(&path)));
+            // A cancelled question must not hold the next one behind a slow file.
+            let item = tokio::select! {
+                item = import => item.map_err(|e| e.to_string())??,
+                () = self.picker_wait(|_| dropped()) => return cancelled(),
+            };
             imported.push(item);
         }
         // A screenshot (waiting, or asked for now) is something to send on its own.
@@ -4231,6 +4300,9 @@ impl Daemon {
         // The screenshot is taken before the lock: grim/slurp can wait on the user.
         let (want_capture, delay, pause_gen) = {
             let mut g = self.inner.lock();
+            if dropped() {
+                return cancelled();
+            }
             if args.screenshot && Self::paused(&g) {
                 return Err("Recording is paused".into());
             }
@@ -4247,8 +4319,14 @@ impl Daemon {
                 g.pause_gen,
             )
         };
+        // This question's own screenshot; a waiting one may belong to a newer session.
+        let mut own = None;
         if want_capture {
-            tokio::time::sleep(Duration::from_secs(u64::from(delay))).await;
+            let delay = Duration::from_secs(u64::from(delay));
+            let _ = tokio::time::timeout(delay, self.picker_wait(|_| dropped())).await;
+            if dropped() {
+                return cancelled();
+            }
             #[cfg(test)]
             let grabbed = self.chat_capture.lock().as_ref().map_or_else(
                 || Err("Test chat capture is not configured.".into()),
@@ -4256,30 +4334,25 @@ impl Daemon {
             );
             #[cfg(not(test))]
             let grabbed = grab_screen(false).await;
-            if self.send_epoch.load(Ordering::Relaxed) != epoch {
+            if dropped() {
                 return cancelled();
             }
             match grabbed {
-                Ok(image) => {
-                    let mut g = self.inner.lock();
-                    // A pause or resume during the capture drops it.
-                    if g.pause_gen == pause_gen {
-                        g.pending_capture = Some(image);
-                    }
-                }
+                // A pause or resume during the capture drops it.
+                Ok(image) => own = (self.inner.lock().pause_gen == pause_gen).then_some(image),
                 // A failed capture must not hold up the question.
                 Err(error) => self.error(error),
             }
         }
         let image = {
             let mut g = self.inner.lock();
-            if self.send_epoch.load(Ordering::Relaxed) != epoch {
+            if dropped() {
                 return cancelled();
             }
             let image = if agent {
                 None
             } else {
-                g.pending_capture.take()
+                own.or_else(|| g.pending_capture.take())
             };
             if image.is_some() {
                 self.emit_state(&g);
@@ -6793,15 +6866,26 @@ impl Daemon {
             return Err("No speech found".into());
         }
         lines.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let (job, language, open) = {
-            let mut g = self.inner.lock();
+        let (job, language) = {
+            let mut guard = self.inner.lock();
+            let g = &mut *guard;
             meetings::replace_lines(g.db.connection(), m, &lines)
                 .map_err(|e| format!("Could not replace the transcript: {e}"))?;
-            let open = g.resume_meeting.as_deref() == Some(m) && g.recording.is_none();
-            let job = self.register_notes(&mut g, m, NotesJobKind::Regenerate);
-            (job, g.settings.response_language.clone(), open)
+            self.emit("transcript.replaced", json!({"meeting": m}));
+            if g.resume_meeting.as_deref() == Some(m) {
+                // Only what comes from the lines: the chat and its attachments stay (#199).
+                let duration = meetings::get(g.db.connection(), m)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |r| r.duration_seconds);
+                if let Err(error) = self.load_lines(g, m, duration) {
+                    tracing::warn!(%error, "could not show the new transcript");
+                }
+                Self::refresh_restored_source(g, m);
+            }
+            let job = self.register_notes(g, m, NotesJobKind::Regenerate);
+            (job, g.settings.response_language.clone())
         };
-        self.emit("transcript.replaced", json!({"meeting": m}));
         let notes_failed = "Transcribed again; the notes could not be regenerated";
         let Some(job) = job else {
             return Ok(Some(notes_failed.into()));
@@ -6809,10 +6893,6 @@ impl Daemon {
         let written = self
             .write_meeting_artifacts(job, false, false, &language)
             .await;
-        if open {
-            // The session shows this meeting: load its new lines.
-            let _ = self.session_restore(m, false);
-        }
         Ok((!written).then(|| notes_failed.to_owned()))
     }
 
@@ -8104,7 +8184,7 @@ impl Daemon {
         g.transcript.clear();
         g.speaker_names.clear();
         g.sources.clear();
-        g.pending_capture = None;
+        self.drop_capture(g);
         self.autoshots_epoch.fetch_add(1, Ordering::AcqRel);
         g.autoshots = None;
         g.resume_meeting = None;
@@ -8125,18 +8205,36 @@ impl Daemon {
         self.local_only.store(false, Ordering::Relaxed);
     }
 
-    /// An agent's reset keeps the owner's waiting screenshot: it exists nowhere else.
+    /// Drop the waiting screenshot, and the one still being picked.
+    fn drop_capture(&self, g: &mut Inner) {
+        g.pending_capture = None;
+        if let Some(picking) = &mut g.picking {
+            picking.wanted = false;
+        }
+        self.picker_changed.notify_waiters();
+    }
+
+    /// Wait until `done`, checked again whenever the picker or `send_epoch` changes.
+    async fn picker_wait(&self, done: impl Fn(&Inner) -> bool) {
+        loop {
+            let mut changed = std::pin::pin!(self.picker_changed.notified());
+            changed.as_mut().enable();
+            if done(&self.inner.lock()) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// An agent's reset keeps the owner's waiting screenshot, or the one still being picked: it
+    /// exists nowhere else.
     fn reset_session_keeping_capture(&self, g: &mut Inner, agent: bool) {
         g.draft_answer = None;
         g.recipe_turn = None;
-        let kept = if agent {
-            g.pending_capture.take()
-        } else {
-            None
-        };
+        let kept = agent.then(|| (g.pending_capture.take(), g.picking.take()));
         self.reset_session(g);
-        if kept.is_some() {
-            g.pending_capture = kept;
+        if let Some((capture, picking)) = kept {
+            (g.pending_capture, g.picking) = (capture, picking);
         }
     }
 
@@ -8487,6 +8585,29 @@ impl Daemon {
         {
             self.restore_chat(g, &chat)?;
         }
+        self.load_lines(g, id, record.duration_seconds)?;
+        context::add(
+            &mut g.sources,
+            Self::restored_source(g.db.connection(), id, &g.speaker_names)?,
+        )?;
+        g.resume_meeting = Some(id.to_owned());
+        g.series = items::meeting_series(g.db.connection(), id).ok().flatten();
+        // Errors fail the restore rather than switch local-only off, and a chat that already
+        // brought back a local-only candidate keeps it.
+        let candidate =
+            candidates::for_meeting(g.db.connection(), id).map_err(|e| e.to_string())?;
+        if !self.local_only.load(Ordering::Relaxed)
+            || candidate.as_ref().is_some_and(|c| c.local_only)
+        {
+            self.set_candidate(g, candidate.map(|c| c.id));
+        }
+        self.emit_state(g);
+        Ok(json!({"kind": "meeting"}))
+    }
+
+    /// Show the meeting's last 500 lines as the session's transcript, here and in the shell.
+    /// A failed read changes nothing.
+    fn load_lines(&self, g: &mut Inner, id: &str, duration: i64) -> Result<(), String> {
         let lines =
             meetings::recent_lines(g.db.connection(), id, 500).map_err(|e| e.to_string())?;
         let (end_time, last_speaker): (f64, Option<i64>) = g
@@ -8498,13 +8619,14 @@ impl Daemon {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|e| e.to_string())?;
-        g.meeting_offset = end_time.max(record.duration_seconds as f64);
-        g.last_elapsed = g.meeting_offset;
-        g.speaker_offset = last_speaker.map_or(0, |s| s + 1);
-        g.speaker_names =
-            meetings::speaker_names(g.db.connection(), id).map_err(|e| e.to_string())?;
+        let names = meetings::speaker_names(g.db.connection(), id).map_err(|e| e.to_string())?;
         let bookmarked =
             meetings::bookmarked_ids(g.db.connection(), id).map_err(|e| e.to_string())?;
+        g.speaker_names = names;
+        g.transcript.clear();
+        g.meeting_offset = end_time.max(duration as f64);
+        g.last_elapsed = g.meeting_offset;
+        g.speaker_offset = last_speaker.map_or(0, |s| s + 1);
         for line in &lines {
             let (who, speaker, key) = Self::who(&g.speaker_names, &line.who, line.speaker);
             // recent_lines cuts each line at 8 000 characters: the shell must not offer Correct on it.
@@ -8525,23 +8647,7 @@ impl Daemon {
                 t0: line.start_time,
             });
         }
-        context::add(
-            &mut g.sources,
-            Self::restored_source(g.db.connection(), id, &g.speaker_names)?,
-        )?;
-        g.resume_meeting = Some(id.to_owned());
-        g.series = items::meeting_series(g.db.connection(), id).ok().flatten();
-        // Errors fail the restore rather than switch local-only off, and a chat that already
-        // brought back a local-only candidate keeps it.
-        let candidate =
-            candidates::for_meeting(g.db.connection(), id).map_err(|e| e.to_string())?;
-        if !self.local_only.load(Ordering::Relaxed)
-            || candidate.as_ref().is_some_and(|c| c.local_only)
-        {
-            self.set_candidate(g, candidate.map(|c| c.id));
-        }
-        self.emit_state(g);
-        Ok(json!({"kind": "meeting"}))
+        Ok(())
     }
 
     fn restored_source(
@@ -9624,6 +9730,13 @@ impl Daemon {
 
     /// Readiness of every chat provider with the fix for the ones that are not ready.
     async fn providers_status(&self) -> Value {
+        #[cfg(test)]
+        {
+            let hold = self.status_hold.lock().take();
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
+        }
         let rows = CHAT_PROVIDERS.iter().map(|p| async move {
             #[cfg(test)]
             if self.skip_chat_clis.load(Ordering::Relaxed)
@@ -9649,6 +9762,8 @@ impl Daemon {
             .or_else(|| (provider == "opencode").then(|| ProviderConfig::new(provider, "", "")));
         let config =
             config.ok_or("No usable configuration for this provider; set its API key first.")?;
+        // Opening the database can wait for another process: not on the connection's reader.
+        tokio::task::yield_now().await;
         let models = models::discover(Some(self.db_path.clone()), config, false).await?;
         Ok(json!(models))
     }
@@ -11556,6 +11671,7 @@ impl Daemon {
                 let tasks = {
                     let mut g = self.inner.lock();
                     self.send_epoch.fetch_add(1, Ordering::Relaxed);
+                    self.picker_changed.notify_waiters();
                     let tasks = [g.request.take(), g.follow_up_task.take()];
                     self.interrupt(&mut g);
                     tasks
@@ -11579,25 +11695,72 @@ impl Daemon {
             "dictate.stop" => self.dictate_stop().await,
             "screenshot.capture" => {
                 let region = parse::<protocol::RegionArg>(args)?.region;
-                let pause_gen = {
-                    let g = self.inner.lock();
+                let (tx, done) = tokio::sync::watch::channel(None);
+                let open = {
+                    let mut g = self.inner.lock();
                     if Self::paused(&g) {
                         return Err("Recording is paused".into());
                     }
-                    g.pause_gen
+                    let pause_gen = g.pause_gen;
+                    match &mut g.picking {
+                        // One picker at a time: this request shares what is picked in the open one.
+                        // Not a whole screen for a region, though: that one is replaced.
+                        Some(p) if p.region || !region => {
+                            (p.wanted, p.pause_gen) = (true, pause_gen);
+                            Some(p.done.clone())
+                        }
+                        picking => {
+                            *picking = Some(Picking {
+                                wanted: true,
+                                region,
+                                pause_gen,
+                                done: done.clone(),
+                            });
+                            None
+                        }
+                    }
                 };
-                let image = grab_screen(region).await?;
-                let mut g = self.inner.lock();
-                if g.pause_gen != pause_gen {
-                    return Err("Recording is paused".into());
+                if let Some(mut open) = open {
+                    let kept = match open.wait_for(Option::is_some).await {
+                        Ok(kept) => kept.clone().unwrap_or(Ok(false)),
+                        Err(_) => Ok(false),
+                    };
+                    return Ok(json!({"capture": kept?}));
                 }
-                g.pending_capture = Some(image);
-                self.emit_state(&g);
-                Ok(json!({"capture": true}))
+                let guard = PickerGuard(self.clone(), done.clone());
+                #[cfg(test)]
+                let hook = self.picker.lock().clone();
+                #[cfg(test)]
+                let image = match hook {
+                    Some(hook) => hook().await,
+                    None => grab_screen(region).await,
+                };
+                #[cfg(not(test))]
+                let image = grab_screen(region).await;
+                let kept = {
+                    let mut g = self.inner.lock();
+                    let pause_gen = g.pause_gen;
+                    let picking = g.picking.as_ref();
+                    match (image, picking.filter(|p| p.done.same_channel(&done))) {
+                        (Err(error), _) => Err(error),
+                        (Ok(_), Some(p)) if p.wanted && p.pause_gen != pause_gen => {
+                            Err("Recording is paused".into())
+                        }
+                        (Ok(image), Some(p)) if p.wanted => {
+                            g.pending_capture = Some(image);
+                            self.emit_state(&g);
+                            Ok(true)
+                        }
+                        _ => Ok(false),
+                    }
+                };
+                drop(guard);
+                let _ = tx.send(Some(kept.clone()));
+                Ok(json!({"capture": kept?}))
             }
             "capture.clear" => {
                 let mut g = self.inner.lock();
-                g.pending_capture = None;
+                self.drop_capture(&mut g);
                 self.emit_state(&g);
                 Ok(json!({}))
             }
@@ -18935,6 +19098,794 @@ cat "$0.json"
             .await
             .unwrap();
         assert_eq!(notes["audio"], json!({"kept": false}));
+    }
+
+    /// A chat provider that answers only when told: a request with the word "zebra" waits for
+    /// `chat`, any other (the notes) for `notes`. It keeps every request.
+    struct HeldStub {
+        chat: Arc<AtomicBool>,
+        notes: Arc<AtomicBool>,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HeldStub {
+        async fn new(d: &Arc<Daemon>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/test", listener.local_addr().unwrap());
+            let stub = Self {
+                chat: Default::default(),
+                notes: Default::default(),
+                requests: Default::default(),
+            };
+            let (chat, notes, requests) =
+                (stub.chat.clone(), stub.notes.clone(), stub.requests.clone());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (chat, notes, requests) = (chat.clone(), notes.clone(), requests.clone());
+                    tokio::spawn(async move {
+                        let (mut request, mut buf) = (Vec::new(), [0; 8192]);
+                        loop {
+                            let count = socket.read(&mut buf).await.unwrap_or(0);
+                            if count == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buf[..count]);
+                            let text = String::from_utf8_lossy(&request);
+                            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                                continue;
+                            };
+                            let size = head.to_lowercase().lines().find_map(|line| {
+                                line.strip_prefix("content-length: ")?.parse::<usize>().ok()
+                            });
+                            if body.len() >= size.unwrap() {
+                                break;
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&request).into_owned();
+                        let question = text.contains("zebra");
+                        requests.lock().push(text);
+                        let gate = if question { chat } else { notes };
+                        while !gate.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        let reply = if question {
+                            "the answer"
+                        } else {
+                            "fresh recap"
+                        };
+                        let body = json!({"choices":[{"message":{"content": reply}}]}).to_string();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all((head + &body).as_bytes()).await;
+                    });
+                }
+            });
+            let provider = local_custom(d, "openai", &url).await;
+            d.inner.lock().settings.chat_provider = provider;
+            stub
+        }
+
+        fn seen(&self, marker: &str) -> usize {
+            let requests = self.requests.lock();
+            requests.iter().filter(|r| r.contains(marker)).count()
+        }
+    }
+
+    /// Wait until `done`, at most ten seconds.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn waiting_screenshot(d: &Daemon) {
+        d.inner.lock().pending_capture = Some(CapturedImage {
+            base64: "AA==".into(),
+            mime: "image/png",
+        });
+    }
+
+    /// What a finished "Transcribe again" must leave alone.
+    fn session_facts(d: &Daemon) -> Value {
+        let g = d.inner.lock();
+        json!({
+            "open": g.resume_meeting, "series": g.series, "candidate": g.candidate,
+            "consent": g.consent, "local_only": d.local_only.load(Ordering::Relaxed),
+            "sources": g.sources.iter().map(|s| (&s.id, &s.text)).collect::<Vec<_>>(),
+            "screenshot": g.pending_capture.is_some(), "streaming": g.chat.is_streaming(),
+            "turn": g.turn, "chat": g.chat.conversation_id(),
+            "transcript": g.transcript.iter().map(|e| &e.text).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Every event up to and including `retranscribe.done`.
+    async fn events_until_done(events: &mut broadcast::Receiver<Value>) -> Vec<Value> {
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                let done = ev["event"] == "retranscribe.done";
+                seen.push(ev);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("no retranscribe.done");
+        seen
+    }
+
+    /// The open meeting is being transcribed again and its notes are waiting for the stub.
+    async fn retranscribe_held() -> (Arc<Daemon>, String, HeldStub) {
+        let d = daemon();
+        let (m, _) = retake_meeting(&d).await;
+        d.handle("session.restore", json!({"id": m}), None)
+            .await
+            .unwrap();
+        fake_engine(&d);
+        let stub = HeldStub::new(&d).await;
+        (d, m, stub)
+    }
+
+    /// #199: the old meeting was loaded over whatever the user had opened meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_leaves_a_session_the_user_moved_to_alone() {
+        for to in ["meeting", "candidate", "chat"] {
+            let (d, m, stub) = retranscribe_held().await;
+            let other = ask_meeting(
+                &d,
+                "Comet sync",
+                "2026-01-01 10:00:00",
+                "comet notes",
+                &["comet line"],
+                None,
+            );
+            let (candidate, chat) = {
+                let mut g = d.inner.lock();
+                let g = &mut *g;
+                let c = g.db.connection();
+                let candidate = candidates::create(c, "Avery Example").unwrap().id;
+                candidates::set_local_only(c, &candidate, true).unwrap();
+                g.chat.reset();
+                g.chat.begin(Some(&g.db), "an older question").unwrap();
+                g.chat.finish();
+                let chat = g.chat.conversation_id().unwrap().to_owned();
+                g.chat.reset();
+                (candidate, chat)
+            };
+            d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+                .await
+                .unwrap();
+            until("the notes request", || stub.seen("remote voice") > 0).await;
+            let (cmd, args) = match to {
+                "meeting" => ("session.restore", json!({"id": other})),
+                "chat" => ("session.restore", json!({"id": chat})),
+                _ => ("session.new", json!({"candidate": candidate})),
+            };
+            d.handle(cmd, args, None).await.unwrap();
+            d.handle("chat.send", json!({"text": "a zebra question"}), None)
+                .await
+                .unwrap();
+            until("the question", || stub.seen("a zebra question") > 0).await;
+            {
+                let mut g = d.inner.lock();
+                let source =
+                    Attachment::text("extra".into(), "extra".into(), "an extra source".into());
+                context::add(&mut g.sources, source).unwrap();
+            }
+            waiting_screenshot(&d);
+            let before = session_facts(&d);
+            assert_eq!(before["streaming"], true, "{to}");
+            assert_eq!(before["local_only"], to == "candidate");
+            let mut events = d.subscribe();
+            stub.notes.store(true, Ordering::Relaxed);
+            let seen = events_until_done(&mut events).await;
+            assert_eq!(session_facts(&d), before, "{to}");
+            for event in ["session.reset", "transcript.final"] {
+                assert!(seen.iter().all(|e| e["event"] != event), "{to}: {event}");
+            }
+        }
+    }
+
+    /// #199: staying in the meeting stopped the answer and dropped the attachments.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_shows_new_lines_and_keeps_the_answer() {
+        let (d, m, stub) = retranscribe_held().await;
+        d.handle("chat.send", json!({"text": "a zebra question"}), None)
+            .await
+            .unwrap();
+        until("the question", || stub.seen("a zebra question") > 0).await;
+        {
+            let mut g = d.inner.lock();
+            let source = Attachment::text("extra".into(), "extra".into(), "an extra source".into());
+            context::add(&mut g.sources, source).unwrap();
+        }
+        waiting_screenshot(&d);
+        let turn = d.inner.lock().turn;
+        let mut events = d.subscribe();
+        d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        until("the notes request", || {
+            let requests = stub.requests.lock();
+            requests
+                .iter()
+                .any(|r| !r.contains("zebra") && r.contains("remote voice"))
+        })
+        .await;
+        let restored = |d: &Daemon| {
+            let g = d.inner.lock();
+            let source = g.sources.iter().find(|s| s.id.starts_with("restored-"));
+            source.unwrap().text.clone()
+        };
+        let facts = session_facts(&d);
+        assert_eq!(
+            facts["transcript"],
+            json!(["hello from me", "remote voice", "remote voice"]),
+            "shown before the notes are ready"
+        );
+        assert!(restored(&d).contains("remote voice") && !restored(&d).contains("old late"));
+        assert!(d.inner.lock().meeting_offset >= 72.0);
+        stub.notes.store(true, Ordering::Relaxed);
+        let seen = events_until_done(&mut events).await;
+        let names: Vec<&str> = seen.iter().filter_map(|e| e["event"].as_str()).collect();
+        let at = |name| names.iter().position(|n| *n == name);
+        assert!(at("transcript.replaced").unwrap() < at("transcript.final").unwrap());
+        assert_eq!(
+            names.iter().filter(|n| **n == "transcript.final").count(),
+            3
+        );
+        assert_eq!(at("session.reset"), None);
+        let after = session_facts(&d);
+        assert_eq!(after["streaming"], true);
+        assert_eq!(after["screenshot"], true);
+        assert!(after["sources"].to_string().contains("an extra source"));
+        assert!(restored(&d).contains("fresh recap"), "{}", restored(&d));
+        stub.chat.store(true, Ordering::Relaxed);
+        until("the answer", || !d.inner.lock().chat.is_streaming()).await;
+        let g = d.inner.lock();
+        assert_eq!((g.turn, g.chat.answer()), (turn, "the answer"));
+    }
+
+    /// A region picker that stays open until the test releases it.
+    struct HeldPicker {
+        opened: Arc<AtomicUsize>,
+        pick: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl HeldPicker {
+        fn new(d: &Daemon) -> Self {
+            let opened = Arc::new(AtomicUsize::new(0));
+            let pick = Arc::new(tokio::sync::Semaphore::new(0));
+            let hook = (opened.clone(), pick.clone());
+            *d.picker.lock() = Some(Arc::new(move || {
+                let (opened, pick) = hook.clone();
+                Box::pin(async move {
+                    opened.fetch_add(1, Ordering::Relaxed);
+                    pick.acquire().await.unwrap().forget();
+                    Ok(CapturedImage {
+                        base64: "AA==".into(),
+                        mime: "image/png",
+                    })
+                })
+            }));
+            Self { opened, pick }
+        }
+
+        fn opened(&self) -> usize {
+            self.opened.load(Ordering::Relaxed)
+        }
+
+        fn pick(&self) {
+            self.pick.add_permits(1);
+        }
+    }
+
+    type Reply = tokio::task::JoinHandle<Result<Value, String>>;
+
+    /// Run a command up to its first wait, as the socket does, and the rest in a task.
+    async fn begun(d: &Arc<Daemon>, cmd: &'static str, args: Value) -> Reply {
+        let d = d.clone();
+        let mut run = Box::pin(async move { d.handle(cmd, args, None).await });
+        match std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await {
+            std::task::Poll::Ready(reply) => tokio::spawn(async move { reply }),
+            std::task::Poll::Pending => tokio::spawn(run),
+        }
+    }
+
+    async fn replied(reply: Reply) -> Result<Value, String> {
+        tokio::time::timeout(Duration::from_secs(10), reply)
+            .await
+            .expect("no reply")
+            .unwrap()
+    }
+
+    fn screenshot_waits(d: &Daemon) -> bool {
+        d.inner.lock().pending_capture.is_some()
+    }
+
+    /// #199: a screenshot finished after Clear or New came back into the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_result_is_dropped_after_clear_or_a_session_change() {
+        for cmd in ["capture.clear", "session.new", "session.restore"] {
+            let d = daemon();
+            let m = short_meeting(&d).await;
+            let picker = HeldPicker::new(&d);
+            let shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+            until("the picker", || picker.opened() == 1).await;
+            d.handle(cmd, json!({"id": m}), None).await.unwrap();
+            picker.pick();
+            assert_eq!(
+                replied(shot).await.unwrap(),
+                json!({"capture": false}),
+                "{cmd}"
+            );
+            assert!(!screenshot_waits(&d), "{cmd}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_result_survives_agents_and_refused_requests_but_not_a_pause() {
+        let d = daemon();
+        let picker = HeldPicker::new(&d);
+        let shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 1).await;
+        for (cmd, args, origin) in [
+            ("screenshot.capture", json!({"region": true}), Some("mcp")),
+            ("screenshot.capture", json!({"region": true}), Some("agent")),
+            ("screenshot.capture", json!({"region": "yes"}), None),
+        ] {
+            assert!(d.handle(cmd, args, origin).await.is_err());
+        }
+        {
+            let mut g = d.inner.lock();
+            d.reset_session_keeping_capture(&mut g, true); // an agent's session.new
+        }
+        picker.pick();
+        assert_eq!(replied(shot).await.unwrap(), json!({"capture": true}));
+        assert!(screenshot_waits(&d));
+
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.inner.lock().pending_capture = None;
+        let shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 2).await;
+        for on in [true, false] {
+            d.handle("record.pause", json!({"on": on}), None)
+                .await
+                .unwrap();
+        }
+        picker.pick();
+        assert_eq!(replied(shot).await.unwrap_err(), "Recording is paused");
+        assert!(!screenshot_waits(&d));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_opens_once_and_a_second_request_shares_it() {
+        let d = daemon();
+        let picker = HeldPicker::new(&d);
+        let first = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 1).await;
+        // Clear drops the open picker's result; asking again wants it after all.
+        d.handle("capture.clear", json!({}), None).await.unwrap();
+        let second = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        picker.pick();
+        for reply in [first, second] {
+            assert_eq!(replied(reply).await.unwrap(), json!({"capture": true}));
+        }
+        assert_eq!(picker.opened(), 1);
+        assert!(screenshot_waits(&d));
+    }
+
+    /// Asking for a region while the whole screen is being taken must not send the whole screen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_region_is_never_answered_with_the_whole_screen() {
+        let d = daemon();
+        let picker = HeldPicker::new(&d);
+        let whole = begun(&d, "screenshot.capture", json!({"region": false})).await;
+        until("the grab", || picker.opened() == 1).await;
+        let region = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 2).await;
+        picker.pick(); // first in line: the whole screen
+        assert_eq!(replied(whole).await.unwrap(), json!({"capture": false}));
+        assert!(!screenshot_waits(&d));
+        picker.pick();
+        assert_eq!(replied(region).await.unwrap(), json!({"capture": true}));
+        assert!(screenshot_waits(&d));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_failure_reaches_every_request_that_shared_it() {
+        let d = daemon();
+        let picker = HeldPicker::new(&d);
+        let earlier = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        picker.pick();
+        replied(earlier).await.unwrap();
+        assert!(screenshot_waits(&d), "an earlier image waits");
+        let shots = [
+            begun(&d, "screenshot.capture", json!({"region": true})).await,
+            begun(&d, "screenshot.capture", json!({"region": true})).await,
+        ];
+        until("the picker", || picker.opened() == 2).await;
+        picker.pick.close(); // the hook panics on this, as a crashed picker would
+        for shot in shots {
+            let reply = tokio::time::timeout(Duration::from_secs(10), shot).await;
+            let shared = matches!(reply.unwrap(), Ok(Ok(v)) if v["capture"] == true);
+            assert!(!shared);
+        }
+    }
+
+    /// `models.list` opens the database file: not on the connection's reader.
+    #[tokio::test]
+    async fn socket_order_model_list_opens_nothing_on_the_reader() {
+        let mut d = daemon();
+        let later = d.db_path.with_file_name("later.sqlite");
+        Arc::get_mut(&mut d).unwrap().db_path = later.clone();
+        let mut run = Box::pin(d.handle("models.list", json!({"provider": "ollama"}), None));
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        assert!(!later.exists());
+    }
+
+    /// #199: a question sent while the region was being picked left without the screenshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_holds_questions_in_order_and_the_first_gets_the_image() {
+        let d = daemon();
+        let m = start_meeting(&d, json!({"new": true})).await;
+        let _stub = HeldStub::new(&d).await;
+        let picker = HeldPicker::new(&d);
+        let mut events = d.subscribe();
+        let shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        let one = begun(&d, "chat.send", json!({"text": "zebra one"})).await;
+        let two = begun(&d, "chat.send", json!({"text": "zebra two"})).await;
+        until("the picker", || picker.opened() == 1).await;
+        assert!(!d.inner.lock().chat.is_streaming(), "waits for the picker");
+        picker.pick();
+        replied(shot).await.unwrap();
+        let (one, two) = (replied(one).await.unwrap(), replied(two).await.unwrap());
+        assert!(one["turn"].as_u64().unwrap() < two["turn"].as_u64().unwrap());
+        let mut asked = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if ev["event"] == "answer.started" {
+                asked.push(ev["question"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(asked, ["zebra one", "zebra two"]);
+        let shots = screenshots::list(d.inner.lock().db.connection(), &m).unwrap();
+        let of: Vec<_> = shots.iter().map(|s| s.question.as_str()).collect();
+        assert_eq!(of, ["zebra one"]);
+        assert_eq!(d.inner.lock().turn, two["turn"].as_u64().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_wait_ends_on_cancel_new_and_clear() {
+        for cmd in ["chat.cancel", "session.new", "capture.clear"] {
+            let d = daemon();
+            let stub = HeldStub::new(&d).await;
+            let picker = HeldPicker::new(&d);
+            let _shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+            let asked = begun(&d, "chat.send", json!({"text": "zebra one"})).await;
+            until("the picker", || picker.opened() == 1).await;
+            d.handle(cmd, json!({}), None).await.unwrap();
+            let reply = replied(asked).await.unwrap();
+            if cmd == "capture.clear" {
+                assert!(reply["turn"].is_u64(), "goes out without an image: {reply}");
+                until("the question", || stub.seen("zebra one") == 1).await;
+                assert_eq!(stub.seen("data:image"), 0);
+            } else {
+                assert_eq!(reply["cancelled"], true, "{cmd}: {reply}");
+                assert_eq!(stub.seen("zebra"), 0, "{cmd}");
+                // The next question does not wait for the dropped one.
+                if cmd == "session.new" {
+                    let next = begun(&d, "chat.send", json!({"text": "zebra two"})).await;
+                    assert!(replied(next).await.unwrap()["turn"].is_u64());
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_does_not_hold_an_agents_question() {
+        let d = daemon();
+        let stub = HeldStub::new(&d).await;
+        let picker = HeldPicker::new(&d);
+        let _shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 1).await;
+        let ask = d.handle("chat.send", json!({"text": "zebra agent"}), Some("mcp"));
+        let reply = tokio::time::timeout(Duration::from_secs(10), ask).await;
+        assert!(reply.unwrap().unwrap()["turn"].is_u64());
+        until("the question", || stub.seen("zebra agent") == 1).await;
+        assert_eq!(stub.seen("data:image"), 0);
+    }
+
+    /// #199: a cancelled question still added its file to the session that replaced its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_question_leaves_nothing_in_the_next_session() {
+        let d = daemon();
+        let _stub = HeldStub::new(&d).await;
+        // Opening a pipe waits for its writer, so the import is held.
+        let file = d.db_path.with_file_name("notes.txt");
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        let ask = json!({"text": "zebra", "attachments": [&file]});
+        let asked = begun(&d, "chat.send", ask).await;
+        d.handle("session.new", json!({}), None).await.unwrap();
+        let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+        let next = json!({"text": "zebra next"});
+        let next = tokio::time::timeout(Duration::from_secs(10), d.handle("chat.send", next, None));
+        let next = next.await;
+        // Let the reader thread go before any assertion can fail.
+        drop(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&file),
+        );
+        assert_eq!(asked.expect("held").unwrap().unwrap()["cancelled"], true);
+        assert!(next.expect("held").unwrap()["turn"].is_u64());
+        assert!(d.inner.lock().sources.is_empty());
+    }
+
+    /// A question cancelled during its screenshot delay must not hold the next one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_screenshot_delay_ends_at_once() {
+        let d = daemon();
+        let _stub = HeldStub::new(&d).await;
+        *d.chat_capture.lock() = Some(Box::new(|| Err("no screen".into())));
+        d.inner.lock().settings.capture_delay_seconds = 60;
+        let ask = json!({"text": "zebra one", "screenshot": true});
+        let asked = begun(&d, "chat.send", ask).await;
+        d.handle("chat.cancel", json!({}), None).await.unwrap();
+        assert_eq!(replied(asked).await.unwrap()["cancelled"], true);
+        let next = begun(&d, "chat.send", json!({"text": "zebra two"})).await;
+        assert!(replied(next).await.unwrap()["turn"].is_u64());
+    }
+
+    /// One connection to the daemon, as the shell has it.
+    struct Wire {
+        write: tokio::net::unix::OwnedWriteHalf,
+        lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+    }
+
+    impl Wire {
+        fn new(d: &Arc<Daemon>) -> Self {
+            use tokio::io::AsyncBufReadExt;
+            let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+            tokio::spawn(crate::daemon::server::client(theirs, d.clone()));
+            let (read, write) = ours.into_split();
+            let lines = tokio::io::BufReader::new(read).lines();
+            Self { write, lines }
+        }
+
+        /// Send commands in one write; each one's id is its position.
+        async fn send(&mut self, commands: &[(&str, Value)]) {
+            use tokio::io::AsyncWriteExt;
+            let mut text = String::new();
+            for (id, (cmd, args)) in commands.iter().enumerate() {
+                text += &format!("{}\n", json!({"id": id, "cmd": cmd, "args": args}));
+            }
+            self.write.write_all(text.as_bytes()).await.unwrap();
+        }
+
+        /// The next reply and its id, or None after ten seconds.
+        async fn reply(&mut self) -> Option<(u64, Value)> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let line = self.lines.next_line().await.unwrap().unwrap();
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    if let Some(id) = value["id"].as_u64() {
+                        return (id, value);
+                    }
+                }
+            })
+            .await
+            .ok()
+        }
+    }
+
+    /// A team meeting that ended `days` ago, eligible for a series.
+    fn series_meeting(d: &Daemon, days: i64, recurrence: Option<&str>) -> String {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let id = meetings::start(c, "Orbit", "", "en", None, MeetingMode::TeamMeeting).unwrap();
+        c.execute(
+            "UPDATE meetings SET started_at=datetime('now', ?2) WHERE id=?1",
+            [&id, &format!("-{days} days")],
+        )
+        .unwrap();
+        if let Some(r) = recurrence {
+            meetings::set_recurrence(c, &id, r).unwrap();
+        }
+        id
+    }
+
+    /// Hold `cmd` where it really waits, then send `then` on the same connection. True when
+    /// `then` is answered, and works, before `cmd` is let go.
+    async fn overtakes(cmd: &'static str, then: &'static str) -> bool {
+        let (d, gog, args) = match cmd {
+            "series.suggest" | "series.accept" => {
+                let (d, gog) = gated_calendar().await;
+                write_events(&d, &gog, &[]);
+                let m = series_meeting(&d, 0, None);
+                (d, Some(gog), json!({"meeting": m, "backfill": false}))
+            }
+            "gmail.draft" => {
+                let (d, gog, _, turn) = drafted("Thanks all.").await;
+                let script = "#!/bin/sh\nwhile [ ! -e \"$0.go\" ]; do sleep 0.02; done\n";
+                std::fs::write(&gog, script).unwrap();
+                (d, Some(gog), json!({"turn": turn}))
+            }
+            "recipes.run" => (daemon(), None, json!({"id": 1})),
+            _ => (daemon(), None, json!({})),
+        };
+        // Accepting a series is refused while recording.
+        if !matches!(cmd, "gmail.draft" | "series.accept") {
+            let m = start_meeting(&d, json!({"new": true})).await;
+            let g = d.inner.lock();
+            meetings::add_line(g.db.connection(), &m, "them", None, "a line", 0.0, 1.0).unwrap();
+        }
+        let _stub = HeldStub::new(&d).await;
+        let picker = HeldPicker::new(&d);
+        let (go, hold) = tokio::sync::oneshot::channel();
+        *d.status_hold.lock() = Some(hold);
+        d.skip_chat_clis.store(true, Ordering::Relaxed);
+        if matches!(cmd, "chat.catch_up" | "chat.ask_recent" | "recipes.run") {
+            begun(&d, "screenshot.capture", json!({"region": true})).await;
+        }
+        let mut wire = Wire::new(&d);
+        let then_args = match then {
+            "record.pause" => json!({"on": true}),
+            _ => json!({}),
+        };
+        wire.send(&[(cmd, args), (then, then_args)]).await;
+        let first = wire.reply().await;
+        let worked = match then {
+            "record.stop" => !Daemon::recording_live(&d.inner.lock()),
+            "record.pause" => Daemon::paused(&d.inner.lock()),
+            _ => true,
+        };
+        picker.pick();
+        let _ = go.send(());
+        if let Some(gog) = gog {
+            release(&gog);
+        }
+        matches!(first, Some((1, reply)) if reply["ok"] == true)
+            && worked
+            && matches!(wire.reply().await, Some((0, _)))
+    }
+
+    /// #199: Stop waited behind these on the same connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_slow_commands_do_not_hold_up_stop() {
+        let cases = [
+            ("series.suggest", "record.stop"),
+            ("series.accept", "chat.cancel"),
+            ("screenshot.capture", "record.stop"),
+            ("gmail.draft", "record.stop"),
+            ("providers.status", "record.stop"),
+            ("chat.catch_up", "record.stop"),
+            ("chat.ask_recent", "record.stop"),
+            ("recipes.run", "record.stop"),
+            ("screenshot.capture", "record.pause"),
+            ("screenshot.capture", "chat.cancel"),
+        ];
+        // A task each: one case's setup must not delay reading another's reply.
+        let runs = cases.map(|(cmd, then)| (cmd, then, tokio::spawn(overtakes(cmd, then))));
+        let mut blocked = Vec::new();
+        for (cmd, then, run) in runs {
+            if !run.await.unwrap() {
+                blocked.push((cmd, then));
+            }
+        }
+        assert!(blocked.is_empty(), "{blocked:?}");
+    }
+
+    /// #199: Cancel could run before the question it followed, and miss it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_cancel_never_misses_the_question_before_it() {
+        let d = daemon();
+        let _stub = HeldStub::new(&d).await;
+        let mut wire = Wire::new(&d);
+        let mut missed = 0;
+        for _ in 0..200 {
+            let ask = ("chat.send", json!({"text": "zebra"}));
+            wire.send(&[ask, ("chat.cancel", json!({}))]).await;
+            for _ in 0..2 {
+                assert_eq!(wire.reply().await.unwrap().1["ok"], true);
+            }
+            missed += usize::from(d.inner.lock().chat.is_streaming());
+        }
+        assert_eq!(missed, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_a_question_gets_the_screenshot_requested_before_it() {
+        for (cmd, args) in [
+            ("chat.send", json!({"text": "zebra"})),
+            ("recipes.run", json!({"id": 1})),
+        ] {
+            let d = daemon();
+            let m = start_meeting(&d, json!({"new": true})).await;
+            let stub = HeldStub::new(&d).await;
+            let picker = HeldPicker::new(&d);
+            let mut wire = Wire::new(&d);
+            let shot = ("screenshot.capture", json!({"region": true}));
+            wire.send(&[shot, (cmd, args)]).await;
+            until("the picker", || picker.opened() == 1).await;
+            picker.pick();
+            for _ in 0..2 {
+                assert_eq!(wire.reply().await.unwrap().1["ok"], true, "{cmd}");
+            }
+            until("the question", || stub.seen("data:image") == 1).await;
+            let shots = screenshots::list(d.inner.lock().db.connection(), &m).unwrap();
+            assert_eq!(shots.len(), 1, "{cmd}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_commands_keep_what_they_read() {
+        // A draft followed at once by New is still made.
+        let (d, gog, _, turn) = drafted("Thanks all.").await;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        until("the end", || Daemon::require_idle(&d.inner.lock()).is_ok()).await;
+        let mut wire = Wire::new(&d);
+        let draft = ("gmail.draft", json!({"turn": turn}));
+        wire.send(&[draft, ("session.new", json!({}))]).await;
+        for _ in 0..2 {
+            let (id, reply) = wire.reply().await.unwrap();
+            assert_eq!(reply["ok"], true, "{id}: {reply}");
+        }
+        assert!(gog.with_extension("calls").exists());
+
+        // A recipe edited right after it was started still asks with the old text.
+        let d = daemon();
+        start_meeting(&d, json!({"new": true})).await;
+        let stub = HeldStub::new(&d).await;
+        let recipe = json!({"name": "Moons", "prompt": "zebra old moons"});
+        let saved = d.handle("recipes.save", recipe, None).await.unwrap();
+        let picker = HeldPicker::new(&d);
+        begun(&d, "screenshot.capture", json!({"region": true})).await;
+        let edit = json!({"id": saved["id"], "name": "Moons", "prompt": "zebra new moons"});
+        let mut wire = Wire::new(&d);
+        let run = ("recipes.run", json!({"id": saved["id"]}));
+        wire.send(&[run, ("recipes.save", edit)]).await;
+        assert_eq!(wire.reply().await.unwrap().0, 1, "the edit is done first");
+        picker.pick();
+        assert_eq!(wire.reply().await.unwrap().1["ok"], true);
+        until("the question", || stub.seen("old moons") == 1).await;
+        assert_eq!(stub.seen("new moons"), 0);
+
+        // Quick commands are answered in the order they were sent.
+        let quick: Vec<_> = (0..20).map(|_| ("state.get", json!({}))).collect();
+        wire.send(&quick).await;
+        for id in 0..20 {
+            assert_eq!(wire.reply().await.unwrap().0, id);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_two_accepts_make_one_series() {
+        let (d, gog) = gated_calendar().await;
+        write_events(&d, &gog, &[]);
+        let m = series_meeting(&d, 0, Some("orbit-r"));
+        series_meeting(&d, 1, None); // an earlier meeting to look up
+        let accept = ("series.accept", json!({"meeting": m, "backfill": true}));
+        let mut wire = Wire::new(&d);
+        wire.send(&[accept.clone(), accept]).await;
+        release(&gog);
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            results.push(wire.reply().await.unwrap().1["ok"] == true);
+        }
+        results.sort();
+        assert_eq!(results, [false, true]);
+        let g = d.inner.lock();
+        assert_eq!(items::series_list(g.db.connection()).unwrap().len(), 1);
     }
 
     /// A team meeting with a room aside, a `them` line of speaker 2 named "Ines", an old note
