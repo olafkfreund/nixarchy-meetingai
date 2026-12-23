@@ -30,6 +30,14 @@ pub enum DbError {
 }
 pub type Result<T> = std::result::Result<T, DbError>;
 
+/// Lets one thread finish the start-up of SQLite and SQLCipher; call it before opening a connection.
+/// SQLite calls itself ready before SQLCipher is, and a key set in between is refused (#57).
+pub(crate) fn ready() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    // A failure here shows again in the open that follows.
+    STARTED.call_once(|| drop(Connection::open_in_memory()));
+}
+
 pub struct Database {
     connection: Connection,
 }
@@ -53,6 +61,7 @@ impl Database {
     }
 
     pub fn in_memory() -> Result<Self> {
+        ready();
         Self::prepare(Connection::open_in_memory()?)
     }
 
@@ -252,6 +261,7 @@ mod tests {
 
     #[test]
     fn capture_interrupted_column_is_added_without_reconciling_history() {
+        ready();
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(schema::SCHEMA).unwrap();
         c.execute_batch(
