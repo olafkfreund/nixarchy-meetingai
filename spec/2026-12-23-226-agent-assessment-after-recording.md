@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 226
 intent: intent/2026-12-23-226-agent-assessment-after-recording.md
 ---
