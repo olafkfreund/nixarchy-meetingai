@@ -118,11 +118,15 @@ Item {
 
     function refresh() {
         root.send("state.get", {}, function(r) { if (r.ok) root.state = r.data || {}; });
-        root.send("settings.get", {}, function(r) { if (r.ok) { root.settings = r.data || {}; root.settingsReady = true; } });
+        root.refreshSettings();
         root.refreshVoice();
         root.refreshProfiles();
         root.refreshSeries();
         root.refreshCandidates();
+    }
+
+    function refreshSettings() {
+        root.send("settings.get", {}, function(r) { if (r.ok) root.onEvent({ event: "settings", settings: r.data }); });
     }
 
     function refreshVoice() {
@@ -172,10 +176,10 @@ Item {
 
     function viewCandidate(id) { root.viewId = id; root.refreshCand(); }
 
-    // Optimistic: the daemon's questions.updated refetch settles it.
+    // Optimistic: the daemon's questions.updated refetch settles it; a refusal fetches the stored one.
     function updateQuestion(id, fields) {
         if (root.cand) root.cand = Object.assign({}, root.cand, { questions: root.cand.questions.map(function(q) { return q.id === id ? Object.assign({}, q, fields) : q; }) });
-        root.send("questions.update", Object.assign({ id: id }, fields));
+        root.send("questions.update", Object.assign({ id: id }, fields), function(r) { if (root.refused(r, fields.note)) root.refreshCand(); });
     }
 
     // consent_required opens the banner; local_only becomes an error row in the transcript.
@@ -205,15 +209,18 @@ Item {
     // A filed item's link opens outside the app; tests replace the opener (#133).
     property var opener: function(url) { Qt.openUrlExternally(url); }
     function openLink(url) { root.opener(String(url)); }
+    // A link in an answer is model text: only a web address opens (#216).
+    function openAnswerLink(url) { if (/^https?:\/\//i.test(String(url))) root.openLink(url); }
 
     function refreshItems(meeting) {
         root.send("items.list", { meeting: meeting }, function(r) { if (r.ok && root.currentMeeting === String(meeting)) root.setItems(r.data || []); });
     }
 
-    // Optimistic: the daemon's items.updated refetch settles it.
+    // Optimistic: the daemon's items.updated refetch settles it; a refusal fetches the stored ones.
     function updateItem(id, fields) {
+        const meeting = root.currentMeeting;
         root.setItems((root.pendingItems || root.items).map(function(i) { return i.id === id ? Object.assign({}, i, fields) : i; }));
-        root.send("items.update", Object.assign({ id: id }, fields));
+        root.send("items.update", Object.assign({ id: id }, fields), function(r) { if (root.refused(r, fields.text)) root.refreshItems(meeting); });
     }
 
     function refreshProfiles() {
@@ -240,7 +247,7 @@ Item {
         var next = Object.assign({}, root.settings);
         next[key] = value;
         root.settings = next;
-        root.send("settings.set", { key: key, value: value });
+        root.send("settings.set", { key: key, value: value }, function(r) { if (root.refused(r, "")) root.refreshSettings(); });
     }
 
     function ask(text, attachments, screenshot, noContext, line, app) {
@@ -257,7 +264,9 @@ Item {
     }
     function askReply(seq) {
         return function(r) {
-            if (!r.ok) root.answerFailed(String(r.error || "request failed"));
+            const message = String(r.error || "request failed");
+            if (!r.ok && root.askSeq === seq) root.answerFailed(message);
+            else if (!r.ok) root.addRow("error", "", message, false);   // an older question's failure leaves the newer one alone
             // Cancelled before it started (another client cancelled): stop waiting, unless a newer ask is pending.
             else if (r.data && r.data.cancelled && root.askSeq === seq && root.awaitingStart) { root.awaitingStart = false; root.answering = false; }
         };
@@ -545,6 +554,13 @@ Item {
         root.answering = false;
         if (root.libraryOpen) root.libraryError(String(msg.error || "request failed"));
         else root.addRow("error", "", String(msg.error || "request failed"), false);
+    }
+
+    // Whether a change was refused. Its error is shown, with the typed text, which is gone from its field.
+    function refused(r, typed) {
+        if (r.ok) return false;
+        root.failed(typed ? { error: String(r.error || "request failed") + " Not saved: " + typed } : r);
+        return true;
     }
 
     function onLine(data) {

@@ -29,6 +29,11 @@ for path in sorted(glob.glob(sys.argv[1] + "/*.qml")):
         if "safeMarkdown(" not in text[start:end]:
             bad.append(f"{path.rsplit('/', 1)[-1]}:{text.count(chr(10), 0, at) + 1}")
         at = text.find("Text.MarkdownText", at + 1)
+# #216: only Client.qml opens addresses, so a link in model text always goes through openAnswerLink.
+opens = [name for path in sorted(glob.glob(sys.argv[1] + "/*.qml"))
+         if (name := path.rsplit("/", 1)[-1]) != "Client.qml" and "openUrlExternally" in open(path).read()]
+if opens:
+    sys.exit(f"FAIL (lint): openUrlExternally outside Client.qml: {', '.join(opens)}")
 if bad:
     sys.exit(f"FAIL (lint): Markdown without safeMarkdown: {', '.join(bad)}")
 PY

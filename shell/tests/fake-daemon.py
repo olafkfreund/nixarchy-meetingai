@@ -548,6 +548,8 @@ def iv_cmd(cmd, a):
         c["qs"].append(q)
         return True, q, c["row"]["id"]
     owner = next((k for k in CANDS.values() if q in k["qs"]), None)
+    if cmd == "questions.update" and "[refuse]" in str(a.get("note", "")):   # #216, as #207
+        return False, "could not save", None
     if cmd == "questions.update" and q:
         q.update({k: v for k, v in a.items() if k != "id"})
         return True, q, owner["row"]["id"]
@@ -1345,11 +1347,17 @@ class Handler(socketserver.StreamRequestHandler):
                     if not VOICE["enrolled"]:
                         self.send({"id": req["id"], "ok": False, "error": "Enroll your voice before turning on voice commands."})
                         continue
+                if k == "audio_keep_hours" and not (isinstance(val, (int, float)) and 1 <= val <= 168):   # #216
+                    self.send({"id": req["id"], "ok": False, "error": "Keep audio for 1 to 168 hours."})
+                    continue
                 if k in ("chat_provider", "live_provider", "speech_provider") and isinstance(val, str) and val.startswith("custom-"):
                     want_kind = "speech" if k == "speech_provider" else "chat"
                     if not any(c["id"] == val and c["kind"] == want_kind for c in CUSTOM_PROVIDERS):
                         self.send({"id": req["id"], "ok": False, "error": "This provider no longer exists."})
                         continue
+            if cmd == "items.update" and "[refuse]" in str(req.get("args", {}).get("text", "")):   # #216, as #207
+                self.send({"id": req["id"], "ok": False, "error": "could not save"})
+                continue
             if cmd == "meetings.export":
                 m = str(req.get("args", {}).get("meeting", "1"))
                 folder = (settings.get("export_folder") or "").strip()

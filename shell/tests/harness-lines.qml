@@ -6,6 +6,7 @@ ShellRoot {
     id: root
     property int phase: 0
     property var out: ({})
+    property string itemWas: ""   // #216: an item's text before the refused edit
 
     function find(it, name, depth) {
         if (!it || !it.visible || (depth || 0) > 60) return null;
@@ -117,6 +118,9 @@ ShellRoot {
         var kids = it.children || [];
         for (var i = 0; i < kids.length; i++) { var f = root.libOf(kids[i], (depth || 0) + 1); if (f) return f; }
         return null;
+    }
+    function settingInput(it, label) {   // a settings field, by its accessible name (#216)
+        return root.findAll(it, "settingField", []).find(function(f) { return f.accessibleName === label; }) || null;
     }
     function findRow(c, id) {
         for (var i = 0; c && i < c.transcript.count; i++) if (c.transcript.get(i).lineId === id) return c.transcript.get(i);
@@ -590,6 +594,45 @@ ShellRoot {
                 overlay.loadModelList(false, false);
             } else if (root.phase === 87) {
                 root.out.overlayStatusLatest = !!overlay.pstatus["race"] && overlay.pstatus["race"].state === "newer";
+                overlay.showLibrary("settings");
+                c.setSetting("voice_commands", true);   // #216: refused, there is no enrolled voice
+            } else if (root.phase === 88) {
+                root.out.refusedSettingBack = c.settings.voice_commands !== true && root.libOf(card).error !== "";
+                const hours = root.settingInput(card, "Audio keep hours"), apps = root.settingInput(card, "Capture exclude apps");
+                if (hours && apps) {
+                    hours.forceActiveFocus();
+                    hours.text = "500";
+                    apps.forceActiveFocus();
+                    root.out.settingFocusMoved = apps.activeFocus;
+                }
+            } else if (root.phase === 89) {
+                const hours = root.settingInput(card, "Audio keep hours"), apps = root.settingInput(card, "Capture exclude apps");
+                root.out.refusedFieldBack = !!hours && hours.text === "24" && root.libOf(card).error.indexOf("500") >= 0;
+                if (apps) apps.focus = false;
+            } else if (root.phase === 90) {
+                root.out.unchangedFieldKeepsError = root.libOf(card).error.indexOf("500") >= 0;
+                overlay.library = false;
+                c.onEvent({ event: "state", meeting: "1" });   // the meeting with items
+                overlay.itemsOpen = true;
+            } else if (root.phase === 91) {
+                const item = root.find(card, "itemText");
+                if (item) {
+                    root.itemWas = item.text;
+                    item.forceActiveFocus();
+                    item.text = "[refuse] typed item";
+                    item.Keys.returnPressed(null);
+                }
+            } else if (root.phase === 92) {
+                const item = root.find(card, "itemText");
+                const said = [];
+                for (let i = 0; i < c.transcript.count; i++) if (c.transcript.get(i).who === "error") said.push(c.transcript.get(i).body);
+                root.out.refusedItemBack = !!item && root.itemWas !== "" && item.text === root.itemWas && said.length > 0 && said[said.length - 1].indexOf("[refuse] typed item") >= 0;
+                c.ask("still waiting");
+                c.askReply(c.askSeq - 1)({ ok: false, error: "the older one failed" });
+                const last = c.transcript.get(c.transcript.count - 1);
+                root.out.olderFailureApart = c.answering && c.awaitingStart && c.now.error === "" && last.who === "error" && last.body === "the older one failed";
+                c.askReply(c.askSeq)({ ok: false, error: "this one failed" });
+                root.out.ownFailureInNow = c.now.error === "this one failed" && !c.answering;
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }

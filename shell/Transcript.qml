@@ -316,7 +316,7 @@ Item {
                             linkColor: Commons.Color.accent
                             font.pixelSize: root.theme.bodySmall
                             lineHeight: root.theme.leading
-                            onLinkActivated: function(link) { Qt.openUrlExternally(link); }
+                            onLinkActivated: function(link) { root.daemon.openAnswerLink(link); }
                         }
                         Sources {
                             objectName: "answerSources"

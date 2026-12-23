@@ -5,6 +5,7 @@ ShellRoot {
     id: root
     property int phase: 0
     property var result: ({})
+    property string noteWas: ""   // #216: a question's note before the refused edit
     Overlay { id: overlay; Component.onCompleted: overlay.open("{}") }
 
     function find(item, name) {
@@ -13,6 +14,17 @@ ShellRoot {
         var children = item.children || [];
         for (var i = 0; i < children.length; i++) {
             var match = root.find(children[i], name);
+            if (match) return match;
+        }
+        return null;
+    }
+
+    function having(item, name) {   // the item that has this function: the client or the Library
+        if (!item) return null;
+        if (typeof item[name] === "function") return item;
+        const children = item.children || [];
+        for (let i = 0; i < children.length; i++) {
+            const match = root.having(children[i], name);
             if (match) return match;
         }
         return null;
@@ -42,7 +54,14 @@ ShellRoot {
                 var meeting = root.find(card, "exportStatus");
                 root.result.meetingKept = !!meeting && String(meeting.text).indexOf("Export kept at /tmp/meeting-preview") >= 0;
                 overlay.showLibrary("candidate");
-            } else if (root.phase === 7) overlay.candidateHook("delete");
+                const c = root.having(overlay, "updateQuestion");
+                root.noteWas = String(c.cand.questions[0].note);
+                c.updateQuestion(c.cand.questions[0].id, { note: "[refuse] typed note" });
+            } else if (root.phase === 7) {
+                root.result.refusedNoteBack = root.having(overlay, "updateQuestion").cand.questions[0].note === root.noteWas &&
+                    root.having(card, "selectById").error.indexOf("[refuse] typed note") >= 0;
+                overlay.candidateHook("delete");
+            }
             else if (root.phase === 8) root.click(card, "confirmAlt");
             else if (root.phase === 9) {
                 var candidate = root.find(card, "candidateDeleteOutcome");

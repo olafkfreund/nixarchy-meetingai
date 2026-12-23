@@ -909,7 +909,7 @@ Item {
                         textFormat: Text.MarkdownText; wrapMode: Text.Wrap
                         text: root.askCard ? root.client.safeMarkdown(root.askCard.answer || "") : ""
                         color: Commons.Color.popups.text; font.pixelSize: root.theme.body
-                        onLinkActivated: function(link) { Qt.openUrlExternally(link); }
+                        onLinkActivated: function(link) { root.client.openAnswerLink(link); }
                     }
                     Flow {
                         objectName: "askSources"
@@ -2552,6 +2552,7 @@ Item {
                         }
                     }
                     Input {
+                        id: settingField
                         objectName: "settingField"
                         accessibleName: String(srow.modelData.label || srow.modelData.key)
                         ts: root.theme.ts
@@ -2559,7 +2560,15 @@ Item {
                         visible: typeof srow.modelData.value !== "boolean" && srow.modelData.key !== "export_folder"
                         anchors.fill: parent
                         text: String(srow.modelData.value)
-                        onEditingFinished: root.client.setSetting(srow.modelData.key, typeof srow.modelData.value === "number" ? Number(text) : text)
+                        onEditingFinished: {
+                            const row = srow.modelData, typed = text, value = typeof row.value === "number" ? Number(typed) : typed;
+                            const stored = function() { const v = root.client.settings[row.key]; return v === undefined ? row.value : v; };   // the row is old after a save
+                            if (value === stored()) return;
+                            root.client.setSetting(row.key, value, function(r) {
+                                if (root.client.refused(r, typed)) settingField.text = String(stored());
+                                else root.error = "";
+                            });
+                        }
                     }
                 }
             }
