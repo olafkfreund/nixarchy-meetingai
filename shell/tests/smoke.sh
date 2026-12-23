@@ -468,9 +468,9 @@ expect = [
     open_only + ["Notes ready: Fake standup"],   # no local flag
     both + ["Notes ready"],                      # Open, outside session.list
     both + ["Notes ready: Fake standup"],        # Open, Library already open
-    app + ["-A", "keep=Keep recording", "nixarchy-meetingai", "Keep test"],
-    app + ["-A", "keep_together=Keep as one", "-A", "no=Not now", "nixarchy-meetingai", "Design review started. It will be saved as a separate meeting."],
-    app + ["-A", "keep_together=Keep as one", "-A", "no=Not now", "nixarchy-meetingai", "Planning started. It will be saved as a separate meeting."],
+    app + ["-A", "keep=Keep recording", "--", "nixarchy-meetingai", "Keep test"],
+    app + ["-A", "keep_together=Keep as one", "-A", "no=Not now", "--", "nixarchy-meetingai", "Design review started. It will be saved as a separate meeting."],
+    app + ["-A", "keep_together=Keep as one", "-A", "no=Not now", "--", "nixarchy-meetingai", "- Planning started. It will be saved as a separate meeting."],
 ]
 import re
 brief_calls = calls[len(expect):]

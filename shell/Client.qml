@@ -11,7 +11,7 @@ Item {
 
     readonly property string socketPath: Quickshell.env("XDG_RUNTIME_DIR") + "/nixarchy-meetingai/daemon.sock"
     readonly property bool connected: sock.connected
-    property var state: ({})
+    property var state: ({})   // qmllint disable property-override
     property var settings: ({})
     property bool settingsReady: false   // the first settings of this connection have arrived
     property alias calls: callState
@@ -106,7 +106,7 @@ Item {
     // The reply goes to cb({ok, data, error}); cb may be omitted.
     function send(cmd, args, cb) {
         if (!sock.connected) {
-            var down = { ok: false, error: "daemon not running" };
+            const down = { ok: false, error: "daemon not running" };
             if (cb) cb(down); else root.failed(down);
             return;
         }
@@ -236,7 +236,7 @@ Item {
         if (cb) {
             root.send("settings.set", { key: key, value: value }, function(r) {
                 if (r.ok) {
-                    var next = Object.assign({}, root.settings);
+                    const next = Object.assign({}, root.settings);
                     next[key] = value;
                     root.settings = next;
                 }
@@ -337,7 +337,7 @@ Item {
 
     // transcript.get rows, as stored
     function addServerRows(rows) {
-        for (var i = 0; i < rows.length; i++) {
+        for (let i = 0; i < rows.length; i++) {
             if (rows[i].who === "system" && rows[i].speaker) root.lastSpeaker = String(rows[i].speaker);
             root.addRow(String(rows[i].who), String(rows[i].speaker || ""), String(rows[i].text), false, -1, rows[i].t0, rows[i].t1, { lineId: rows[i].id, speakerKey: rows[i].speaker_key, edited: rows[i].edited, heard: rows[i].heard, bookmarked: rows[i].bookmarked, shortened: rows[i].shortened });
         }
@@ -345,7 +345,7 @@ Item {
 
     // Jump to a line: in the loaded rows, or in a window of 200 rows around it.
     function openLine(id) {
-        for (var i = 0; i < lines.count; i++) if (lines.get(i).lineId === id) { root.lineRequested(id); return; }
+        for (let i = 0; i < lines.count; i++) if (lines.get(i).lineId === id) { root.lineRequested(id); return; }
         var m = root.currentMeeting, epoch = root.rowsEpoch;
         root.send("transcript.get", { around: id, limit: 200 }, function(r) {
             var rows = r.ok && r.data ? r.data.lines : undefined;
@@ -389,7 +389,7 @@ Item {
     function pushLine(ev, partial) {
         if (!partial && ev.who === "system" && ev.speaker) root.lastSpeaker = String(ev.speaker);
         if (root.viewingPast) { if (!partial) root.pastNew++; return; }
-        for (var i = lines.count - 1; i >= 0 && i >= lines.count - 4; i--) {
+        for (let i = lines.count - 1; i >= 0 && i >= lines.count - 4; i--) {
             if (lines.get(i).partial && (lines.get(i).who === ev.who || (ev.who === "room" && lines.get(i).who === "mic"))) {
                 lines.remove(i);
                 break;
@@ -417,15 +417,15 @@ Item {
         case "session.reset": root.resetSession(); root.watchAlert = null; root.state = Object.assign({}, root.state, { capture: false }); break;
         case "history":
             lines.clear();   // a reconnect replays the history: it replaces the transcript, it does not add to it
-            for (var h = 0; h < (ev.rows || []).length; h++) {
-                var hr = ev.rows[h];
+            for (let h = 0; h < (ev.rows || []).length; h++) {
+                const hr = ev.rows[h];
                 root.addRow(hr.who === "question" ? "asked" : String(hr.who), "", String(hr.text), false, -1, undefined, undefined, hr.sources ? { sources: JSON.stringify(hr.sources), citeMax: hr.cite_max, citeNotes: hr.cite_notes } : undefined);
             }
             break;
         case "state":
             root.state = Object.assign({}, root.state, ev);
             if (ev.recording === false) { root.micLevel = 0; root.systemLevel = 0; }
-            if (root.pendingJump && root.currentMeeting === root.pendingJump.meeting) { var jump = root.pendingJump.id; root.pendingJump = null; root.openLine(jump); }
+            if (root.pendingJump && root.currentMeeting === root.pendingJump.meeting) { const jump = root.pendingJump.id; root.pendingJump = null; root.openLine(jump); }
             break;
         case "levels": root.micLevel = Number(ev.mic) || 0; root.systemLevel = Number(ev.system) || 0; root.levels(root.micLevel, root.systemLevel); break;
         case "transcript.partial": root.pushLine(ev, true); break;
@@ -436,7 +436,7 @@ Item {
             root.viewingPast = false; root.pastNew = 0;
             root.quote = null; root.earlierItem = null;
             if (root.lastAsk && root.lastAsk.line) root.lastAsk = Object.assign({}, root.lastAsk, { line: "" });
-            for (var o = lines.count - 1; o >= 0; o--) {
+            for (let o = lines.count - 1; o >= 0; o--) {
                 if (["asked", "answer", "notice", "error"].indexOf(lines.get(o).who) < 0) lines.remove(o);
                 else if (lines.get(o).who === "answer") lines.setProperty(o, "changedAfter", true);
             }
@@ -445,8 +445,8 @@ Item {
             break;
         case "transcript.relabel":
             if (String(ev.meeting || "") !== root.currentMeeting) break;
-            for (var r = lines.count - 1; r >= 0; r--) {
-                var row = lines.get(r);
+            for (let r = lines.count - 1; r >= 0; r--) {
+                const row = lines.get(r);
                 if (row.who === "mic" && row.t0 === Number(ev.t0) && row.t1 === Number(ev.t1)) {
                     lines.setProperty(r, "who", String(ev.who || "room"));
                     break;
@@ -482,7 +482,7 @@ Item {
         case "speakers.renamed": root.speakerRenamed(ev); root.speakerRenamedFor(ev.meeting); break;
         case "profiles.indexed": root.refreshProfiles(); break;   // a project folder scan finished (#180)
         case "transcript.edited":
-            for (var e = 0; e < lines.count; e++) {
+            for (let e = 0; e < lines.count; e++) {
                 if (lines.get(e).who === "answer") lines.setProperty(e, "changedAfter", true);
                 if (lines.get(e).lineId !== ev.id) continue;
                 lines.setProperty(e, "body", String(ev.text));
@@ -492,7 +492,7 @@ Item {
             if (root.now.body !== "") root.now = Object.assign({}, root.now, { changedAfter: true });
             break;
         case "transcript.bookmarked":
-            for (var b = 0; b < lines.count; b++) if (lines.get(b).lineId === ev.id) lines.setProperty(b, "bookmarked", ev.on === true);
+            for (let b = 0; b < lines.count; b++) if (lines.get(b).lineId === ev.id) lines.setProperty(b, "bookmarked", ev.on === true);
             break;
         case "notice": if (ev.kind === "providers") root.providerNotice = String(ev.text || ""); else root.addRow("notice", "", String(ev.text || ""), false); break;
         case "items.updated": if (ev.meeting === root.state.meeting) root.refreshItems(ev.meeting); root.itemsChangedFor(ev.meeting); break;
@@ -526,8 +526,8 @@ Item {
             root.fallbackUsed(String(ev.work || ""), String(ev.provider || ""), String(ev.model || ""), String(ev.failed || ""), String(ev.reason || ""));
             break;
         case "error":
-            var meeting = String(ev.meeting || "");
-            var message = String(ev.message || "");
+            const meeting = String(ev.meeting || "");
+            const message = String(ev.message || "");
             if (meeting !== "") root.meetingError(meeting, message);
             if (meeting === "" || meeting === root.currentMeeting) root.addRow("error", "", message, false);
             break;
@@ -538,8 +538,8 @@ Item {
         if (String(ev.meeting || "") !== root.currentMeeting) return;
         var key = String(ev.key), name = String(ev.name || ""), old = null;
         if (name === "") name = key === "them" ? "" : "Speaker " + (Number(key) + 1);   // the daemon's own default label
-        for (var i = 0; i < lines.count; i++) {
-            var row = lines.get(i);
+        for (let i = 0; i < lines.count; i++) {
+            const row = lines.get(i);
             if (row.who === "answer") lines.setProperty(i, "changedAfter", true);
             if (row.who !== "system" || row.speakerKey !== key) continue;
             if (old === null) old = row.speaker;
@@ -588,13 +588,13 @@ Item {
                 root.refresh();
                 root.rebuild();
             } else {
-                var p = root.pending;
+                const p = root.pending;
                 root.pending = ({});
                 root.state = ({});
                 root.settingsReady = false;
                 root.resetSession();
                 // after the reset, so an answer that was in flight leaves its error (and Retry) in NOW
-                for (var id in p) if (typeof p[id] === "function") p[id]({ ok: false, error: "disconnected" });
+                for (let id in p) if (typeof p[id] === "function") p[id]({ ok: false, error: "disconnected" });
                 retry.interval = root.delay;
                 root.delay = Math.min(5000, root.delay * 2);
                 retry.restart();
@@ -648,9 +648,9 @@ Item {
                 root.send(opts.deleteCmd, args, function(r) {
                     var deleted = r.ok && (!r.data || r.data.deleted !== false);
                     if (!deleted) {
-                        var err = !r.ok ? root.plainError(r.error || "Delete failed.") : String((r.data && r.data.cleanup_error) || "Delete failed.");
-                        var retained = (r.data && r.data.cleanup && Array.isArray(r.data.cleanup.retained)) ? r.data.cleanup.retained : [];
-                        var detail = err + (retained.length > 0 ? " Kept: " + retained.join(", ") + "." : "");
+                        const err = !r.ok ? root.plainError(r.error || "Delete failed.") : String((r.data && r.data.cleanup_error) || "Delete failed.");
+                        const retained = (r.data && r.data.cleanup && Array.isArray(r.data.cleanup.retained)) ? r.data.cleanup.retained : [];
+                        const detail = err + (retained.length > 0 ? " Kept: " + retained.join(", ") + "." : "");
                         if (opts.onError) opts.onError(detail);
                         done(false, detail, useToken);
                         return;

@@ -546,9 +546,9 @@ Item {
     onSelectedIdChanged: root.recipesOpen = false
     function capHeadings(md) {
         var lines = String(md).split("\n"), out = [], fence = "";   // the open fence's marker: only the same marker closes it
-        for (var i = 0; i < lines.length; i++) {
-            var line = lines[i], heading = fence ? null : line.match(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
-            var mark = line.match(/^ {0,3}(```|~~~)/);
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i], heading = fence ? null : line.match(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
+            const mark = line.match(/^ {0,3}(```|~~~)/);
             if (mark && (!fence || mark[1] === fence)) { fence = fence ? "" : mark[1]; out.push(line); }
             else if (heading && heading[1].replace(/\*\*/g, "").trim() !== "") out.push("", "**" + heading[1].replace(/\*\*/g, "") + "**", "");
             else out.push(line);
@@ -683,8 +683,8 @@ Item {
         root.reload();
         root.client.send("providers.list", {}, function(r) { if (r.ok) root.providers = r.data || []; });
         if (root.tab === "providers") {
-            var request = ++root.statusRequest;
-            root.client.send("providers.status", {}, function(r) { if (r.ok && root.statusRequest === request) { var m = {}; (r.data || []).forEach(function(row) { m[row.id] = row; }); root.status = m; } });
+            const request = ++root.statusRequest;
+            root.client.send("providers.status", {}, function(r) { if (r.ok && root.statusRequest === request) { const m = {}; (r.data || []).forEach(function(row) { m[row.id] = row; }); root.status = m; } });
             root.client.send("presets.list", {}, function(r) { if (r.ok) root.presets = r.data || []; });
         }
         if (root.tab === "settings") root.client.refreshVoice();

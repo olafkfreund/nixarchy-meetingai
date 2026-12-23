@@ -141,7 +141,7 @@ BarWidget {
             text: "\u{F0C46}"   // nf-md-calendar_text_outline: meeting notes (the microphone_message glyph read as a bug at bar size)
             active: client.recording
             dimmed: !client.connected
-            tooltipText: !client.connected ? "Meeting AI: daemon not running" : (client.recording ? "Taking notes · " + root.timer + " · " + root.windowTip : root.finishing ? "Meeting AI: finishing the recording" : calls.call !== "none" ? root.callTip : "Meeting AI")
+            tooltipText: !client.connected ? "Meeting AI: daemon not running" : (client.recording ? "Taking notes · " + root.timer + " · " + root.windowTip : root.finishing ? "Meeting AI: finishing the recording" : root.calls.call !== "none" ? root.callTip : "Meeting AI")
             onPressed: function(b) {
                 if (b === Qt.RightButton) root.run("omarchy-shell meetingai toggle");
                 else { root.menuOpen = !root.menuOpen; root.confirmQuit = false; }
@@ -150,13 +150,13 @@ BarWidget {
 
         Rectangle {   // filled red and pulsing while recording (steady while finishing); outlined = a call; dim = maybe
             id: dot
-            visible: root.busy || calls.call !== "none"
+            visible: root.busy || root.calls.call !== "none"
             width: Style.space(11); height: width; radius: width / 2
             anchors.verticalCenter: parent.verticalCenter
-            color: root.busy ? rec.red : calls.call === "maybe" ? Commons.Color.bar.text : "transparent"
-            border.width: !root.busy && calls.call === "call" ? Math.max(1, Math.round(Style.space(2))) : 0
+            color: root.busy ? rec.red : root.calls.call === "maybe" ? Commons.Color.bar.text : "transparent"
+            border.width: !root.busy && root.calls.call === "call" ? Math.max(1, Math.round(Style.space(2))) : 0
             border.color: rec.red
-            opacity: root.pulsing ? root.pulse : (!root.busy && calls.call === "maybe" ? 0.35 : 1)
+            opacity: root.pulsing ? root.pulse : (!root.busy && root.calls.call === "maybe" ? 0.35 : 1)
         }
         Text {
             visible: client.recording
@@ -283,7 +283,7 @@ BarWidget {
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
                 onClicked: function(m) {
-                    if (m.button === Qt.RightButton) CallOffer.dismissed = calls.since || 1;
+                    if (m.button === Qt.RightButton) CallOffer.dismissed = root.calls.since || 1;
                     else root.takeNotes();
                 }
             }

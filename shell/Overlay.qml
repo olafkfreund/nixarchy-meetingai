@@ -359,8 +359,8 @@ Item {
         if (clear) { if (live) { root.liveModels = []; root.liveModelsError = ""; } else { root.models = []; root.modelsError = ""; } }
         if (p === "") return;
         if (p.indexOf("custom-") === 0) {   // a custom endpoint has no model list: show the provider's own model
-            var row = root.providers.filter(function(x) { return x.id === p; })[0];
-            var own = row && row.model ? [String(row.model)] : [];
+            const row = root.providers.filter(function(x) { return x.id === p; })[0];
+            const own = row && row.model ? [String(row.model)] : [];
             if (live) { root.liveModels = own; root.resetLive = ""; } else { root.models = own; root.resetChat = ""; }
             return;
         }
@@ -375,7 +375,7 @@ Item {
     }
     function refreshStatus() {
         var request = ++root.pstatusRequest;
-        backend.send("providers.status", {}, function(s) { if (s.ok && root.pstatusRequest === request) { var m = {}; (s.data || []).forEach(function(row) { m[row.id] = row; }); root.pstatus = m; } });
+        backend.send("providers.status", {}, function(s) { if (s.ok && root.pstatusRequest === request) { const m = {}; (s.data || []).forEach(function(row) { m[row.id] = row; }); root.pstatus = m; } });
     }
     function fix(id) { var s = root.pstatus[id]; return s && s.state !== "ready" && s.login ? " Fix: " + s.login + "." : ""; }
     function setProvider(live, id) {   // the provider pickers, and tests/harness-providers.qml
@@ -460,7 +460,7 @@ Item {
         onWidthChanged: syncArea()
         onHeightChanged: syncArea()
         onScreenChanged: syncArea()
-        Connections { target: win.screen; ignoreUnknownSignals: true; function onWidthChanged() { win.syncArea(); } function onHeightChanged() { win.syncArea(); } }
+        Connections { target: win.screen; ignoreUnknownSignals: true; function onWidthChanged() { win.syncArea(); } function onHeightChanged() { win.syncArea(); } }   // qmllint disable incompatible-type
         mask: Region { item: backend.recording || root.compact ? card : full }
         Item { id: full; anchors.fill: parent }
         Rectangle { objectName: "scrim"; visible: !backend.recording && !root.compact; anchors.fill: parent; color: Commons.Color.menu.scrim }

@@ -197,7 +197,7 @@ Item {
         var command = ["notify-send", "-a", "nixarchy-meetingai", "-A", action + "=" + label];
         if (action !== "no" && action !== "keep") command.push("-A", "no=" + (action === "discard" ? "Keep" : "Not now"));
         if (timeoutMs !== undefined) command.push("-t", String(timeoutMs));
-        command.push("nixarchy-meetingai", body);
+        command.push("--", "nixarchy-meetingai", body);
         var p = notifier.createObject(root, {
             command: command,
             running: true,
@@ -324,7 +324,7 @@ Item {
     IpcHandler {
         target: "meetingai"
         function offer(): string {
-            calls.reloadNow();   // an IPC may beat the file watcher
+            root.calls.reloadNow();   // an IPC may beat the file watcher
             root.checkHandoff();
             return root.react();
         }
