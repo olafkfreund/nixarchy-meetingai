@@ -1662,6 +1662,65 @@ async fn an_ask_over_interviews_passes_the_verdict_guard() {
     assert!(body.contains("Some excerpts are from interviews"));
 }
 
+/// Change the mode a stored meeting was recorded in.
+fn set_saved_mode(d: &Arc<Daemon>, meeting: &str, mode: MeetingMode) {
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute(
+            "UPDATE meetings SET mode=?2 WHERE id=?1",
+            rusqlite::params![meeting, mode.as_str()],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_ask_over_interviewer_mode_meetings_needs_no_candidate_for_the_guard() {
+    let d = daemon();
+    let m = ask_meeting(
+        &d,
+        "Kestrel interview",
+        "2026-01-01 10:00:00",
+        "kestrel notes",
+        &["kestrel answer"],
+        None,
+    );
+    set_saved_mode(&d, &m, MeetingMode::Interviewer);
+    let request = reply_test_provider(
+        &d,
+        "previous answer contained an assessment",
+        "A strong candidate: hire [M1].",
+        Duration::ZERO,
+    )
+    .await;
+    // The answer first: without a retry the marker never comes.
+    let err = d
+        .handle("meetings.ask", json!({"question": "kestrel"}), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err, guard::WITHHELD);
+    let body = sent_request(request).await;
+    assert!(body.contains("Some excerpts are from interviews"));
+
+    // In Interview mode the user is the candidate: no limits.
+    set_saved_mode(&d, &m, MeetingMode::Interview);
+    let request = reply_test_provider(
+        &d,
+        "kestrel",
+        "A strong candidate: hire [M1].",
+        Duration::ZERO,
+    )
+    .await;
+    let r = d
+        .handle("meetings.ask", json!({"question": "kestrel"}), None)
+        .await
+        .unwrap();
+    assert_eq!(r["answer"], "A strong candidate: hire [M1].");
+    let body = sent_request(request).await;
+    assert!(!body.contains("Some excerpts are from interviews"));
+}
+
 #[tokio::test]
 async fn meetings_ask_leaves_the_live_session_alone() {
     let d = daemon();
@@ -6456,6 +6515,115 @@ fn generated_questions_that_judge_are_dropped() {
     assert!(!judges("Describe the migration.", Some("rust")));
 }
 
+/// A candidate with one document and one old generated question, and a model that answers `reply`.
+async fn question_bank(reply: Value) -> (Arc<Daemon>, String) {
+    let d = daemon();
+    let candidate = {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let candidate = candidates::create(c, "Workshop Guest").unwrap().id;
+        candidates::add_document(
+            c,
+            &candidate,
+            "cv",
+            "cv.txt",
+            "Led the kiln rebuild project last year.",
+            None,
+            "text/plain",
+        )
+        .unwrap();
+        let source = "Led the kiln rebuild project";
+        candidates::add_question(c, &candidate, "Old question?", source, None).unwrap();
+        candidate
+    };
+    // The stub thread is left to itself: these tests look only at what is stored.
+    reply_test_provider(
+        &d,
+        "interview questions",
+        &reply.to_string(),
+        Duration::ZERO,
+    )
+    .await;
+    (d, candidate)
+}
+
+fn question_texts(d: &Daemon, candidate: &str) -> Vec<String> {
+    let g = d.inner.lock();
+    let stored = candidates::questions(g.db.connection(), candidate).unwrap();
+    stored.into_iter().map(|q| q.text).collect()
+}
+
+fn generated(text: &str) -> Value {
+    json!({"text": text, "source": "Led the kiln rebuild project"})
+}
+
+async fn generate_keeps_the_old_question(reply: Value) {
+    let (d, candidate) = question_bank(reply).await;
+    let result = d.questions_generate(&candidate).await.unwrap();
+    assert_eq!(result["questions"], json!([]));
+    assert_eq!(question_texts(&d, &candidate), ["Old question?"]);
+}
+
+#[tokio::test]
+async fn a_reply_with_empty_text_keeps_the_old_questions() {
+    generate_keeps_the_old_question(json!([generated(" ")])).await;
+}
+
+#[tokio::test]
+async fn a_usable_question_after_the_first_twelve_keeps_the_old_questions() {
+    let unquoted = json!({"text": "Why?", "source": "not a quote from the document"});
+    let mut reply = vec![unquoted; 12];
+    reply.push(generated("Which part was hardest?"));
+    generate_keeps_the_old_question(json!(reply)).await;
+}
+
+#[tokio::test]
+async fn a_judging_reply_keeps_the_old_questions() {
+    let mut entry = generated("Which part was hardest?");
+    entry["competency"] = json!("culture fit");
+    generate_keeps_the_old_question(json!([entry])).await;
+}
+
+#[tokio::test]
+async fn a_failed_save_keeps_exactly_the_old_questions() {
+    let reply = json!([generated("First?"), generated("Second?")]);
+    let (d, candidate) = question_bank(reply).await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_second BEFORE INSERT ON interview_questions
+             WHEN NEW.text = 'Second?' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    assert!(d.questions_generate(&candidate).await.is_err());
+    assert_eq!(question_texts(&d, &candidate), ["Old question?"]);
+}
+
+#[tokio::test]
+async fn a_usable_reply_replaces_only_the_unused_questions() {
+    let (d, candidate) = question_bank(json!([generated("New question?")])).await;
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        candidates::add_question(c, &candidate, "By hand?", "manual", None).unwrap();
+        let source = "Led the kiln rebuild project";
+        let noted = candidates::add_question(c, &candidate, "Noted?", source, None).unwrap();
+        c.execute(
+            "UPDATE interview_questions SET note = 'seen' WHERE id = ?1",
+            [&noted.id],
+        )
+        .unwrap();
+    }
+    let result = d.questions_generate(&candidate).await.unwrap();
+    assert_eq!(result["dropped"], json!(0));
+    assert_eq!(
+        question_texts(&d, &candidate),
+        ["By hand?", "Noted?", "New question?"]
+    );
+}
+
 #[test]
 fn question_sources_ignore_case_whitespace_and_soft_hyphens() {
     assert_eq!(
@@ -6481,6 +6649,10 @@ fn kept_chunks(d: &Daemon, m: &str) -> Vec<super::super::audio_store::Chunk> {
 
 async fn stop_and_settle(d: &Arc<Daemon>) {
     d.handle("record.stop", json!({}), None).await.unwrap();
+    settle(d).await;
+}
+
+async fn settle(d: &Arc<Daemon>) {
     // 30 s: a stop takes about 3 s unloaded, much longer under a busy CI host.
     for _ in 0..1200 {
         let settled = {
@@ -9594,25 +9766,34 @@ async fn cancel_or_a_new_session_drops_a_send_still_preparing() {
 #[tokio::test]
 async fn ask_line_rejects_unknown_and_other_interview_before_changing_turn() {
     let d = daemon();
-    let (other_line, current_line, past_line) = {
+    let (other_line, unlinked_line, current_line, past_line) = {
         let mut g = d.inner.lock();
         let c = g.db.connection();
         let current = meetings::start(c, "Open", "", "en", None, MeetingMode::Interviewer).unwrap();
         let other = meetings::start(c, "Other", "", "en", None, MeetingMode::Interview).unwrap();
         let current_line = meetings::add_line(c, &current, "them", None, "open", 0.0, 1.0).unwrap();
         let other_line = meetings::add_line(c, &other, "them", None, "secret", 0.0, 1.0).unwrap();
+        // Recorded in Interviewer mode, without a candidate.
+        let unlinked =
+            meetings::start(c, "Unlinked", "", "en", None, MeetingMode::Interviewer).unwrap();
+        let unlinked_line =
+            meetings::add_line(c, &unlinked, "them", None, "secret", 0.0, 1.0).unwrap();
         let past = meetings::start(c, "Past", "", "en", None, MeetingMode::General).unwrap();
         let past_line = meetings::add_line(c, &past, "them", None, "old", 0.0, 1.0).unwrap();
         let candidate = candidates::create(c, "Ada").unwrap();
         candidates::link_meeting(c, &candidate.id, &other).unwrap();
         g.meeting_id = Some(current);
         g.settings.meeting_mode = MeetingMode::Interviewer;
-        (other_line, current_line, past_line)
+        (other_line, unlinked_line, current_line, past_line)
     };
     let before = d.now_get();
     for (line, expected) in [
         ("missing", "That line no longer exists."),
         (&other_line, "Open that interview to ask about its lines."),
+        (
+            &unlinked_line,
+            "Open that interview to ask about its lines.",
+        ),
     ] {
         assert_eq!(
             d.handle("chat.send", json!({"text":"Explain", "line":line}), None)
@@ -12412,6 +12593,182 @@ async fn agent_writes_in_an_interview_pass_the_guard() {
     assert_eq!(err, guard::WITHHELD);
 }
 
+#[tokio::test]
+async fn agent_writes_pass_the_guard_in_interviewer_mode_without_a_candidate() {
+    let d = daemon();
+    let (meeting, _) = write_meeting(&d, &["hello"]);
+    d.inner.lock().settings.mcp_allow_write = true;
+    set_saved_mode(&d, &meeting, MeetingMode::Interviewer);
+    let create = json!({"meeting": meeting, "kind": "action", "text": "a strong candidate"});
+    let err = d
+        .handle("items.create", create, Some("agent"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, guard::WITHHELD);
+
+    // The link of a filed item is text too.
+    let create = json!({"meeting": meeting, "kind": "action", "text": "send the task"});
+    let item = d.handle("items.create", create, None).await.unwrap();
+    let filed = |link: &str| json!({"id": item["id"], "filed": link});
+    let err = d
+        .handle(
+            "items.update",
+            filed("https://example.test/strong-candidate"),
+            Some("agent"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, guard::WITHHELD);
+    d.handle(
+        "items.update",
+        filed("https://example.test/issues/7"),
+        Some("agent"),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn agent_writes_pass_the_guard_after_a_switch_to_interviewer_mode() {
+    let d = daemon();
+    let (meeting, _) = write_meeting(&d, &["hello"]);
+    let create = json!({"meeting": meeting, "kind": "action", "text": "a strong candidate"});
+    {
+        let mut g = d.inner.lock();
+        g.settings.mcp_allow_write = true;
+        g.settings.meeting_mode = MeetingMode::Interviewer;
+        g.meeting_id = Some(meeting);
+    }
+    let err = d
+        .handle("items.create", create.clone(), Some("agent"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, guard::WITHHELD);
+    // Once it is not the running meeting, its saved mode (General) decides.
+    d.inner.lock().meeting_id = None;
+    d.handle("items.create", create, Some("agent"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_agents_speaker_name_in_an_interview_passes_the_guard() {
+    let d = daemon();
+    let (meeting, _) = write_meeting(&d, &["hello"]);
+    {
+        let mut g = d.inner.lock();
+        g.settings.mcp_allow_write = true;
+        let c = g.db.connection();
+        let cand = candidates::create(c, "Avery Example").unwrap();
+        candidates::link_meeting(c, &cand.id, &meeting).unwrap();
+    }
+    let rename = |name: &str| json!({"meeting": meeting, "key": "0", "name": name});
+    let err = d
+        .handle("speakers.rename", rename("Guest 3/10"), Some("agent"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, guard::WITHHELD);
+    d.handle("speakers.rename", rename("Avery Example"), Some("agent"))
+        .await
+        .unwrap();
+    // The owner may set any name.
+    d.handle("speakers.rename", rename("Guest 3/10"), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_chat_about_a_reopened_interviewer_mode_meeting_passes_the_guard() {
+    let d = daemon();
+    let m = ask_meeting(
+        &d,
+        "Kestrel interview",
+        "2026-01-01 10:00:00",
+        "kestrel notes",
+        &["kestrel answer"],
+        None,
+    );
+    set_saved_mode(&d, &m, MeetingMode::Interviewer);
+    let _request = reply_test_provider(
+        &d,
+        "previous answer contained an assessment",
+        "A strong candidate: hire.",
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(d.inner.lock().settings.meeting_mode, MeetingMode::General);
+    d.handle("session.restore", json!({"id": m}), None)
+        .await
+        .unwrap();
+    let mut events = d.subscribe();
+    d.handle("chat.send", json!({"text": "How did it go?"}), None)
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event["event"] == "answer.done" || event["event"] == "answer.error" {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("the answer never ended");
+    assert_eq!(event["event"], "answer.error", "{event}");
+    assert_eq!(event["message"], guard::WITHHELD);
+}
+
+#[tokio::test]
+async fn answers_are_guarded_by_the_open_meeting_or_the_open_chat() {
+    let d = daemon();
+    let mut meetings = Vec::new();
+    for (mode, guarded) in [
+        (MeetingMode::Interviewer, true),
+        (MeetingMode::General, false),
+        (MeetingMode::Interview, false),
+    ] {
+        let m = ask_meeting(&d, "Orbit", "2026-01-01 10:00:00", "n", &["hello"], None);
+        set_saved_mode(&d, &m, mode);
+        d.handle("session.restore", json!({"id": m}), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            Daemon::answers_guarded(&d.inner.lock()),
+            guarded,
+            "{mode:?}"
+        );
+        meetings.push((m, mode, guarded));
+    }
+    d.handle("session.new", json!({}), None).await.unwrap();
+    assert!(!Daemon::answers_guarded(&d.inner.lock()));
+    for (m, mode, guarded) in meetings {
+        d.handle("session.new", json!({}), None).await.unwrap();
+        let chat = {
+            let mut g = d.inner.lock();
+            let chat = seed_finished_chat(&mut g, "What about the orbit?");
+            g.db.connection()
+                .execute(
+                    "INSERT INTO meeting_conversations(meeting_id,conversation_id) VALUES(?1,?2)",
+                    [&m, &chat],
+                )
+                .unwrap();
+            chat
+        };
+        d.handle("session.new", json!({}), None).await.unwrap();
+        d.handle("session.restore", json!({"id": chat}), None)
+            .await
+            .unwrap();
+        let g = d.inner.lock();
+        assert!(g.resume_meeting.is_none());
+        assert_eq!(g.chat.conversation_id(), Some(chat.as_str()));
+        assert_eq!(Daemon::answers_guarded(&g), guarded, "{mode:?}");
+        assert!(
+            !Daemon::guarded(&g),
+            "consent does not follow the saved mode"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_write_reads_the_switch_under_its_own_lock() {
     let d = daemon();
@@ -14557,6 +14914,61 @@ async fn a_pause_that_finishes_after_stop_and_start_never_pauses_the_next_record
         assert!(!g.recording.as_ref().unwrap().pause.paused());
     }
     d.handle("record.stop", json!({}), None).await.unwrap();
+}
+
+/// Starts a recording whose sources stay "opening" until the sender is used.
+async fn held_start(
+    d: &Arc<Daemon>,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<Value, String>>,
+) {
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *d.open_hold.lock() = Some(hold);
+    let daemon = d.clone();
+    let start = tokio::spawn(async move { daemon.handle("record.start", json!({}), None).await });
+    while d.inner.lock().recording.is_none() {
+        if start.is_finished() {
+            panic!("the start ended early: {:?}", start.await);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (release, start)
+}
+
+#[tokio::test]
+async fn the_clock_starts_when_the_sources_are_open() {
+    let d = daemon();
+    let mut first = None;
+    for meeting in ["new", "resumed"] {
+        let (release, start) = held_start(&d).await;
+        let released = Instant::now();
+        release.send(()).unwrap();
+        start.await.unwrap().unwrap();
+        let started = d.inner.lock().recording.as_ref().unwrap().started;
+        assert!(
+            started >= released,
+            "{meeting}: the clock started {:?} before the sources were open",
+            released - started
+        );
+        let id = d.inner.lock().meeting_id.clone();
+        assert_eq!(first.get_or_insert(id.clone()), &id, "{meeting}");
+        stop_and_settle(&d).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_the_sources_open_records_no_time() {
+    let d = daemon();
+    for (meeting, before) in [("new", 0.0), ("resumed", 60.0)] {
+        d.inner.lock().last_elapsed = before;
+        let (release, start) = held_start(&d).await;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        release.send(()).unwrap();
+        start.await.unwrap().unwrap();
+        settle(&d).await;
+        assert_eq!(d.inner.lock().last_elapsed, before, "{meeting}");
+    }
 }
 
 #[tokio::test]
@@ -16756,6 +17168,76 @@ async fn late_delta_of_an_old_turn_is_dropped() {
     assert_eq!(d.inner.lock().chat.answer(), "");
     assert_eq!(saved(&d), "current");
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn an_automatic_question_never_stops_a_running_answer() {
+    let d = daemon();
+    let id = local_custom(&d, "openai", "http://127.0.0.1:9/v1").await;
+    {
+        let mut g = d.inner.lock();
+        g.settings.live_provider = id;
+        g.recording = Some(reserved_recording());
+    }
+    let running = answering(&d, "the user's question");
+    let mut events = d.subscribe();
+    let turn = d.begin_send(
+        "automatic question".into(),
+        None,
+        true,
+        false,
+        None,
+        None,
+        false,
+        false,
+        None,
+        false,
+        None,
+        None,
+        Vec::new(),
+        false,
+    );
+    assert_eq!(turn, Ok(None));
+    let g = d.inner.lock();
+    assert_eq!(g.turn, running);
+    assert!(g.chat.is_streaming());
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event["event"], "answer.done", "{event}");
+    }
+}
+
+#[tokio::test]
+async fn only_claude_code_is_told_about_the_research_tools() {
+    let d = daemon();
+    let request = reply_test_provider(&d, "kiln question", "ok", Duration::ZERO).await;
+    let (_, folder) = index_project(&d, "Work", "The kiln relay is blue.").await;
+    d.handle("profiles.select", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    {
+        let mut g = d.inner.lock();
+        g.settings.research_tools = true;
+        assert!(d.research_tools_enabled(&g, false, false).is_some());
+    }
+    let preview = d
+        .handle(
+            "prompts.preview",
+            json!({"kind": "recipe", "recipe": recipe_id(&d, 0)}),
+            None,
+        )
+        .await
+        .unwrap();
+    d.handle("chat.send", json!({"text": "kiln question"}), None)
+        .await
+        .unwrap();
+    let sent = sent_request(request).await;
+    let told = |text: &str| text.contains("read-only research tools");
+    assert_eq!(
+        (told(&sent), told(preview["system"].as_str().unwrap())),
+        (false, false),
+        "(request, preview)"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[tokio::test]

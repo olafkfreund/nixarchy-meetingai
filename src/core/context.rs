@@ -216,7 +216,7 @@ pub fn import(path: &Path) -> Result<Attachment, String> {
     Ok(item)
 }
 
-/// Decode, shrink to fit 1920x1920 and re-encode as base64 PNG.
+/// Decode, shrink a picture larger than 1920x1920 to fit, and re-encode as base64 PNG.
 fn encode_image(bytes: &[u8]) -> Result<String, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -229,7 +229,11 @@ fn encode_image(bytes: &[u8]) -> Result<String, String> {
     let decoded = reader
         .decode()
         .map_err(|e| format!("Could not read the image: {e}"))?;
-    let small = decoded.thumbnail(1920, 1920);
+    let small = if decoded.width() > 1920 || decoded.height() > 1920 {
+        decoded.thumbnail(1920, 1920)
+    } else {
+        decoded
+    };
     let mut png = Vec::new();
     small
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -425,6 +429,13 @@ mod tests {
         );
     }
 
+    /// Width and height of the picture that is sent to the model.
+    fn size(a: &Attachment) -> (u32, u32) {
+        let png = STANDARD.decode(a.image.as_ref().unwrap()).unwrap();
+        let picture = image::load_from_memory(&png).unwrap();
+        (picture.width(), picture.height())
+    }
+
     #[test]
     fn imports_png_and_rejects_fake_image() {
         let path = temp("png");
@@ -433,6 +444,11 @@ mod tests {
             .unwrap();
         let a = import(&path).unwrap();
         assert!(a.image.is_some() && a.text.is_empty());
+        assert_eq!(size(&a), (3, 1));
+        image::GrayImage::from_pixel(2000, 1000, image::Luma([77]))
+            .save(&path)
+            .unwrap();
+        assert_eq!(size(&import(&path).unwrap()), (1920, 960));
         std::fs::write(&path, "not a picture").unwrap();
         assert!(import(&path).is_err());
     }

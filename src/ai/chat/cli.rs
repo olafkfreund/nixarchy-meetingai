@@ -497,6 +497,15 @@ pub async fn stream<F: Future<Output = ()>>(
     })?
 }
 
+/// The prompt text about the research tools (#180), empty for a provider that does not get them.
+pub fn research_text(provider: &str, research: bool) -> &'static str {
+    if research && provider == "claude-sub" {
+        "\n\nYou have read-only research tools. Look things up in the user's project folder with project_search and project_read first; use other tools only when the folder does not answer. Name the tool or file behind each fact you got from a tool."
+    } else {
+        ""
+    }
+}
+
 async fn stream_turn<F: Future<Output = ()>>(
     config: &ProviderConfig,
     history: &[Message],
@@ -528,6 +537,7 @@ async fn stream_turn<F: Future<Output = ()>>(
     let dir = TempDir::new()?;
     let (program, args, payload) = match kind {
         Kind::Claude => {
+            let system = system + research_text(&config.id, context.research.is_some());
             let file = dir.write("system.md", system.as_bytes())?;
             let mcp = match &context.research {
                 Some(_) => {
@@ -968,6 +978,16 @@ mod tests {
             Some(CliEvent::Failed("nope".into()))
         );
         assert_eq!(parse_line(Kind::Codex, "not json"), None);
+    }
+
+    #[test]
+    fn only_claude_code_gets_the_research_text() {
+        let text = research_text("claude-sub", true);
+        assert!(text.starts_with("\n\nYou have read-only research tools."));
+        assert_eq!(research_text("claude-sub", false), "");
+        for other in ["codex-sub", "custom-1"] {
+            assert_eq!(research_text(other, true), "", "{other}");
+        }
     }
 
     #[test]

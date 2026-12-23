@@ -564,6 +564,8 @@ struct OpenChunk {
     samples: Vec<f32>,
     sound: usize,
     quiet: usize,
+    /// Holds what follows a cut at the length limit, so less sound is enough to keep it.
+    continued: bool,
 }
 impl OpenChunk {
     fn from_samples(start: f64, samples: Vec<f32>) -> Self {
@@ -572,6 +574,7 @@ impl OpenChunk {
             samples: Vec::with_capacity(samples.len()),
             sound: 0,
             quiet: 0,
+            continued: true,
         };
         for sample in samples {
             chunk.add(sample, sample.abs() > SOUND_LEVEL);
@@ -591,7 +594,12 @@ impl OpenChunk {
     }
     /// Ends the utterance; clicks and breaths are dropped.
     fn close(self, channel: u8, end: f64) -> Option<BatchChunk> {
-        (self.samples.len() >= SHORTEST && self.sound >= MIN_SOUND_SAMPLES).then_some((
+        let min_sound = if self.continued {
+            SHORTEST
+        } else {
+            MIN_SOUND_SAMPLES
+        };
+        (self.samples.len() >= SHORTEST && self.sound >= min_sound).then_some((
             channel,
             self.start,
             end,
@@ -635,14 +643,13 @@ impl BatchChunks {
                         }
                     }
                 };
+                // The other side speaks again after a cut.
+                if chunk.continued && chunk.sound == 0 && sounding {
+                    self.opened[channel] = true;
+                }
                 if chunk.add(value, sounding) {
-                    let cut = if chunk.quiet >= QUIET_CLOSE {
-                        chunk.samples.len()
-                    } else {
-                        quiet_cut(&chunk.samples)
-                    };
-                    if cut < chunk.samples.len() {
-                        let tail = chunk.samples.split_off(cut);
+                    if chunk.quiet < QUIET_CLOSE {
+                        let tail = chunk.samples.split_off(quiet_cut(&chunk.samples));
                         let cut_time = (frame + 1 - tail.len()) as f64 / rate;
                         let next = OpenChunk::from_samples(cut_time, tail);
                         chunk.sound -= next.sound;
@@ -2151,6 +2158,61 @@ mod tests {
             rest[0].1,
             ready[0].2
         );
+    }
+
+    /// Stereo PCM with the microphone channel only: `(milliseconds, sounding)` spans.
+    fn mic(spans: &[(usize, bool)]) -> Vec<i16> {
+        let flat = spans
+            .iter()
+            .flat_map(|&(ms, on)| std::iter::repeat_n(on, ms * 16));
+        flat.enumerate()
+            .flat_map(|(i, on)| {
+                let v = if on { 0.2 } else { 0.0 } * (i as f32 * 0.1).sin().signum();
+                [(v * f32::from(i16::MAX)) as i16, 0]
+            })
+            .collect()
+    }
+
+    fn pieces(spans: &[(usize, bool)]) -> (Vec<super::BatchChunk>, usize) {
+        let mut chunks = BatchChunks::default();
+        let ready = chunks.push(&mic(spans));
+        (ready, chunks.finish().len())
+    }
+
+    #[test]
+    fn a_short_word_after_a_cut_at_a_pause_is_kept() {
+        let (ready, rest) = pieces(&[(14_700, true), (150, false), (150, true), (1_000, false)]);
+        assert_eq!((ready.len(), rest), (2, 0));
+        assert!((ready[1].1 - 14.75).abs() < 0.06, "start {}", ready[1].1);
+    }
+
+    #[test]
+    fn a_short_word_after_a_cut_at_the_limit_is_kept() {
+        let (ready, rest) = pieces(&[(15_150, true), (1_000, false)]);
+        assert_eq!((ready.len(), rest), (2, 0));
+        assert!((ready[1].1 - 15.0).abs() < 0.001, "start {}", ready[1].1);
+    }
+
+    #[test]
+    fn silence_and_clicks_after_a_cut_add_nothing() {
+        let (ready, rest) = pieces(&[(14_900, true), (1_100, false)]);
+        assert_eq!((ready.len(), rest), (1, 0));
+        let (ready, rest) = pieces(&[(15_000, true), (200, false), (50, true), (1_000, false)]);
+        assert_eq!((ready.len(), rest), (1, 0));
+    }
+
+    #[test]
+    fn the_first_sound_after_a_cut_is_announced() {
+        let pcm = mic(&[(15_000, true), (200, false), (100, true)]);
+        let (speech, rest) = pcm.split_at(15_000 * 32);
+        let (silence, sound) = rest.split_at(200 * 32);
+        let mut chunks = BatchChunks::default();
+        chunks.push(speech);
+        assert_eq!(chunks.take_opened(), [true, false]);
+        chunks.push(silence);
+        assert_eq!(chunks.take_opened(), [false, false]);
+        chunks.push(sound);
+        assert_eq!(chunks.take_opened(), [true, false]);
     }
 
     /// A held mic line may skip ahead of the open system chunk only while no closed system

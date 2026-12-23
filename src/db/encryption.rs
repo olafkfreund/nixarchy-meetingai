@@ -96,6 +96,7 @@ fn migrate(path: &Path, key: &[u8; 32]) -> Result<()> {
 
 /// Also returns the open lock: other openers wait until the caller drops it.
 pub(super) fn open(path: &Path) -> Result<(Connection, fs::File)> {
+    super::ready();
     let guard = lock(&side(path, ".open.lock"))?;
     let existed = path.exists();
     let mut file = open_private(path, false)?;
@@ -204,6 +205,7 @@ mod tests {
     #[test]
     fn plaintext_migration_preserves_rows_and_version() {
         let path = path();
+        crate::db::ready();
         let original = Connection::open(&path).unwrap();
         original.execute_batch(schema::SCHEMA).unwrap();
         original.execute_batch("PRAGMA user_version=7").unwrap();
@@ -326,6 +328,7 @@ mod tests {
     #[test]
     fn plaintext_reader_blocks_migration_until_closed() {
         let path = path();
+        crate::db::ready();
         let original = Connection::open(&path).unwrap();
         original.execute_batch("CREATE TABLE legacy (value TEXT); INSERT INTO legacy VALUES ('kept'); PRAGMA journal_mode=WAL").unwrap();
         let reader = Connection::open(&path).unwrap();
