@@ -25,7 +25,7 @@ impl Daemon {
                 .any(|row| row.id != id && row.data == shot.data);
             let export_error = tracked
                 .as_ref()
-                .filter(|_| folder.is_some() && !shared)
+                .filter(|_| !shared)
                 .and_then(|tracked| {
                     export::remove_tracked_shot(
                         tracked,
