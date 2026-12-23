@@ -293,6 +293,7 @@ above the question box to find the picker.
   meeting, a callout offers Discussed, Done or Not related (at most one every
   three minutes).
 - **Search:** recaps are searchable together with titles and transcripts.
+  Upper and lower case make no difference, also for letters such as å, ø and ö.
 - **Fewer, cleaner items.** When you stop, items that say the same thing
   are merged, an action that only restates a decision folds into it, and
   actions nobody took on go under a collapsed **Mentioned (n)** row (also
@@ -514,6 +515,9 @@ removes it. The row shows how many files are indexed.
 - AI agents can search and read the folder too, with the MCP tools
   `project_search` and `project_read` (`ctl --agent project.search` and
   `project.read`). They read only what the index holds.
+- When you delete the profile or clear its folder, the folder's text is
+  removed from the index files. What an earlier version left behind is removed
+  when the app starts.
 
 ### Research tools
 
@@ -673,7 +677,7 @@ skill for Claude Code, Codex and agy. Ask "show me my latest meeting notes",
 "what did we agree about X" or "search my meetings for Y"; the agent reads them
 through `nixarchy-meetingai ctl --agent`, which the app enforces: it refuses
 every command except reads and never shows local-only interviews. What it reads goes to that agent's
-own provider.
+own provider. An agent can find a meeting of any age by words in its title.
 
 With "Let AI agents change items and speaker names" on in Settings (or
 `settings.mcpAllowWrite = true`), an agent may also update and add action
