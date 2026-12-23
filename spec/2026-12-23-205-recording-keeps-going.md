@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 205
 intent: intent/2026-12-23-205-recording-keeps-going.md
 ---
