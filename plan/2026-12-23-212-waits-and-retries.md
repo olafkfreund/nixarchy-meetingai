@@ -307,8 +307,50 @@ part only, revert its commit; each step has its own.
 
 ## Deviations
 
-None yet.
+- The branch holds #208 and #209 before they are on `main`, so that all are tested together.
+- One commit per group (steps 1 to 3, 4 and 5, 6 and 7), because each group was built in one worktree. A
+  rollback of one step therefore reverts its neighbours too.
+- Step 1: the red cases and the guards of the export are in one list, so one failure shows all. The
+  test of the deleted interview links its meeting after `session.new`, which refuses a candidate that
+  already has an interview.
+- Step 5: the comment above the reuse of known attendees is corrected (b41b6b0).
 
 ## Evidence
 
+- 1: c776ba1
+- 1 red: `cargo test --lib, old behaviour` → export and candidate delete refused for another meeting's notes ("The notes are being written; try again in a moment."); an export of a meeting that is stopping or has rolling notes was allowed
+- 2: c776ba1
+- 2 red: `cargo test --lib while_it_runs, old behaviour` → transcript.edit, notes.edit and notes.restore gave no error; expected "This meeting is being transcribed again."
+- 3: c776ba1
+- 3 red: `cargo test --lib sweep_leaves_expired_audio, old behaviour` → "still in use": the audio was deleted
+- 4: c41a1b1
+- 4 red: `cargo test --lib a_failed_gmail_check, old behaviour` → left false, right true
+- 5: c41a1b1
+- 5 red: `cargo test --lib, old behaviour` → 0 passed, 3 failed; left [], right ["Kiran Rao"] (an invented name)
+- 6: cd3ee44
+- 6 red: `cargo test --lib a_lock_pause_from_a_capture, old behaviour` → left Some("locked"), right None
+- 7: cd3ee44
+- 7 red: `cargo test --lib a_notes_piece_and_its, old behaviour` → "a piece without its items was stored"
+- 8: b41b6b0
+- 9: `the full suite (all workspace tests, doc tests, clippy, fmt)` → on b41b6b0: library 1101 passed, 0 failed, 6 ignored; every other part exit 0, except one test of recap_rolling, which could not open a new database (the known rare error of #57, reopened with the log)
+- 9: `the test program recap_rolling, three more runs` → 9 passed, 0 failed, each time
+- O1: `cargo test --lib export` → passed
+- O2: `cargo test --lib a_candidate_is_deleted delete_waits_for_notes` → passed
+- O3: `cargo test --lib while_it_runs a_new_line_can_be` → passed
+- O4: `cargo test --lib sweep_` → passed
+- O5: `cargo test --lib gmail` → 6 passed
+- O6: `cargo test --lib, attendee and carry tests` → passed
+- O7: `cargo test --lib autoshots` → passed
+- O8: `cargo test --lib a_notes_piece_and_its` → passed
+
+Not proven here: a real slow `hyprctl` or lock screen, the real `gog`, and a model that writes notes
+for minutes.
+
 ## Review triage
+
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- Check agents, groups A and C: 0 findings; group A's list of the `notes` lock users was confirmed
+- Check agent, group B: 1 finding, an outdated comment, fixed (b41b6b0)
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 an export that waits behind another export while its meeting is stopped can show unmerged action items => rejected: an accepted limit of the spec; no data is lost, and the next export is complete
+- claude-diff r1 F2 Rollback speaks of one commit per step => rejected: Deviations names the one commit per group, and the approved text stays as it is
