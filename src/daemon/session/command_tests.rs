@@ -17638,6 +17638,7 @@ async fn reopened_meeting_is_left_when_the_next_one_fails_to_load() {
         let g = d.inner.lock();
         g.db.connection().execute_batch(sql).unwrap();
     };
+    let mut left_text = Vec::new();
     let mut without_state = Vec::new();
     for (table, id) in [
         ("meeting_speakers", &next),
@@ -17650,11 +17651,19 @@ async fn reopened_meeting_is_left_when_the_next_one_fails_to_load() {
         let result = d.handle("session.restore", json!({"id": id}), None).await;
         sql(&format!("ALTER TABLE away RENAME TO {table}"));
         assert!(result.unwrap_err().contains(table));
+        {
+            // Text left here would no longer count as local-only.
+            let g = d.inner.lock();
+            if !g.transcript.is_empty() || !g.sources.is_empty() {
+                left_text.push(table);
+            }
+        }
         if state_after(&mut events, "session.reset") != Some(Value::Null) {
             without_state.push(table);
         }
     }
     assert!(without_state.is_empty(), "no state: {without_state:?}");
+    assert!(left_text.is_empty(), "text left: {left_text:?}");
 
     d.session_restore(&m, false).unwrap();
     let mut events = d.subscribe();

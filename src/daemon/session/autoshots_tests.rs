@@ -1220,6 +1220,34 @@ async fn screenshot_row_delete_survives_export_failure() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn deleting_tells_when_a_moved_export_may_keep_the_picture() {
+    let d = daemon();
+    let meeting = started(&d).await;
+    let root = d.db_path.parent().unwrap().join("exports");
+    d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
+    let ids: Vec<i64> = [b"one", b"two"]
+        .iter()
+        .map(|data| {
+            let g = d.inner.lock();
+            screenshots::add(g.db.connection(), &meeting, 1.0, "note", "image/png", *data).unwrap()
+        })
+        .collect();
+    let folder = d.export_meeting(&meeting).await.unwrap();
+    let moved = root.with_file_name("moved");
+    std::fs::rename(&folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &folder).unwrap();
+    let reply = d.delete_screenshot(ids[0]).await.unwrap();
+    let error = reply["export_error"].as_str().unwrap_or_default();
+    assert!(error.contains("may still be in"), "a link: {reply}");
+    assert!(moved.join("screenshots/shot-01.png").is_file());
+
+    std::fs::remove_file(&folder).unwrap();
+    let reply = d.delete_screenshot(ids[1]).await.unwrap();
+    assert!(reply["export_error"].is_null(), "a missing folder: {reply}");
+}
+
 #[tokio::test]
 async fn phrases_on_both_channels_schedule_four_and_ten_seconds() {
     use crate::speech::transcription::TranscriptLine;

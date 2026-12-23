@@ -334,6 +334,7 @@ part only, revert its commit; each step has its own.
 - 8: b41b6b0
 - 9: `the full suite (all workspace tests, doc tests, clippy, fmt)` → on b41b6b0: library 1101 passed, 0 failed, 6 ignored; every other part exit 0, except one test of recap_rolling, which could not open a new database (the known rare error of #57, reopened with the log)
 - 9: `the test program recap_rolling, three more runs` → 9 passed, 0 failed, each time
+- 9: `the full suite on bee741c, with #57, #211 and #213` → library 1121 passed, 0 failed, 6 ignored; every other part exit 0. The error of #57 also failed the first CI run; its cause is found and fixed there
 - O1: `cargo test --lib export` → passed
 - O2: `cargo test --lib a_candidate_is_deleted delete_waits_for_notes` → passed
 - O3: `cargo test --lib while_it_runs a_new_line_can_be` → passed
