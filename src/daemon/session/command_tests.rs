@@ -4362,7 +4362,7 @@ async fn agents_cannot_export_meetings() {
 #[tokio::test]
 async fn export_now_does_not_wait_for_the_notes_and_needs_an_absolute_folder() {
     let d = daemon();
-    let busy = d.notes.lock().await;
+    let job = d.register_notes(&mut d.inner.lock(), "x", NotesJobKind::Finalize);
     let result = d
         .handle("meetings.export", json!({"meeting": "x"}), None)
         .await;
@@ -4370,7 +4370,7 @@ async fn export_now_does_not_wait_for_the_notes_and_needs_an_absolute_folder() {
         result.unwrap_err(),
         "The notes are being written; try again in a moment."
     );
-    drop(busy);
+    drop(job);
     let result = d
         .handle("meetings.export", json!({"meeting": "x"}), None)
         .await;
@@ -4387,6 +4387,65 @@ async fn export_now_does_not_wait_for_the_notes_and_needs_an_absolute_folder() {
     assert_eq!(
         d.export_meeting("x").await.unwrap_err(),
         "Choose an absolute folder."
+    );
+}
+
+fn ended_meeting(d: &Arc<Daemon>) -> String {
+    let when = "2026-01-01 10:00:00";
+    ask_meeting(d, "Orbit sync", when, "orbit notes", &["orbit line"], None)
+}
+
+/// #212: notes for any other meeting refused the export.
+#[tokio::test]
+async fn export_works_while_notes_for_another_meeting_are_written() {
+    let d = daemon();
+    let m = ended_meeting(&d);
+    let root = d.db_path.parent().unwrap().join("exports");
+    d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
+    // Stands for another meeting's model call.
+    let _busy = d.notes.lock().await;
+    let done = d
+        .handle("meetings.export", json!({"meeting": m}), None)
+        .await
+        .unwrap();
+    assert!(PathBuf::from(done["path"].as_str().unwrap()).is_dir());
+}
+
+/// #212: a stopping meeting and one with a waiting rolling job were exported.
+#[tokio::test]
+async fn export_is_refused_while_its_own_notes_are_unfinished() {
+    let d = daemon();
+    let m = ended_meeting(&d);
+    let root = d.db_path.parent().unwrap().join("exports");
+    d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
+    let export = || async {
+        d.handle("meetings.export", json!({"meeting": m}), None)
+            .await
+            .map(|_| ())
+    };
+    let mut got = Vec::new();
+    d.inner.lock().finishing_meeting = Some(m.clone());
+    got.push(("stopping", export().await));
+    d.inner.lock().finishing_meeting = None;
+    for (name, kind) in [
+        ("rolling", NotesJobKind::Rolling),
+        ("finalize", NotesJobKind::Finalize),
+        ("regenerate", NotesJobKind::Regenerate),
+    ] {
+        let job = d.register_notes(&mut d.inner.lock(), &m, kind);
+        assert!(job.is_some(), "{name}");
+        got.push((name, export().await));
+        drop(job);
+    }
+    let busy = || Err("The notes are being written; try again in a moment.".to_owned());
+    assert_eq!(
+        got,
+        [
+            ("stopping", busy()),
+            ("rolling", busy()),
+            ("finalize", busy()),
+            ("regenerate", Ok(())),
+        ]
     );
 }
 
@@ -7000,6 +7059,43 @@ async fn sweep_deletes_all_audio_only_on_a_certain_off() {
     assert!(!d.audio.as_ref().unwrap().has(&m));
 }
 
+/// #212: the hourly clean-up deleted audio while it was being transcribed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn sweep_leaves_expired_audio_until_it_is_transcribed_again() {
+    let d = daemon();
+    let (m, _) = retake_meeting(&d).await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch(
+            "INSERT OR REPLACE INTO app_settings(key,value)
+               VALUES('keep_audio','true'),('audio_keep_hours','1');
+             UPDATE meetings SET ended_at=datetime('now','-2 days');",
+        )
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::clone(&gate);
+    *d.recognise_hook.lock() = Some(Arc::new(move |_, _| {
+        let held = Arc::clone(&held);
+        Box::pin(async move {
+            held.acquire().await.unwrap().forget();
+            Ok("words".to_owned())
+        })
+    }));
+    let mut events = d.subscribe();
+    d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+        .await
+        .unwrap();
+    d.sweep_audio();
+    assert!(d.audio.as_ref().unwrap().has(&m), "still in use");
+    gate.add_permits(100);
+    let (_, done, _) = retranscribed(&mut events).await;
+    assert!(done.get("error").is_none(), "{done}");
+    d.sweep_audio();
+    assert!(!d.audio.as_ref().unwrap().has(&m), "its keep time is over");
+}
+
 /// Interleaved stereo of `seconds`, silent except each (channel, from, to, level) span.
 fn stereo(seconds: f64, spans: &[(usize, f64, f64, f32)]) -> Vec<f32> {
     let rate = f64::from(crate::audio::SAMPLE_RATE);
@@ -8058,6 +8154,48 @@ async fn retranscribe_keeps_items_speakers_and_drops_old_chunks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_notes_piece_and_its_action_items_are_saved_together_or_not_at_all() {
+    let d = daemon();
+    let m = short_meeting(&d).await;
+    let (address, server) = team_chat_stub(&d).await;
+    let provider = d.inner.lock().settings.chat_provider.clone();
+    let config = d.provider_config(&provider, "").unwrap();
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        c.execute(
+            "UPDATE meetings SET mode=?2 WHERE id=?1",
+            rusqlite::params![m, MeetingMode::TeamMeeting.as_str()],
+        )
+        .unwrap();
+        meetings::add_line(c, &m, "me", None, "send the figures", 0.0, 301.0).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER no_items BEFORE INSERT ON meeting_items
+             BEGIN SELECT RAISE(ABORT,'full'); END",
+        )
+        .unwrap();
+    }
+    crate::ai::recap::maybe_chunk_items(&d.db_path, &m, &config, "en")
+        .await
+        .unwrap_err();
+    let chunks = || meetings::chunks(d.inner.lock().db.connection(), &m).unwrap();
+    assert!(chunks().is_empty(), "a piece without its items was stored");
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch("DROP TRIGGER no_items")
+        .unwrap();
+    crate::ai::recap::maybe_chunk_items(&d.db_path, &m, &config, "en")
+        .await
+        .unwrap();
+    assert_eq!(chunks().len(), 1);
+    assert_eq!(meeting_items(&d, &m).len(), 1);
+    drop(std::net::TcpStream::connect(address).unwrap());
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn retranscribe_then_a_later_regenerate_still_extracts_no_second_copy() {
     let d = daemon();
     let (m, _) = retake_meeting(&d).await;
@@ -8181,7 +8319,13 @@ async fn a_notes_failure_keeps_the_new_lines_and_says_so() {
 #[tokio::test(flavor = "multi_thread")]
 async fn while_it_runs_resume_delete_audio_delete_and_a_second_run_are_refused() {
     let d = daemon();
-    let (m, _) = retake_meeting(&d).await;
+    let (m, line) = retake_meeting(&d).await;
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let cutoff = meetings::begin_recap(c, &m).unwrap();
+        meetings::finish_recap(c, &m, Ok(("old notes", &cutoff))).unwrap();
+    }
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let held = Arc::clone(&gate);
     *d.recognise_hook.lock() = Some(Arc::new(move |_, _| {
@@ -8207,6 +8351,26 @@ async fn while_it_runs_resume_delete_audio_delete_and_a_second_run_are_refused()
         let err = d.handle(cmd, args, None).await.unwrap_err();
         assert_eq!(err, RETRANSCRIBING, "{cmd}");
     }
+    // #212: these were accepted, and lost when the new transcript and notes arrived.
+    let mut got = Vec::new();
+    for (cmd, args) in [
+        ("transcript.edit", json!({"id": line, "text": "lost"})),
+        ("notes.edit", json!({"meeting": m, "text": "lost"})),
+        ("notes.restore", json!({"meeting": m, "to": "generated"})),
+    ] {
+        got.push((cmd, d.handle(cmd, args, None).await.err()));
+    }
+    let refused = || Some(RETRANSCRIBING.to_owned());
+    assert_eq!(
+        got,
+        [
+            ("transcript.edit", refused()),
+            ("notes.edit", refused()),
+            ("notes.restore", refused()),
+        ]
+    );
+    let lines = meetings::lines(d.inner.lock().db.connection(), &m).unwrap();
+    assert!(lines.iter().any(|l| l.id == line && l.text == "old late"));
     assert_eq!(
         d.inner.lock().resume_meeting.as_deref(),
         Some(m.as_str()),
@@ -8220,6 +8384,34 @@ async fn while_it_runs_resume_delete_audio_delete_and_a_second_run_are_refused()
     d.handle("audio.delete", json!({"meeting": m}), None)
         .await
         .unwrap();
+}
+
+/// #212: once the new lines are stored, a correction is no longer lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_line_can_be_corrected_while_only_the_notes_are_written() {
+    let (d, m, stub) = retranscribe_held().await;
+    let mut events = d.subscribe();
+    d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+        .await
+        .unwrap();
+    until("the notes request", || stub.seen("remote voice") > 0).await;
+    let stored = || meetings::lines(d.inner.lock().db.connection(), &m).unwrap();
+    let line = stored()[0].id.clone();
+    d.handle(
+        "transcript.edit",
+        json!({"id": line, "text": "corrected"}),
+        None,
+    )
+    .await
+    .unwrap();
+    stub.notes.store(true, Ordering::Relaxed);
+    let (_, done, _) = retranscribed(&mut events).await;
+    assert!(done.get("error").is_none(), "{done}");
+    assert!(
+        stored()
+            .iter()
+            .any(|l| l.id == line && l.text == "corrected")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9074,19 +9266,53 @@ async fn delete_waits_for_notes_and_resets_the_session() {
         .as_str()
         .unwrap()
         .to_owned();
+    let m = ended_meeting(&d);
     call("session.new", json!({"candidate": id})).await.unwrap();
+    candidates::link_meeting(d.inner.lock().db.connection(), &id, &m).unwrap();
     d.inner
         .lock()
         .sources
         .push(Attachment::text("s".into(), "s".into(), "cv text".into()));
-    let busy = d.notes.lock().await;
+    let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Finalize);
     let err = call("candidates.delete", json!({"id": id}))
         .await
         .unwrap_err();
-    assert!(err.contains("still being written"), "{err}");
-    drop(busy);
+    assert_eq!(
+        err,
+        "The meeting's notes are still processing. Try again shortly."
+    );
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        assert!(candidates::get(c, &id).unwrap().is_some());
+        assert_eq!(meetings::lines(c, &m).unwrap().len(), 1);
+    }
+    drop(job);
     call("candidates.delete", json!({"id": id})).await.unwrap();
     assert!(d.inner.lock().sources.is_empty());
+}
+
+/// #212: notes for any other meeting refused the delete.
+#[tokio::test]
+async fn a_candidate_is_deleted_while_notes_for_another_meeting_are_written() {
+    let d = daemon();
+    let m = ended_meeting(&d);
+    let id = {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let id = candidates::create(c, "Avery Example").unwrap().id;
+        candidates::link_meeting(c, &id, &m).unwrap();
+        id
+    };
+    // Stands for another meeting's model call.
+    let _busy = d.notes.lock().await;
+    d.handle("candidates.delete", json!({"id": id}), None)
+        .await
+        .unwrap();
+    let g = d.inner.lock();
+    let c = g.db.connection();
+    assert!(candidates::get(c, &id).unwrap().is_none());
+    assert!(meetings::lines(c, &m).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -13804,6 +14030,47 @@ async fn gmail_readiness_needs_a_valid_account_with_gmail() {
     assert_eq!(ready(&d), false);
 }
 
+#[tokio::test]
+async fn a_failed_gmail_check_is_repeated_at_the_next_calendar_check() {
+    let mut d = daemon();
+    let dir = d.db_path.parent().unwrap().to_owned();
+    let gog = fake_gog(&dir);
+    Arc::get_mut(&mut d).unwrap().gog_program = gog.to_str().unwrap().to_owned();
+    {
+        // Both places: the refresh loads the settings again. `settings.set` would check by itself.
+        let mut g = d.inner.lock();
+        g.settings.gmail_drafts = true;
+        g.db.connection()
+            .execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('gmail_drafts', 'true')",
+                [],
+            )
+            .unwrap();
+    }
+    let ready = |d: &Arc<Daemon>| d.state_value(&d.inner.lock())["gmail_drafts_ready"].clone();
+    let age = |d: &Arc<Daemon>| {
+        d.inner.lock().gmail_probed = Instant::now().checked_sub(Duration::from_secs(301));
+    };
+    let valid = std::fs::read_to_string(gog.with_extension("auth")).unwrap();
+    let invalid =
+        json!({"accounts": [{"email": "a@example.test", "valid": false, "services": ["gmail"]}]})
+            .to_string();
+    std::fs::write(gog.with_extension("auth"), &invalid).unwrap();
+    d.gmail_probe().await;
+    assert_eq!(ready(&d), false);
+
+    std::fs::write(gog.with_extension("auth"), &valid).unwrap();
+    age(&d);
+    d.calendar_refresh(true).await;
+    assert_eq!(ready(&d), true);
+
+    // A ready account is not asked about again for an hour.
+    std::fs::write(gog.with_extension("auth"), &invalid).unwrap();
+    age(&d);
+    d.calendar_refresh(true).await;
+    assert_eq!(ready(&d), true);
+}
+
 #[test]
 fn cites_are_stripped_as_the_copy_button_does() {
     assert_eq!(strip_cites("Ship it [1] now [N2].", 3, 2), "Ship it now.");
@@ -16264,6 +16531,50 @@ async fn a_meeting_started_during_a_lookup_waits_for_its_signal() {
     assert!(!d.inner.lock().recording.as_ref().unwrap().signal);
     finish_and_settle(&d, &b).await;
     assert_eq!(stored_signal(&d, &b), Some(0));
+}
+
+#[tokio::test]
+async fn a_held_event_without_attendees_is_looked_up_again() {
+    let (d, gog) = slow_calendar().await;
+    let raw = gog.with_extension("raw");
+    let answer = std::fs::read_to_string(&raw).unwrap();
+    std::fs::remove_file(&raw).unwrap();
+    release(&gog);
+    let held = || d.inner.lock().calendar.clone().unwrap();
+    d.calendar_refresh(false).await;
+    assert!(held().attendees.is_empty());
+    std::fs::write(&raw, answer).unwrap();
+    d.calendar_refresh(false).await;
+    assert_eq!(held().attendees, ["Kiran Rao"]);
+    assert_eq!(held().attendee_emails, ["kr@example.test"]);
+}
+
+#[tokio::test]
+async fn a_brief_without_attendees_is_looked_up_again() {
+    let (d, gog) = slow_calendar().await;
+    write_events(&d, &gog, &[(-60.0, 1800.0), (300.0, 2100.0)]);
+    let list = gog.with_extension("json");
+    let mut events: Value = serde_json::from_str(&std::fs::read_to_string(&list).unwrap()).unwrap();
+    events[0]["calendarId"] = json!("primary");
+    events[1]["calendarId"] = json!("primary");
+    std::fs::write(&list, events.to_string()).unwrap();
+    let raw = gog.with_extension("raw");
+    let answer = std::fs::read_to_string(&raw).unwrap();
+    std::fs::remove_file(&raw).unwrap();
+    release(&gog);
+    let brief = || d.inner.lock().brief.clone().unwrap();
+    d.calendar_refresh(false).await;
+    assert_eq!(
+        d.inner.lock().calendar.as_ref().unwrap().event_id,
+        "orbit-0"
+    );
+    assert_eq!(brief().event_id, "orbit-1");
+    assert!(brief().attendees.is_empty() && brief().attendee_emails.is_empty());
+    std::fs::write(&raw, answer).unwrap();
+    d.calendar_refresh(false).await;
+    assert_eq!(brief().event_id, "orbit-1");
+    assert_eq!(brief().attendees, ["Kiran Rao"]);
+    assert_eq!(brief().attendee_emails, ["kr@example.test"]);
 }
 
 /// With two refreshes under way, the first answer alone settles nothing.

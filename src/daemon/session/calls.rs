@@ -102,9 +102,12 @@ impl Daemon {
     async fn calendar_lookup(self: &Arc<Self>, idle_only: bool) -> Option<Vec<(i64, i64)>> {
         let due = {
             let g = self.inner.lock();
+            // 240 s is just under the 300 s between two calendar checks (`daemon/mod.rs`), so the
+            // next check always repeats a failed one.
+            let wait = if g.gmail_ready { 3600 } else { 240 };
             g.settings.gmail_drafts
                 && g.gmail_probed
-                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(3600))
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(wait))
         };
         if due {
             self.gmail_probe().await;
@@ -191,9 +194,9 @@ impl Daemon {
             }
             if let Some(n) = next.as_mut() {
                 let same = |e: &super::calendar::Event| {
-                    e.calendar_id == n.calendar_id && e.event_id == n.event_id
+                    e.calendar_id == n.calendar_id && e.event_id == n.event_id && e.has_attendees()
                 };
-                // Attendees are read once per (calendar, event); reuse the held or pending copy.
+                // Reuse the attendees of the held or pending copy; without any, ask again.
                 let known = {
                     let g = self.inner.lock();
                     event

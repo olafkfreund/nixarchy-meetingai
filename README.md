@@ -185,7 +185,9 @@ yours.
 **Follow-up email** answer gets **Draft in Gmail**. It creates a draft in
 your Gmail, addressed to the calendar invite's attendees (you left out),
 titled "Follow-up: ‹meeting›". It is never sent: open Gmail, check it and send
-it yourself. Agents cannot use it, and interviews are never drafted.
+it yourself. Agents cannot use it, and interviews are never drafted. If
+`gog` cannot be reached or is not signed in, the app checks again about
+every 5 minutes, so the button can appear a little later.
 
 To change a key, see [Keybindings](#keybindings). To pick how the copilot behaves, see [Modes](#modes).
 
@@ -228,7 +230,9 @@ line nearest in time; they are not extracted a second time. Speaker names and
 The confirmation says what it costs: your transcript edits are lost,
 bookmarks move to the nearest new line, and an online engine receives the
 audio. It is not offered for interviews, or when the audio does not cover
-the whole meeting (recorded partly without keeping). It is refused, and the
+the whole meeting (recorded partly without keeping). Until the new transcript
+is there, the old transcript and the notes cannot be changed, because the
+change would be lost. It is refused, and the
 transcript stays as it was, when some lines have no kept audio (for example
 after a crash) or when the engine does not support the meeting's language.
 **Delete audio** removes the kept audio at once.
@@ -573,6 +577,9 @@ written again whenever its notes are regenerated:
 - **Export now** in the Library exports any meeting on demand. Screenshots
   and original documents are only kept from this version on, so older
   meetings export without them (a document's text is exported as `.md`).
+  It also works while notes for another meeting are being written. While the
+  meeting itself is being stopped or its own notes are being written, try
+  again in a moment; **Regenerate** does not block it.
 - A renamed meeting's folder is renamed with it. The app rewrites
   `notes.md`, `screenshots/` and `documents/`; any other file you put in
   the folder is left alone.
@@ -676,7 +683,8 @@ Mode is switched on (switching it on by hand is not a call).
 `gog calendar events` (read-only, with your own `gog` login) for now plus or minus ten minutes, every five
 minutes while idle and whenever the call state changes. An event with a Meet, Teams or Zoom link names the
 session, also when the answer comes after the recording began (unless you named it yourself), and is written to `$XDG_RUNTIME_DIR/nixarchy-meetingai/calendar.json` (mode 0600) for meeting-mode to
-use as a confirmer. A missing or logged-out `gog` is silently skipped.
+use as a confirmer. A missing or logged-out `gog` is silently skipped. If the
+lookup of an event's attendees fails, it is tried again at the next check.
 
 **Privacy.** Window and event titles stay in memory, the two runtime files and the session name. They are
 never written to logs or notifications (log lines and notifications name only the app).
@@ -1980,7 +1988,9 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
   deleted after **Hours to keep meeting audio** (24 by default, 1–168; Nix
   `audioKeepHours`), counted from the meeting's end. It is also deleted when
   you delete the meeting, press **Delete audio**, or turn the setting off
-  (which deletes all kept audio, after asking). A local-only interview's
+  (which deletes all kept audio, after asking). Audio whose keep time runs
+  out while it is being transcribed again is kept until that is done; turning
+  the setting off deletes it at once. A local-only interview's
   audio is never kept, and turning local-only on deletes what was kept. The
   header shows **Audio kept** while a recording's audio is being kept.
 - Text goes to a cloud provider only when you choose one; local-only

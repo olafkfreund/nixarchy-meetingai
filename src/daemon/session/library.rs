@@ -546,6 +546,9 @@ impl Daemon {
         if g.artifacts.contains_key(meeting) {
             return Err("The notes are being written; try again when they are ready.".into());
         }
+        if g.retranscribing.contains(meeting) {
+            return Err(RETRANSCRIBING.into());
+        }
         if g.deleting_meeting.as_deref() == Some(meeting) {
             return Err("This meeting is being deleted.".into());
         }

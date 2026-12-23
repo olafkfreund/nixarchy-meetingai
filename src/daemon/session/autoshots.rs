@@ -157,18 +157,19 @@ impl Daemon {
         drop(seen);
         if changed {
             self.elig_gen.fetch_add(1, Ordering::AcqRel);
-            let current = {
-                let g = self.inner.lock();
-                g.autoshots
-                    .as_ref()
-                    .map(|a| (a.meeting.clone(), a.generation, a.paused))
-            };
-            if let Some((meeting, generation, paused)) = current {
-                if state != LockState::Unlocked {
-                    self.auto_pause(&meeting, generation, Some("locked"));
-                } else if paused == Some("locked") {
-                    self.auto_pause(&meeting, generation, None);
-                }
+        }
+        let current = {
+            let g = self.inner.lock();
+            g.autoshots
+                .as_ref()
+                .map(|a| (a.meeting.clone(), a.generation))
+        };
+        if let Some((meeting, generation)) = current {
+            if state == LockState::Unlocked {
+                // Every poll: a capture's own lock check can pause without the poll seeing a change.
+                self.auto_clear_pause(&meeting, generation, "locked");
+            } else if changed {
+                self.auto_pause(&meeting, generation, Some("locked"));
             }
         }
     }

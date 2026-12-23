@@ -305,6 +305,20 @@ impl Daemon {
             return Err("A line cannot exceed 32,000 characters.".into());
         }
         let mut g = self.inner.lock();
+        let meeting: String =
+            g.db.connection()
+                .query_row(
+                    "SELECT meeting_id FROM meeting_lines WHERE id=?1",
+                    [&args.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or("That line no longer exists.")?;
+        // With a notes job the new lines are stored, so a correction is kept again (#212).
+        if g.retranscribing.contains(&meeting) && !g.artifacts.contains_key(&meeting) {
+            return Err(RETRANSCRIBING.into());
+        }
         let edited = meetings::edit_line(g.db.connection(), &args.id, text)
             .map_err(|e| e.to_string())?
             .ok_or("That line no longer exists.")?;

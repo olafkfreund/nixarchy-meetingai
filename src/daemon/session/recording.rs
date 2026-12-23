@@ -1280,6 +1280,8 @@ impl Daemon {
         ]
         .into_iter()
         .flatten()
+        // Being transcribed again: the sweep after that run takes it (#212).
+        .chain(g.retranscribing.iter().map(String::as_str))
         .map(str::to_owned)
         .collect();
         let keep = Duration::from_secs(u64::from(settings.audio_keep_hours) * 3600);
