@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 213
 intent: intent/2026-12-23-213-interview-rules-and-answers.md
 ---
