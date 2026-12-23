@@ -216,6 +216,13 @@ fn format_interrupted_failure() -> String {
         .to_owned()
 }
 
+fn format_lost_notice(samples: u64) -> String {
+    format!(
+        "System audio opened slowly, so about {} s of your microphone audio are missing.",
+        samples.div_ceil(u64::from(SAMPLE_RATE))
+    )
+}
+
 fn format_gap_notice(gap_frames: u64) -> String {
     format!("Audio capture adjusted for clock drift ({gap_frames} frames).")
 }
@@ -255,6 +262,12 @@ pub struct ListenSession {
     pause_gate: Option<Arc<PauseGate>>,
     /// System audio was turned on while paused: it opens on resume, not before.
     system_wanted: bool,
+    /// Microphone samples lost so far that do not end the recording.
+    mic_lost: u64,
+    /// System audio was opened: the next pump sends on what waited meanwhile.
+    catch_up_due: bool,
+    /// Microphone samples lost during that open; silence takes their place.
+    lost_in_open: u64,
 }
 
 impl ListenSession {
@@ -264,12 +277,7 @@ impl ListenSession {
         let echo_gate = config.echo_gate.then(EchoGate::default);
         let mic = match Microphone::start(config.device.as_deref()) {
             Ok(handle) => {
-                events.push(SessionEvent::Started {
-                    device: handle.device_name().to_owned(),
-                });
-                if handle.echo_cancel_bypassed() {
-                    events.push(SessionEvent::Notice(ECHO_CANCEL_NOTICE.to_owned()));
-                }
+                events.extend(Self::microphone_opened(&handle));
                 Some(handle)
             }
             Err(err) => {
@@ -312,9 +320,7 @@ impl ListenSession {
                 sys_handle.attach_pause(gate);
             }
         }
-        if let Some(ref mic_handle) = mic {
-            let _ = mic_handle.take(usize::MAX);
-        }
+        let mic_lost = mic.as_ref().map_or(0, Self::discard_opening);
         if let Some(ref sys_handle) = sys {
             let _ = sys_handle.take(usize::MAX);
         }
@@ -341,8 +347,33 @@ impl ListenSession {
             paused: false,
             pause_gate: config.pause.clone(),
             system_wanted: false,
+            mic_lost,
+            catch_up_due: false,
+            lost_in_open: 0,
         };
         (session, events)
+    }
+
+    fn microphone_opened(mic: &Microphone) -> Vec<SessionEvent> {
+        let mut events = vec![SessionEvent::Started {
+            device: mic.device_name().to_owned(),
+        }];
+        if mic.echo_cancel_bypassed() {
+            events.push(SessionEvent::Notice(ECHO_CANCEL_NOTICE.to_owned()));
+        }
+        if let Some(name) = mic.replaced() {
+            events.push(SessionEvent::Notice(format!(
+                "{name} gave no sound, so the default microphone is used"
+            )));
+        }
+        events
+    }
+
+    /// The recording begins now: drop what the microphone captured while the sources opened.
+    /// Returns the samples it had already lost, which are not part of the recording either.
+    fn discard_opening(mic: &Microphone) -> u64 {
+        let _ = mic.take(usize::MAX);
+        mic.dropped()
     }
 
     /// Enable or disable system audio capture while keeping the microphone running.
@@ -393,17 +424,34 @@ impl ListenSession {
         &mut self,
         lock: Option<(&mut crate::audio::microphone::Transition, &Arc<PauseGate>)>,
     ) -> Vec<SessionEvent> {
-        match SystemAudio::start(
-            self.output_device.as_deref(),
-            &self.capture_exclude,
-            self.echo_gate.is_some(),
-        ) {
+        self.open_system_with(lock, |session| {
+            SystemAudio::start(
+                session.output_device.as_deref(),
+                &session.capture_exclude,
+                session.echo_gate.is_some(),
+            )
+        })
+    }
+
+    /// `open_system`, with the opening itself given.
+    fn open_system_with(
+        &mut self,
+        lock: Option<(&mut crate::audio::microphone::Transition, &Arc<PauseGate>)>,
+        open: impl FnOnce(&Self) -> Result<SystemAudio, SystemAudioError>,
+    ) -> Vec<SessionEvent> {
+        let lost_before = self.mic_dropped();
+        let opened = open(self);
+        // Only what this open cost is accepted; any other loss still ends the recording.
+        let lost = self.mic_dropped().saturating_sub(lost_before);
+        self.mic_lost += lost;
+        self.lost_in_open += lost;
+        self.catch_up_due = true;
+        let mut events = match opened {
             Ok(sys_handle) => {
                 if let Some((t, gate)) = lock {
                     let (queue, hook) = sys_handle.pause_link(gate);
                     t.attach(gate, &queue, hook);
                 }
-                let _ = sys_handle.take(usize::MAX);
                 let sys_name = sys_handle.source().to_owned();
                 self.sys = Some(sys_handle);
                 self.assembler.configure_system(true);
@@ -421,7 +469,15 @@ impl ListenSession {
                 }]
             }
             Err(err) => vec![SessionEvent::Notice(format_mic_only_notice(&err))],
+        };
+        if lost > 0 {
+            events.push(SessionEvent::Notice(format_lost_notice(lost)));
         }
+        events
+    }
+
+    fn mic_dropped(&self) -> u64 {
+        self.mic.as_ref().map_or(0, Microphone::dropped)
     }
 
     /// Pause or resume: while paused, captured audio is dropped here, before the echo gate
@@ -431,6 +487,11 @@ impl ListenSession {
     }
 
     fn set_paused_at(&mut self, on: bool, now: Instant) {
+        if on {
+            // Also when already paused: an open can fall between a resume and the next pause.
+            self.catch_up_due = false;
+            self.lost_in_open = 0;
+        }
         if on == self.paused {
             return;
         }
@@ -480,7 +541,7 @@ impl ListenSession {
             return Vec::new();
         }
 
-        if self.mic.as_ref().is_some_and(|m| m.dropped() > 0) {
+        if self.mic_dropped() > self.mic_lost {
             self.abort_captures();
             return vec![SessionEvent::Failed(format_interrupted_failure())];
         }
@@ -505,12 +566,12 @@ impl ListenSession {
         }
         events.extend(self.drop_failed_system());
 
-        let mic_samples = self
+        let mut mic_samples = self
             .mic
             .as_ref()
-            .map(|m| m.take(MAX_CHANNEL_SAMPLES))
+            .map(|m| m.take(usize::MAX))
             .unwrap_or_default();
-        let sys_samples = self
+        let mut sys_samples = self
             .sys
             .as_ref()
             .map(|s| s.take(MAX_CHANNEL_SAMPLES))
@@ -528,7 +589,16 @@ impl ListenSession {
             self.reference.clear();
         }
 
-        events.extend(self.feed(Instant::now(), &mic_samples, &sys_samples));
+        let now = Instant::now();
+        let waiting = self.assembler.mic_queue.len() + mic_samples.len();
+        if !self.paused && (self.catch_up_due || waiting > MAX_CHANNEL_SAMPLES) {
+            events.extend(self.catch_up(
+                now,
+                std::mem::take(&mut mic_samples),
+                std::mem::take(&mut sys_samples),
+            ));
+        }
+        events.extend(self.feed(now, &mic_samples, &sys_samples));
 
         if self.mic.as_ref().is_some_and(|m| !m.is_running()) {
             let reason = self.mic.as_ref().and_then(Microphone::failure);
@@ -536,6 +606,49 @@ impl ListenSession {
             events.push(SessionEvent::Failed(format_mic_stopped(reason.as_deref())));
         }
 
+        events
+    }
+
+    /// Send on everything that waited, before [`Self::feed`] fills the gap with silence. System
+    /// audio still in the assembler starts the stretch, newly captured system audio ends it.
+    fn catch_up(
+        &mut self,
+        now: Instant,
+        mic_samples: Vec<f32>,
+        sys_samples: Vec<f32>,
+    ) -> Vec<SessionEvent> {
+        self.catch_up_due = false;
+        self.reference.clear();
+        let mut mic = Vec::from(std::mem::take(&mut self.assembler.mic_queue));
+        mic.resize(
+            mic.len() + std::mem::take(&mut self.lost_in_open) as usize,
+            0.0,
+        );
+        mic.extend(mic_samples);
+        let mut sys = Vec::from(std::mem::take(&mut self.assembler.sys_queue));
+        let total = mic.len().max(sys.len() + sys_samples.len());
+        mic.resize(total, 0.0);
+        sys.resize(total - sys_samples.len(), 0.0);
+        sys.extend(sys_samples);
+
+        let mut events = Vec::new();
+        let whole = total - total % FRAME;
+        for (left, right) in mic[..whole].chunks(FRAME).zip(sys[..whole].chunks(FRAME)) {
+            let frame = left.iter().zip(right).flat_map(|(&l, &r)| [l, r]).collect();
+            if let Some(ready) =
+                Self::queue_audio(&mut self.echo_gate, &mut self.pending_audio, frame, None)
+            {
+                events.push(SessionEvent::Audio(ready));
+            }
+        }
+        self.assembler.mic_queue.extend(&mic[whole..]);
+        if self.assembler.sys_enabled {
+            self.assembler.sys_queue.extend(&sys[whole..]);
+        }
+        let due = Self::due_samples(now.duration_since(self.started_at));
+        self.emitted_samples = (self.emitted_samples + whole).min(due);
+        self.last_mic_delivery = now;
+        self.last_sys_delivery = now;
         events
     }
 
@@ -772,6 +885,9 @@ impl ListenSession {
             paused: false,
             pause_gate: None,
             system_wanted: false,
+            mic_lost: 0,
+            catch_up_due: false,
+            lost_in_open: 0,
         }
     }
 
@@ -789,7 +905,6 @@ impl ListenSession {
         }
         session.pause_gate = pause.cloned();
         let queue = mic.queue_handle_for_test();
-        queue.lock().unwrap().grow_for_test();
         session.mic = Some(mic);
         (session, queue)
     }
@@ -957,6 +1072,291 @@ mod tests {
         assert_eq!(
             session.assembler.sys_queue.len(),
             session.assembler.mic_queue.len()
+        );
+    }
+
+    /// As if `ms` more had passed since the session's last step.
+    fn pass(session: &mut ListenSession, ms: u64) {
+        let ms = Duration::from_millis(ms);
+        session.started_at -= ms;
+        session.last_mic_delivery -= ms;
+        session.last_sys_delivery -= ms;
+    }
+
+    /// `ms` of near silence, with `marker` as the sample at each of `at`.
+    fn marked(ms: usize, at: &[usize], marker: f32) -> Vec<f32> {
+        let mut samples = vec![0.01; ms * 16];
+        for &i in at {
+            samples[i] = marker;
+        }
+        samples
+    }
+
+    /// Where `marker` is in one channel (0 microphone, 1 system) of everything sent.
+    fn positions(events: &[SessionEvent], channel: usize, marker: f32) -> Vec<usize> {
+        audio(events)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pair)| pair[channel] == marker)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn notices(events: &[SessionEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Notice(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn failed(events: &[SessionEvent]) -> bool {
+        events.iter().any(|e| matches!(e, SessionEvent::Failed(_)))
+    }
+
+    type Queue = Arc<std::sync::Mutex<crate::audio::microphone::SampleQueue>>;
+
+    /// A session one second and 300 samples into its recording, the 300 not sent yet.
+    fn running_session() -> (ListenSession, Queue, Vec<SessionEvent>) {
+        let (mut session, queue) = ListenSession::with_test_mic(None);
+        pass(&mut session, 1_000);
+        queue.lock().unwrap().push(&vec![0.01; 16_300]);
+        let events = session.pump();
+        assert_eq!(session.assembler.mic_queue.len(), 300);
+        (session, queue, events)
+    }
+
+    /// The marker in the system audio that arrives during [`open_for`].
+    const EARLY_SYSTEM: f32 = 0.7;
+
+    /// Opening system audio takes `ms`, while the microphone delivers `mic`.
+    fn open_for(
+        session: &mut ListenSession,
+        queue: &Queue,
+        ms: u64,
+        mic: &[f32],
+        works: bool,
+    ) -> Vec<SessionEvent> {
+        let events = session.open_system_with(None, |_| {
+            for chunk in mic.chunks(320) {
+                queue.lock().unwrap().push_live(chunk);
+            }
+            if !works {
+                return Err(SystemAudioError::NoMonitor);
+            }
+            let sys = SystemAudio::moved_for_test("");
+            sys.take_moved();
+            sys.take_swapped();
+            let early = sys.queue_handle_for_test();
+            early.lock().unwrap().hold_for_test(2);
+            // A recorder already delivers while its start is still being checked.
+            early
+                .lock()
+                .unwrap()
+                .push(&marked(100, &[200], EARLY_SYSTEM));
+            Ok(sys)
+        });
+        pass(session, ms);
+        events
+    }
+
+    /// Opens system audio for `ms` in a running session, with 100 ms of it at the end, then
+    /// pumps unless `stop_at_once`, and stops. The markers are 0.5 (microphone) and 0.7 (system).
+    fn slow_open(ms: usize, stop_at_once: bool) -> Vec<SessionEvent> {
+        let (mut session, queue, mut events) = running_session();
+        let mic = marked(ms, &[1_000, ms * 16 - 700], 0.5);
+        events.extend(open_for(&mut session, &queue, ms as u64, &mic, true));
+        if !stop_at_once {
+            events.extend(session.pump());
+            assert!(session.is_capturing());
+        }
+        events.extend(session.stop());
+        events
+    }
+
+    #[test]
+    fn a_slow_open_of_system_audio_keeps_every_sample_in_its_place() {
+        for (ms, stop_at_once) in [(1_500, false), (5_000, false), (5_000, true)] {
+            let events = slow_open(ms, stop_at_once);
+            let end = 16_300 + ms * 16;
+            assert!(!failed(&events), "{ms} ms");
+            assert_eq!(notices(&events), Vec::<&str>::new(), "{ms} ms");
+            assert_eq!(positions(&events, 0, 0.5), [17_300, end - 700], "{ms} ms");
+            // The system audio that arrived meanwhile is the end of the stretch.
+            assert_eq!(positions(&events, 1, 0.7), [end - 1_600 + 200], "{ms} ms");
+            assert_eq!(audio(&events).len(), 2 * end, "{ms} ms");
+        }
+    }
+
+    #[test]
+    fn audio_lost_during_an_open_becomes_silence_and_one_notice() {
+        let events = slow_open(35_000, false);
+        assert!(!failed(&events));
+        assert_eq!(notices(&events), [format_lost_notice(5 * 16_000)]);
+        // The first marker was in the five seconds the queue could not hold.
+        let end = 16_300 + 35_000 * 16;
+        assert_eq!(positions(&events, 0, 0.5), [end - 700]);
+        assert_eq!(positions(&events, 1, 0.7), [end - 1_600 + 200]);
+        assert_eq!(audio(&events).len(), 2 * end);
+        let left = audio(&events);
+        let lost = &left.as_chunks::<2>().0[16_300..16_300 + 5_000 * 16];
+        assert!(lost.iter().all(|pair| pair[0] == 0.0));
+    }
+
+    #[test]
+    fn a_slow_open_that_fails_keeps_the_microphone_in_its_place() {
+        let (mut session, queue, mut events) = running_session();
+        let mic = marked(5_000, &[1_000, 79_000], 0.5);
+        events.extend(open_for(&mut session, &queue, 5_000, &mic, false));
+        events.extend(session.pump());
+        events.extend(session.stop());
+        assert!(!failed(&events));
+        assert_eq!(
+            notices(&events),
+            [format_mic_only_notice(&SystemAudioError::NoMonitor)]
+        );
+        assert_eq!(positions(&events, 0, 0.5), [17_300, 95_300]);
+        assert_eq!(audio(&events).len(), 2 * (16_300 + 80_000));
+    }
+
+    #[test]
+    fn a_loss_next_to_an_open_still_ends_the_recording() {
+        let too_much = vec![0.1; 31 * 16_000];
+        for before in [true, false] {
+            let (mut session, queue, _) = running_session();
+            if before {
+                queue.lock().unwrap().push(&too_much);
+            }
+            let opened = open_for(&mut session, &queue, 100, &[0.1; 1_600], true);
+            if !before {
+                queue.lock().unwrap().push(&too_much);
+            }
+            assert!(!failed(&opened));
+            assert!(failed(&session.pump()), "before: {before}");
+            assert!(!session.is_capturing());
+        }
+    }
+
+    #[test]
+    fn a_loss_while_the_sources_open_is_not_part_of_the_recording() {
+        let (mut session, queue) = ListenSession::with_test_mic(None);
+        queue.lock().unwrap().push(&vec![0.5; 31 * 16_000]);
+        session.mic_lost = ListenSession::discard_opening(session.mic.as_ref().unwrap());
+        let mut events = session.pump();
+        assert!(session.is_capturing());
+        events.extend(session.stop());
+        assert!(
+            !failed(&events) && notices(&events).is_empty(),
+            "{events:?}"
+        );
+        assert!(positions(&events, 0, 0.5).is_empty());
+    }
+
+    #[test]
+    fn a_pause_that_ended_before_a_slow_open_adds_no_time() {
+        let gate = PauseGate::new();
+        let (mut session, queue, mut events) = running_session();
+        // Not seen by the session yet, as when the daemon was busy.
+        gate.set(true).unwrap();
+        pass(&mut session, 20_000);
+        gate.set(false).unwrap();
+        let mic = marked(5_000, &[1_000, 79_000], 0.5);
+        events.extend(open_for(&mut session, &queue, 5_000, &mic, true));
+        session.reanchor(); // the daemon's `sync_pause`
+        events.extend(session.pump());
+        events.extend(session.stop());
+        assert!(!failed(&events) && notices(&events).is_empty());
+        assert_eq!(positions(&events, 0, 0.5), [17_300, 95_300]);
+        assert_eq!(audio(&events).len(), 2 * (16_300 + 80_000));
+    }
+
+    #[test]
+    fn a_pause_right_after_an_open_forgets_what_waited() {
+        let (mut session, queue, _) = running_session();
+        open_for(
+            &mut session,
+            &queue,
+            35_000,
+            &marked(35_000, &[], 0.5),
+            true,
+        );
+        session.set_paused(true);
+        let _ = queue.lock().unwrap().take(usize::MAX); // the pause gate empties it
+        assert!(audio(&session.pump()).is_empty());
+        session.set_paused(false);
+        queue.lock().unwrap().push(&marked(100, &[400], 0.5));
+        let mut events = session.pump();
+        events.extend(session.stop());
+        assert_eq!(positions(&events, 0, 0.5), [400]);
+        assert_eq!(audio(&events).len(), 2 * 1_600);
+    }
+
+    #[test]
+    fn an_open_between_a_resume_and_the_next_pause_is_forgotten_too() {
+        let (mut session, queue, _) = running_session();
+        session.set_paused(true);
+        // Resumed, opened and paused again before the session heard of the resume.
+        open_for(
+            &mut session,
+            &queue,
+            35_000,
+            &marked(35_000, &[], 0.5),
+            true,
+        );
+        session.set_paused(true);
+        let _ = queue.lock().unwrap().take(usize::MAX);
+        session.set_paused(false);
+        queue.lock().unwrap().push(&marked(100, &[400], 0.5));
+        let mut events = session.pump();
+        events.extend(session.stop());
+        assert_eq!(positions(&events, 0, 0.5), [400]);
+    }
+
+    #[test]
+    fn a_wait_of_just_under_two_seconds_loses_nothing() {
+        let (mut session, queue, mut events) = running_session();
+        pass(&mut session, 1_990);
+        queue
+            .lock()
+            .unwrap()
+            .push(&marked(1_990, &[10, 31_000], 0.5));
+        events.extend(session.pump());
+        events.extend(session.stop());
+        assert!(!failed(&events) && notices(&events).is_empty());
+        assert_eq!(positions(&events, 0, 0.5), [16_310, 47_300]);
+    }
+
+    #[test]
+    fn a_long_wait_without_an_open_keeps_the_microphone_in_its_place() {
+        let (mut session, queue, mut events) = running_session();
+        pass(&mut session, 10_000);
+        queue
+            .lock()
+            .unwrap()
+            .push(&marked(10_000, &[1_000, 159_000], 0.5));
+        events.extend(session.pump());
+        events.extend(session.stop());
+        assert!(!failed(&events) && notices(&events).is_empty());
+        assert_eq!(positions(&events, 0, 0.5), [17_300, 175_300]);
+    }
+
+    #[test]
+    fn a_replaced_microphone_gives_a_notice() {
+        let mut mic = Microphone::running_for_test();
+        assert_eq!(
+            ListenSession::microphone_opened(&mic),
+            [SessionEvent::Started {
+                device: "fake microphone".to_owned()
+            }]
+        );
+        mic.replace_for_test("Desk Microphone");
+        assert_eq!(
+            notices(&ListenSession::microphone_opened(&mic)),
+            ["Desk Microphone gave no sound, so the default microphone is used"]
         );
     }
 

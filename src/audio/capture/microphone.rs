@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+use super::devices::Device;
 use crate::audio::system_audio::SystemAudio;
 use crate::audio::{LinearResampler, SAMPLE_RATE};
 
@@ -179,6 +180,9 @@ impl PauseGate {
     }
 }
 
+/// How many seconds of microphone audio wait for the session before the oldest are dropped.
+pub(crate) const MIC_QUEUE_SECS: usize = 30;
+
 /// Bounded FIFO of mono samples; the oldest ones are evicted when it is full.
 pub(crate) struct SampleQueue {
     data: VecDeque<f32>,
@@ -207,8 +211,8 @@ impl SampleQueue {
     }
 
     #[cfg(test)]
-    pub(crate) fn grow_for_test(&mut self) {
-        self.capacity = self.capacity.max(1 << 16);
+    pub(crate) fn hold_for_test(&mut self, secs: usize) {
+        self.capacity = SAMPLE_RATE as usize * secs;
     }
 
     /// Append `samples`, evicting just enough of the oldest data to stay in bounds.
@@ -376,15 +380,14 @@ pub struct Microphone {
     capture: Capture,
     name: String,
     bypassed: bool,
+    /// The readable name of the source the user chose, when the default one had to be used.
+    replaced: Option<String>,
 }
 
 impl Microphone {
     /// Open the saved device or choose an available default input.
     pub fn start(device: Option<&str>) -> Result<Self, AudioError> {
-        let sources = pulse_source_names();
-        let explicit = device
-            .map(str::trim)
-            .is_some_and(|name| !name.is_empty() && name != "default");
+        let sources = pulse_sources();
         match choose_backend(device, &sources) {
             Backend::Pulse(source) => {
                 let (handle, name) = open_with_fallback(
@@ -398,13 +401,17 @@ impl Microphone {
                 )?;
                 Ok(Self {
                     capture: Capture::Pulse(handle),
+                    replaced: replaced_source(device, &sources, &name),
                     name,
                     bypassed: false,
                 })
             }
             Backend::Cpal(requested) => {
-                let bypassed = explicit && sources.iter().any(|name| name == ECHO_CANCEL_SOURCE);
-                let samples = Arc::new(Mutex::new(SampleQueue::new(SAMPLE_RATE as usize * 2)));
+                let bypassed = chosen_device(device).is_some()
+                    && sources.iter().any(|source| source.id == ECHO_CANCEL_SOURCE);
+                let samples = Arc::new(Mutex::new(SampleQueue::new(
+                    SAMPLE_RATE as usize * MIC_QUEUE_SECS,
+                )));
                 let failure = Arc::new(Mutex::new(None));
                 let (worker, name) = CpalWorker::spawn(
                     requested.clone(),
@@ -420,6 +427,7 @@ impl Microphone {
                     },
                     name,
                     bypassed,
+                    replaced: None,
                 })
             }
         }
@@ -471,6 +479,10 @@ impl Microphone {
     /// Whether an explicit CPAL choice bypassed the virtual echo filter.
     pub fn echo_cancel_bypassed(&self) -> bool {
         self.bypassed
+    }
+    /// The chosen source that gave no sound, when the default one is used instead.
+    pub fn replaced(&self) -> Option<&str> {
+        self.replaced.as_deref()
     }
     /// The source or device that was opened.
     pub fn device_name(&self) -> &str {
@@ -529,11 +541,22 @@ impl Drop for Microphone {
 #[cfg(test)]
 impl Microphone {
     pub(crate) fn running_for_test() -> Self {
+        let audio = SystemAudio::moved_for_test("");
+        audio
+            .queue_handle_for_test()
+            .lock()
+            .unwrap()
+            .hold_for_test(MIC_QUEUE_SECS);
         Self {
-            capture: Capture::Pulse(SystemAudio::moved_for_test("")),
+            capture: Capture::Pulse(audio),
             name: "fake microphone".to_owned(),
             bypassed: false,
+            replaced: None,
         }
+    }
+
+    pub(crate) fn replace_for_test(&mut self, chosen: &str) {
+        self.replaced = Some(chosen.to_owned());
     }
 
     /// The queue the capture producer pushes into.
@@ -686,24 +709,37 @@ enum Backend {
     Pulse(String),
 }
 
-/// Pick the capture path. `sources` are the non-monitor Pulse source names.
+/// The device the user picked; None when the choice is left to the app.
+fn chosen_device(requested: Option<&str>) -> Option<&str> {
+    requested
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "default")
+}
+
+/// The readable name of the source the user chose, when `used` is another one.
+fn replaced_source(requested: Option<&str>, sources: &[Device], used: &str) -> Option<String> {
+    let chosen = chosen_device(requested)?;
+    sources
+        .iter()
+        .find(|source| source.id == chosen && source.id != used)
+        .map(|source| source.name.clone())
+}
+
+/// Pick the capture path. `sources` are the non-monitor Pulse sources.
 ///
 /// An explicit `cpal:` device keeps CPAL. Otherwise the echo-cancelled source is
 /// the default when present, then the server's default source. With no Pulse
 /// server (no sources) everything stays on CPAL, as before.
-fn choose_backend(requested: Option<&str>, sources: &[String]) -> Backend {
-    let requested = requested
-        .map(str::trim)
-        .filter(|name| !name.is_empty() && *name != "default");
-    match requested {
+fn choose_backend(requested: Option<&str>, sources: &[Device]) -> Backend {
+    match chosen_device(requested) {
         Some(name) if name.starts_with("cpal:") => Backend::Cpal(Some(name.to_owned())),
         // A bare name that is not a Pulse source is a legacy CPAL device name.
-        Some(name) if sources.iter().any(|source| source == name) => {
+        Some(name) if sources.iter().any(|source| source.id == name) => {
             Backend::Pulse(name.to_owned())
         }
         Some(name) => Backend::Cpal(Some(name.to_owned())),
         None if sources.is_empty() => Backend::Cpal(None),
-        None if sources.iter().any(|source| source == ECHO_CANCEL_SOURCE) => {
+        None if sources.iter().any(|source| source.id == ECHO_CANCEL_SOURCE) => {
             Backend::Pulse(ECHO_CANCEL_SOURCE.to_owned())
         }
         None => Backend::Pulse("@DEFAULT_SOURCE@".to_owned()),
@@ -741,15 +777,12 @@ fn open_with_fallback<T>(
     Ok((open(DEFAULT)?, DEFAULT.to_owned()))
 }
 
-/// Non-monitor Pulse source names, empty when there is no server.
-fn pulse_source_names() -> Vec<String> {
+/// Non-monitor Pulse sources, empty when there is no server.
+fn pulse_sources() -> Vec<Device> {
     super::devices::pactl(&["--format=json", "list", "sources"])
         .ok()
         .and_then(|text| super::devices::parse_sources(&text).ok())
         .unwrap_or_default()
-        .into_iter()
-        .map(|device| device.id)
-        .collect()
 }
 
 #[cfg(test)]
@@ -830,13 +863,19 @@ mod tests {
         assert_send::<Microphone>();
         assert_send::<SystemAudio>();
     }
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
+    fn sources(ids: &[&str]) -> Vec<Device> {
+        ids.iter()
+            .map(|id| Device {
+                id: (*id).to_owned(),
+                name: format!("Readable {id}"),
+                is_default: false,
+            })
+            .collect()
     }
 
     #[test]
     fn echo_cancel_source_is_the_default_when_present() {
-        let sources = names(&["alsa_input.pci", ECHO_CANCEL_SOURCE]);
+        let sources = sources(&["alsa_input.pci", ECHO_CANCEL_SOURCE]);
         assert_eq!(
             choose_backend(None, &sources),
             Backend::Pulse(ECHO_CANCEL_SOURCE.into())
@@ -850,7 +889,7 @@ mod tests {
     #[test]
     fn default_source_is_used_without_echo_cancel() {
         assert_eq!(
-            choose_backend(None, &names(&["alsa_input.pci"])),
+            choose_backend(None, &sources(&["alsa_input.pci"])),
             Backend::Pulse("@DEFAULT_SOURCE@".into())
         );
     }
@@ -862,7 +901,7 @@ mod tests {
 
     #[test]
     fn explicit_cpal_device_keeps_cpal() {
-        let sources = names(&[ECHO_CANCEL_SOURCE]);
+        let sources = sources(&[ECHO_CANCEL_SOURCE]);
         assert_eq!(
             choose_backend(Some("cpal:id:alsa:x"), &sources),
             Backend::Cpal(Some("cpal:id:alsa:x".into()))
@@ -871,7 +910,7 @@ mod tests {
 
     #[test]
     fn named_source_is_pulse_and_unknown_bare_name_is_legacy_cpal() {
-        let sources = names(&["alsa_input.usb", ECHO_CANCEL_SOURCE]);
+        let sources = sources(&["alsa_input.usb", ECHO_CANCEL_SOURCE]);
         assert_eq!(
             choose_backend(Some("alsa_input.usb"), &sources),
             Backend::Pulse("alsa_input.usb".into())
@@ -901,6 +940,38 @@ mod tests {
             ("@DEFAULT_SOURCE@", "@DEFAULT_SOURCE@")
         );
         assert_eq!(*opened.borrow(), [ECHO_CANCEL_SOURCE, "@DEFAULT_SOURCE@"]);
+    }
+
+    /// What the user is told when `requested` is opened and only `live` delivers sound.
+    fn replaced_when(requested: Option<&str>, live: &str) -> Option<String> {
+        let sources = sources(&["alsa_input.usb", ECHO_CANCEL_SOURCE]);
+        let Backend::Pulse(source) = choose_backend(requested, &sources) else {
+            panic!("{requested:?} is a Pulse source");
+        };
+        let (_, used) = open_with_fallback(
+            &source,
+            |name| Ok(name.to_owned()),
+            |name: &String| name == live,
+            Duration::from_millis(60),
+        )
+        .unwrap();
+        replaced_source(requested, &sources, &used)
+    }
+
+    #[test]
+    fn only_a_chosen_source_without_sound_counts_as_replaced() {
+        const DEFAULT: &str = "@DEFAULT_SOURCE@";
+        assert_eq!(
+            replaced_when(Some(" alsa_input.usb "), DEFAULT).as_deref(),
+            Some("Readable alsa_input.usb")
+        );
+        assert_eq!(
+            replaced_when(Some("alsa_input.usb"), "alsa_input.usb"),
+            None
+        );
+        // The echo-cancelled source is picked by the app here, not by the user.
+        assert_eq!(replaced_when(None, DEFAULT), None);
+        assert_eq!(replaced_when(Some("default"), DEFAULT), None);
     }
 
     #[test]
