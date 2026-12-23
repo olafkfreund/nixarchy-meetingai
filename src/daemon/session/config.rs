@@ -229,7 +229,7 @@ impl Daemon {
         self.local_for(g.db.connection(), Self::context_meeting(g))
     }
 
-    fn context_meeting(g: &Inner) -> Option<&str> {
+    pub(super) fn context_meeting(g: &Inner) -> Option<&str> {
         g.meeting_id
             .as_deref()
             .or(g.finishing_meeting.as_deref())

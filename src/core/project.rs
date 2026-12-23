@@ -97,8 +97,15 @@ pub struct Chunk {
     pub text: String,
 }
 
-/// Text of a file, and the line and `skip` to continue with when more is left.
-pub type Page = (String, Option<(usize, usize)>);
+/// Text of a file, as [`Index::read`] returns it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Page {
+    pub text: String,
+    /// The line where the text starts; `None` without text.
+    pub first: Option<usize>,
+    /// The line and `skip` to continue with when more is left.
+    pub next: Option<(usize, usize)>,
+}
 
 pub struct Index {
     path: PathBuf,
@@ -383,9 +390,11 @@ impl Index {
     }
 
     /// The best chunks for `words`, most relevant first, together at most `budget` characters.
+    /// None until the last finished scan of the profile is one of `folder`.
     pub fn search(
         &self,
         profile: &str,
+        folder: &str,
         words: &[String],
         budget: usize,
     ) -> Result<Vec<Chunk>, String> {
@@ -408,12 +417,14 @@ impl Index {
         let mut s = c
             .prepare(
                 "SELECT path,first,last,body FROM chunks
-                 WHERE chunks MATCH ?1 AND profile=?2 ORDER BY bm25(chunks) LIMIT ?3",
+                 WHERE chunks MATCH ?1 AND profile=?2
+                   AND EXISTS (SELECT 1 FROM scans WHERE profile=?2 AND folder=?4)
+                 ORDER BY bm25(chunks) LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = s
             .query_map(
-                params![terms.join(" OR "), profile, SEARCH_ROWS as i64],
+                params![terms.join(" OR "), profile, SEARCH_ROWS as i64, folder],
                 |r| {
                     Ok(Chunk {
                         path: r.get(0)?,
@@ -440,28 +451,32 @@ impl Index {
 impl Index {
     /// An indexed file's text in line order from `from_line` (1-based), at most `max_chars`
     /// characters, without the first `skip` pieces found there: all pieces of a long line share
-    /// its number. Only paths the scan
-    /// kept are readable, so secrets, ignored, oversize and outside files never are.
+    /// its number. Only paths the last scan of `folder` kept are readable, so secrets, ignored,
+    /// oversize and outside files and those of a former folder never are.
     pub fn read(
         &self,
         profile: &str,
+        folder: &str,
         path: &str,
         from_line: usize,
         skip: usize,
         max_chars: usize,
     ) -> Result<Option<Page>, String> {
-        let c = self.connection()?;
-        let known: bool = c
+        let mut c = self.connection()?;
+        // One view for both queries: a scan may finish in between.
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let known: bool = tx
             .query_row(
-                "SELECT COUNT(*) > 0 FROM files WHERE profile=?1 AND path=?2",
-                params![profile, path],
+                "SELECT COUNT(*) > 0 FROM files WHERE profile=?1 AND path=?2
+                   AND EXISTS (SELECT 1 FROM scans WHERE profile=?1 AND folder=?3)",
+                params![profile, path, folder],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
         if !known {
             return Ok(None);
         }
-        let mut s = c
+        let mut s = tx
             .prepare(
                 "SELECT first,last,body FROM chunks WHERE profile=?1 AND path=?2 AND last>=?3
                  ORDER BY first, rowid",
@@ -476,7 +491,11 @@ impl Index {
                 ))
             })
             .map_err(|e| e.to_string())?;
-        let mut text = String::new();
+        let mut page = Page {
+            text: String::new(),
+            first: None,
+            next: None,
+        };
         let mut len = 0;
         let mut before = Vec::new();
         for row in rows {
@@ -488,13 +507,15 @@ impl Index {
             let n = body.chars().count();
             if len > 0 && len + n > max_chars {
                 let skip = before.iter().filter(|last| **last >= first).count();
-                return Ok(Some((text, Some((first, skip)))));
+                page.next = Some((first, skip));
+                break;
             }
-            text.extend(body.chars().take(max_chars - len));
+            page.first.get_or_insert(first);
+            page.text.extend(body.chars().take(max_chars - len));
             len += n.min(max_chars - len);
             before.push(last);
         }
-        Ok(Some((text, None)))
+        Ok(Some(page))
     }
 }
 
@@ -616,9 +637,9 @@ mod tests {
         w.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    fn paths(index: &Index, word: &str) -> Vec<String> {
+    fn paths(index: &Index, folder: &Path, word: &str) -> Vec<String> {
         let mut p: Vec<_> = index
-            .search("p", &words(&[word]), 100_000)
+            .search("p", &folder.to_string_lossy(), &words(&[word]), 100_000)
             .unwrap()
             .into_iter()
             .map(|c| c.path)
@@ -662,7 +683,7 @@ mod tests {
         folder.write(".ssh/config", b"zebrafish host");
         folder.write("deploy/.aws/config.toml", b"zebrafish = 1");
         scan(&index, "p", &folder.0).unwrap();
-        assert_eq!(paths(&index, "zebrafish"), ["notes.md"]);
+        assert_eq!(paths(&index, &folder.0, "zebrafish"), ["notes.md"]);
     }
 
     /// Index every file, as a scan before the rules in question did.
@@ -698,9 +719,9 @@ mod tests {
         outer.write("secrets/deploy/credentials/aws.json", b"\"numbat\"");
         let earlier = ["secrets/prod.yaml", "deploy/credentials/aws.json"];
         index_before(&index, &folder, &earlier);
-        assert_eq!(paths(&index, "numbat").len(), 2);
+        assert_eq!(paths(&index, &folder, "numbat").len(), 2);
         scan(&index, "p", &folder).unwrap();
-        assert_eq!(paths(&index, "numbat"), ["notes.md"]);
+        assert_eq!(paths(&index, &folder, "numbat"), ["notes.md"]);
     }
 
     #[test]
@@ -718,10 +739,13 @@ mod tests {
         let app = outer.0.join("repo/app");
         index_before(&index, &app, &["local-config.json", "private/plan.md"]);
         scan(&index, "p", &app).unwrap();
-        assert_eq!(paths(&index, "numbat"), ["main.md"]);
+        assert_eq!(paths(&index, &app, "numbat"), ["main.md"]);
         // A folder that is itself ignored was chosen on purpose; rules inside it still count.
         scan(&index, "p", &outer.0.join("repo/notes")).unwrap();
-        assert_eq!(paths(&index, "numbat"), ["plan.md"]);
+        assert_eq!(
+            paths(&index, &outer.0.join("repo/notes"), "numbat"),
+            ["plan.md"]
+        );
     }
 
     #[test]
@@ -733,12 +757,18 @@ mod tests {
         outer.write("tree/docs/draft.md", b"numbat");
         outer.write("tree/docs/guide.md", b"numbat");
         scan(&index, "p", &outer.0.join("tree/docs")).unwrap();
-        assert_eq!(paths(&index, "numbat"), ["guide.md"]);
+        assert_eq!(
+            paths(&index, &outer.0.join("tree/docs"), "numbat"),
+            ["guide.md"]
+        );
         outer.write("plain/docs/.gitignore", b"draft.md\n");
         outer.write("plain/docs/draft.md", b"numbat");
         outer.write("plain/docs/guide.md", b"numbat");
         scan(&index, "p", &outer.0.join("plain/docs")).unwrap();
-        assert_eq!(paths(&index, "numbat"), ["guide.md"]);
+        assert_eq!(
+            paths(&index, &outer.0.join("plain/docs"), "numbat"),
+            ["guide.md"]
+        );
     }
 
     #[test]
@@ -755,7 +785,10 @@ mod tests {
         folder.write(".hidden/a.md", b"quokka hidden");
         folder.write("Makefile", b"quokka:\n\ttrue\n");
         scan(&index, "p", &folder.0).unwrap();
-        assert_eq!(paths(&index, "quokka"), ["Makefile", "docs/guide.md"]);
+        assert_eq!(
+            paths(&index, &folder.0, "quokka"),
+            ["Makefile", "docs/guide.md"]
+        );
     }
 
     #[test]
@@ -783,21 +816,21 @@ mod tests {
         folder.write("a.md", b"alpha narwhal");
         folder.write("b.md", b"beta narwhal");
         scan(&index, "p", &folder.0).unwrap();
-        assert_eq!(paths(&index, "narwhal"), ["a.md", "b.md"]);
+        assert_eq!(paths(&index, &folder.0, "narwhal"), ["a.md", "b.md"]);
         // A different size makes the change visible even within one mtime tick.
         folder.write("a.md", b"alpha walrus, edited");
         std::fs::remove_file(folder.0.join("b.md")).unwrap();
         let stats = scan(&index, "p", &folder.0).unwrap();
         assert_eq!(stats.files, 1);
-        assert!(paths(&index, "narwhal").is_empty());
-        assert_eq!(paths(&index, "walrus"), ["a.md"]);
+        assert!(paths(&index, &folder.0, "narwhal").is_empty());
+        assert_eq!(paths(&index, &folder.0, "walrus"), ["a.md"]);
         // Another folder for the same profile replaces the old contents.
         let other = Temp::new();
         other.write("c.md", b"gamma");
         scan(&index, "p", &other.0).unwrap();
-        assert!(paths(&index, "walrus").is_empty());
+        assert!(paths(&index, &other.0, "walrus").is_empty());
         index.clean(|| keep(&[])).unwrap();
-        assert!(paths(&index, "gamma").is_empty());
+        assert!(paths(&index, &other.0, "gamma").is_empty());
     }
 
     #[test]
@@ -811,20 +844,21 @@ mod tests {
             folder.write(&format!("notes/{i}.md"), "relay ".repeat(200).as_bytes());
         }
         scan(&index, "p", &folder.0).unwrap();
+        let at = &folder.0.to_string_lossy();
         let hits = index
-            .search("p", &words(&["err_flux_capacitor_42"]), 10_000)
+            .search("p", at, &words(&["err_flux_capacitor_42"]), 10_000)
             .unwrap();
         assert_eq!(hits[0].path, "docs/runbook.md");
         assert_eq!(hits[0].lines, (1, 3));
         assert!(hits[0].text.contains("ERR_FLUX_CAPACITOR_42"));
         for budget in [0, 500, 3_000] {
-            let found = index.search("p", &words(&["relay"]), budget).unwrap();
+            let found = index.search("p", at, &words(&["relay"]), budget).unwrap();
             assert!(found.iter().map(|c| c.text.chars().count()).sum::<usize>() <= budget);
         }
         // Another profile sees nothing.
         assert!(
             index
-                .search("q", &words(&["relay"]), 10_000)
+                .search("q", at, &words(&["relay"]), 10_000)
                 .unwrap()
                 .is_empty()
         );
@@ -843,7 +877,7 @@ mod tests {
         )
         .unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(paths(&index, "pangolin"), ["a.md"]);
+        assert_eq!(paths(&index, &folder.0, "pangolin"), ["a.md"]);
         assert!(started.elapsed() < Duration::from_secs(1));
         tx.commit().unwrap();
     }
@@ -877,7 +911,7 @@ mod tests {
         assert!(on_disk(&store, "numbat"));
         index.clean(|| keep(&["p"])).unwrap();
         assert!(!on_disk(&store, "numbat"));
-        assert_eq!(paths(&index, "wallaby"), ["b.md"]);
+        assert_eq!(paths(&index, &other.0, "wallaby"), ["b.md"]);
         assert_eq!(mark(&index), 1);
     }
 
@@ -894,12 +928,12 @@ mod tests {
                 "DELETE FROM chunks WHERE path='a.md'; DELETE FROM files WHERE path='a.md';",
             )
             .unwrap();
-        assert!(paths(&index, "numbat").is_empty());
+        assert!(paths(&index, &folder.0, "numbat").is_empty());
         assert!(on_disk(&store, "numbat"));
         assert_eq!(mark(&index), 0);
         index.clean(|| keep(&["p"])).unwrap();
         assert!(!on_disk(&store, "numbat"));
-        assert_eq!(paths(&index, "wallaby"), ["b.md"]);
+        assert_eq!(paths(&index, &folder.0, "wallaby"), ["b.md"]);
         assert_eq!(mark(&index), 1);
     }
 
@@ -910,7 +944,7 @@ mod tests {
         scan(&index, "p", &folder.0).unwrap();
         assert!(on_disk(&store, "numbat"));
         assert_eq!(index.clean(|| Err("no".into())), Err("no".into()));
-        assert_eq!(paths(&index, "numbat"), ["a.md"]);
+        assert_eq!(paths(&index, &folder.0, "numbat"), ["a.md"]);
         assert!(
             index
                 .stats("p", &folder.0.to_string_lossy())
@@ -930,7 +964,7 @@ mod tests {
         for answer in [Ok(false), Err("unreadable".to_owned())] {
             assert!(index.refresh("p", &other.0, || answer).is_err());
             assert!(!on_disk(&store, "wallaby"));
-            assert_eq!(paths(&index, "numbat"), ["a.md"]);
+            assert_eq!(paths(&index, &folder.0, "numbat"), ["a.md"]);
         }
     }
 
@@ -965,7 +999,7 @@ mod tests {
             cleaning.join().unwrap().unwrap();
             assert!(early.is_err(), "clean ran during the scan");
         });
-        assert!(paths(&index, "wallaby").is_empty());
+        assert!(paths(&index, &folder.0, "wallaby").is_empty());
         for word in ["numbat", "wallaby"] {
             assert!(!on_disk(&store, word), "{word}");
         }
@@ -1040,7 +1074,7 @@ mod tests {
         scan(&index, "p", &other.0).unwrap();
         index.clean(|| keep(&["p"])).unwrap();
         assert!(!on_disk(&store, "numbat"));
-        assert_eq!(paths(&index, "wallaby"), ["b.md"]);
+        assert_eq!(paths(&index, &other.0, "wallaby"), ["b.md"]);
     }
 
     #[test]
@@ -1072,21 +1106,29 @@ mod tests {
         folder.write("ignored.md", b"x");
         folder.write(".gitignore", b"ignored.md\n");
         scan(&index, "p", &folder.0).unwrap();
-        let (first, next) = index
-            .read("p", "docs/guide.md", 1, 0, 3_000)
+        let at = &folder.0.to_string_lossy();
+        let first = index
+            .read("p", at, "docs/guide.md", 1, 0, 3_000)
             .unwrap()
             .unwrap();
-        assert!(first.starts_with("line 1 of") && first.chars().count() <= 3_000);
-        let (next, skip) = next.expect("more to read");
-        let (rest, _) = index
-            .read("p", "docs/guide.md", next, skip, 100_000)
+        assert!(first.text.starts_with("line 1 of") && first.text.chars().count() <= 3_000);
+        let (next, skip) = first.next.expect("more to read");
+        let rest = index
+            .read("p", at, "docs/guide.md", next, skip, 100_000)
             .unwrap()
             .unwrap();
-        assert!(rest.contains("line 400 of the guide"));
+        assert!(rest.text.contains("line 400 of the guide"));
         for path in [".env", "ignored.md", "missing.md", "../x", "/etc/hostname"] {
-            assert_eq!(index.read("p", path, 1, 0, 1_000).unwrap(), None, "{path}");
+            assert_eq!(
+                index.read("p", at, path, 1, 0, 1_000).unwrap(),
+                None,
+                "{path}"
+            );
         }
-        assert_eq!(index.read("q", "docs/guide.md", 1, 0, 1_000).unwrap(), None);
+        assert_eq!(
+            index.read("q", at, "docs/guide.md", 1, 0, 1_000).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1107,12 +1149,19 @@ mod tests {
                 let pages = 200_000 / max_chars;
                 for page in 1.. {
                     assert!(page <= pages, "{name}: still at line {line}, skip {skip}");
-                    let (part, next) = index
-                        .read("p", name, line, skip, max_chars)
+                    let part = index
+                        .read(
+                            "p",
+                            &folder.0.to_string_lossy(),
+                            name,
+                            line,
+                            skip,
+                            max_chars,
+                        )
                         .unwrap()
                         .unwrap();
-                    joined += &part;
-                    let Some(next) = next else { break };
+                    joined += &part.text;
+                    let Some(next) = part.next else { break };
                     (line, skip) = next;
                 }
                 assert!(joined == text, "{name}: the pages are not the file");

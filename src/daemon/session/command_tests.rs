@@ -3530,9 +3530,13 @@ async fn project_text_gone(d: &Daemon, word: &str) {
     }
 }
 
-fn project_hits(d: &Daemon, id: &str, word: &str) -> usize {
+fn project_hits(d: &Daemon, id: &str, folder: &Path, word: &str) -> usize {
     let index = d.project.as_ref().unwrap();
-    index.search(id, &[word.to_owned()], 1_000).unwrap().len()
+    let folder = folder.canonicalize().unwrap();
+    index
+        .search(id, &folder.to_string_lossy(), &[word.to_owned()], 1_000)
+        .unwrap()
+        .len()
 }
 
 #[tokio::test]
@@ -3544,7 +3548,7 @@ async fn a_deleted_profile_leaves_no_project_folder_text() {
         .await
         .unwrap();
     project_text_gone(&d, "numbat").await;
-    assert_eq!(project_hits(&d, &kept, "wallaby"), 1);
+    assert_eq!(project_hits(&d, &kept, &folder, "wallaby"), 1);
     std::fs::remove_dir_all(&gone).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -3562,7 +3566,7 @@ async fn a_cleared_folder_leaves_no_project_folder_text() {
     .await
     .unwrap();
     project_text_gone(&d, "numbat").await;
-    assert_eq!(project_hits(&d, &kept, "wallaby"), 1);
+    assert_eq!(project_hits(&d, &kept, &folder, "wallaby"), 1);
     std::fs::remove_dir_all(&cleared).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -3614,7 +3618,7 @@ async fn project_folder_text_stays_when_the_folder_setting_cannot_be_read() {
     d.refresh_project(&id, true);
     project_scanned(&d, &id).await;
     d.clean_projects().await.unwrap();
-    assert_eq!(project_hits(&d, &id, "numbat"), 1);
+    assert_eq!(project_hits(&d, &id, &folder, "numbat"), 1);
     assert!(d.project_scans.lock()[&id].error.is_some());
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -3652,7 +3656,7 @@ async fn a_waiting_scan_of_a_replaced_folder_adds_no_project_folder_text() {
     assert!(holder.join().unwrap().is_err());
     project_scanned(&d, &id).await;
     assert!(d.project_scans.lock()[&id].error.is_some());
-    assert_eq!(project_hits(&d, &id, "wallaby"), 0);
+    assert_eq!(project_hits(&d, &id, &folder, "wallaby"), 0);
     assert!(!project_on_disk(&d, "wallaby"));
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -3692,6 +3696,55 @@ async fn agents_read_a_long_line_to_its_end() {
         }
         assert!(joined == text, "{origin}: the pages are not the file");
     }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn only_the_folder_that_is_set_is_used() {
+    let d = daemon();
+    let (id, folder) = index_project(&d, "Work", "numbat\ntwo\nthree\n").await;
+    d.handle("profiles.select", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    project_scanned(&d, &id).await;
+    assert!(d.project_block("numbat", false, false, &[]).is_some());
+    for origin in [None, Some("agent"), Some("mcp")] {
+        let read = async |line| {
+            let args = json!({"path": "a.md", "from_line": line});
+            d.handle("project.read", args, origin).await.unwrap()
+        };
+        // The text starts at the beginning of the piece that holds the asked line.
+        let inside = read(3).await;
+        assert_eq!(inside["text"], "numbat\ntwo\nthree\n", "{origin:?}");
+        assert_eq!(inside["from_line"], 1, "{origin:?}");
+        let after = read(9).await;
+        assert_eq!(
+            (&after["text"], &after["from_line"]),
+            (&json!(""), &json!(9))
+        );
+    }
+    // Another folder that cannot be read: the index still holds the first one.
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute(
+            "UPDATE context_profiles SET project_folder='/nonexistent/two' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+    for origin in [None, Some("agent"), Some("mcp")] {
+        let found = d
+            .handle("project.search", json!({"query": "numbat"}), origin)
+            .await
+            .unwrap();
+        assert_eq!(found, json!([]), "{origin:?}");
+        let read = d
+            .handle("project.read", json!({"path": "a.md"}), origin)
+            .await;
+        assert!(read.is_err(), "{origin:?}: {read:?}");
+    }
+    assert_eq!(d.project_block("numbat", false, false, &[]), None);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -8837,6 +8890,71 @@ async fn agent_origin_is_read_only_and_keeps_interviews_local() {
             .all(|i| i["meeting_id"] != json!(meeting))
     );
     assert_ne!(last["meeting"], json!(meeting));
+    // With the interview open, a series still answers, and nothing of the interview does.
+    let sql = |sql: &str| {
+        let g = d.inner.lock();
+        g.db.connection().execute_batch(sql).unwrap();
+    };
+    let listed = async |origin| {
+        d.handle("items.list", json!({"series": series}), Some(origin))
+            .await
+            .map(|v| {
+                let list = v.as_array().unwrap().iter();
+                list.map(|i| i["text"].clone()).collect::<Vec<_>>()
+            })
+    };
+    d.local_only.store(true, Ordering::Relaxed);
+    {
+        let mut g = d.inner.lock();
+        g.resume_meeting = Some(meeting.clone());
+        g.candidate = Some("made-up".into());
+        g.consent = true;
+    }
+    for origin in ["agent", "mcp"] {
+        let ask = async |cmd: &str, args: Value| d.handle(cmd, args, Some(origin)).await;
+        assert_eq!(
+            listed(origin).await,
+            Ok(vec![json!("team item")]),
+            "{origin}"
+        );
+        for (cmd, args) in [
+            ("items.list", json!({"meeting": meeting})),
+            ("now.get", json!({})),
+            ("transcript.get", json!({})),
+        ] {
+            let err = ask(cmd, args).await.unwrap_err();
+            assert!(err.contains("local-only"), "{origin} {cmd}: {err}");
+        }
+        assert_eq!(
+            ask("items.list", json!({})).await,
+            Err("Give a meeting or a series.".into()),
+            "{origin}"
+        );
+    }
+    // The list of local-only meetings cannot be read: no unfiltered answer.
+    sql("ALTER TABLE candidate_conversations RENAME TO renamed");
+    for origin in ["agent", "mcp"] {
+        let ask = async |cmd: &str, args: Value| d.handle(cmd, args, Some(origin)).await;
+        // The MCP server may never use `last_time.get`.
+        for cmd in ["items.list", "last_time.get"] {
+            let answer = ask(cmd, json!({"series": series})).await;
+            assert!(answer.is_err(), "{origin} {cmd}: {answer:?}");
+        }
+        let state = ask("state.get", json!({})).await.unwrap();
+        for key in ["meeting", "candidate", "consent", "calendar_title"] {
+            assert!(state[key].is_null(), "{origin} {key}: {}", state[key]);
+        }
+    }
+    sql("ALTER TABLE renamed RENAME TO candidate_conversations");
+    // The link to the candidate is gone, but the open session is still local-only.
+    sql("UPDATE candidates SET meeting_id = NULL");
+    for origin in ["agent", "mcp"] {
+        assert_eq!(
+            listed(origin).await,
+            Ok(vec![json!("team item")]),
+            "{origin}"
+        );
+    }
     // Without an origin nothing changes.
     let own = d.handle("session.list", json!({}), None).await.unwrap();
     assert!(

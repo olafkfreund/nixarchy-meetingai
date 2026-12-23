@@ -504,7 +504,8 @@ removes it. The row shows how many files are indexed.
   `project-index.sqlite` beside the database, and changed or deleted files
   are picked up when you select the profile, start a meeting, write the
   notes, or ask (at most once a minute). Lookups never wait for a scan.
-  The index is not encrypted.
+  The index is not encrypted. After you choose another folder, nothing from
+  the old one is used; the new one is used once it has been read.
 - Indexed: text, Markdown, code, config and PDF files (text files up to
   1 MB, PDFs up to 10 MB), at most 5,000 files and 50 MB of text.
 - Never indexed: likely secrets (`.env*`, `*.pem`, `*.key`, `*.p12`,
@@ -1955,7 +1956,8 @@ Tools: `meeting_status`, `transcript_get`, `current_answer`, `ask`,
 - `items_update`, `items_create` and `speakers_rename` are refused unless you
   turn on "Let AI agents change items and speaker names". They never delete,
   and in an interview they cannot write an assessment of the candidate.
-- Local-only interviews are invisible to agents.
+- Local-only interviews are invisible to agents. While one is open,
+  `meeting_status` says only whether a recording is running.
 - The overlay shows a quiet notice when an agent records or asks something.
 - Whatever an agent reads goes to that agent's own provider.
 
