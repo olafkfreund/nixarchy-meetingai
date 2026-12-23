@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 211
 tiers:
   1: "standard — one time value set later under the same lock, with regression tests"
