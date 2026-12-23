@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 223
 tiers:
   1: "light — one line removed, with an existing check extended"
