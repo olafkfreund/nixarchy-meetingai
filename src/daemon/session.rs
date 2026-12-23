@@ -335,15 +335,27 @@ impl Drop for CheckGuard {
 struct Picking {
     /// Cleared by Clear and a session change: the result is dropped.
     wanted: bool,
+    region: bool,
     pause_gen: u64,
+    /// What came of it, for the requests that share it. Also tells one picker from the next.
+    done: Captured,
 }
 
+type Captured = tokio::sync::watch::Receiver<Option<Result<bool, String>>>;
+
 /// Dropping it (even on a panic) ends the wait for the picker.
-struct PickerGuard(Arc<Daemon>);
+struct PickerGuard(Arc<Daemon>, Captured);
 
 impl Drop for PickerGuard {
     fn drop(&mut self) {
-        self.0.inner.lock().picking = None;
+        let mut g = self.0.inner.lock();
+        if g.picking
+            .as_ref()
+            .is_some_and(|p| p.done.same_channel(&self.1))
+        {
+            g.picking = None;
+        }
+        drop(g);
         self.0.picker_changed.notify_waiters();
     }
 }
@@ -4262,9 +4274,12 @@ impl Daemon {
         }
         let mut imported = Vec::new();
         for path in args.attachments {
-            let item = tokio::task::spawn_blocking(move || context::import(Path::new(&path)))
-                .await
-                .map_err(|e| e.to_string())??;
+            let import = tokio::task::spawn_blocking(move || context::import(Path::new(&path)));
+            // A cancelled question must not hold the next one behind a slow file.
+            let item = tokio::select! {
+                item = import => item.map_err(|e| e.to_string())??,
+                () = self.picker_wait(|_| dropped()) => return cancelled(),
+            };
             imported.push(item);
         }
         // A screenshot (waiting, or asked for now) is something to send on its own.
@@ -9747,6 +9762,8 @@ impl Daemon {
             .or_else(|| (provider == "opencode").then(|| ProviderConfig::new(provider, "", "")));
         let config =
             config.ok_or("No usable configuration for this provider; set its API key first.")?;
+        // Opening the database can wait for another process: not on the connection's reader.
+        tokio::task::yield_now().await;
         let models = models::discover(Some(self.db_path.clone()), config, false).await?;
         Ok(json!(models))
     }
@@ -11678,23 +11695,39 @@ impl Daemon {
             "dictate.stop" => self.dictate_stop().await,
             "screenshot.capture" => {
                 let region = parse::<protocol::RegionArg>(args)?.region;
+                let (tx, done) = tokio::sync::watch::channel(None);
                 let open = {
                     let mut g = self.inner.lock();
                     if Self::paused(&g) {
                         return Err("Recording is paused".into());
                     }
-                    let picking = Picking {
-                        wanted: true,
-                        pause_gen: g.pause_gen,
-                    };
-                    g.picking.replace(picking).is_some()
+                    let pause_gen = g.pause_gen;
+                    match &mut g.picking {
+                        // One picker at a time: this request shares what is picked in the open one.
+                        // Not a whole screen for a region, though: that one is replaced.
+                        Some(p) if p.region || !region => {
+                            (p.wanted, p.pause_gen) = (true, pause_gen);
+                            Some(p.done.clone())
+                        }
+                        picking => {
+                            *picking = Some(Picking {
+                                wanted: true,
+                                region,
+                                pause_gen,
+                                done: done.clone(),
+                            });
+                            None
+                        }
+                    }
                 };
-                if open {
-                    // One picker at a time: this request shares what is picked in the open one.
-                    self.picker_wait(|g| g.picking.is_none()).await;
-                    return Ok(json!({"capture": self.inner.lock().pending_capture.is_some()}));
+                if let Some(mut open) = open {
+                    let kept = match open.wait_for(Option::is_some).await {
+                        Ok(kept) => kept.clone().unwrap_or(Ok(false)),
+                        Err(_) => Ok(false),
+                    };
+                    return Ok(json!({"capture": kept?}));
                 }
-                let guard = PickerGuard(self.clone());
+                let guard = PickerGuard(self.clone(), done.clone());
                 #[cfg(test)]
                 let hook = self.picker.lock().clone();
                 #[cfg(test)]
@@ -11707,7 +11740,8 @@ impl Daemon {
                 let kept = {
                     let mut g = self.inner.lock();
                     let pause_gen = g.pause_gen;
-                    match (image, &g.picking) {
+                    let picking = g.picking.as_ref();
+                    match (image, picking.filter(|p| p.done.same_channel(&done))) {
                         (Err(error), _) => Err(error),
                         (Ok(_), Some(p)) if p.wanted && p.pause_gen != pause_gen => {
                             Err("Recording is paused".into())
@@ -11721,6 +11755,7 @@ impl Daemon {
                     }
                 };
                 drop(guard);
+                let _ = tx.send(Some(kept.clone()));
                 Ok(json!({"capture": kept?}))
             }
             "capture.clear" => {
@@ -19447,6 +19482,56 @@ cat "$0.json"
         assert!(screenshot_waits(&d));
     }
 
+    /// Asking for a region while the whole screen is being taken must not send the whole screen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_region_is_never_answered_with_the_whole_screen() {
+        let d = daemon();
+        let picker = HeldPicker::new(&d);
+        let whole = begun(&d, "screenshot.capture", json!({"region": false})).await;
+        until("the grab", || picker.opened() == 1).await;
+        let region = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 2).await;
+        picker.pick(); // first in line: the whole screen
+        assert_eq!(replied(whole).await.unwrap(), json!({"capture": false}));
+        assert!(!screenshot_waits(&d));
+        picker.pick();
+        assert_eq!(replied(region).await.unwrap(), json!({"capture": true}));
+        assert!(screenshot_waits(&d));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_failure_reaches_every_request_that_shared_it() {
+        let d = daemon();
+        let picker = HeldPicker::new(&d);
+        let earlier = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        picker.pick();
+        replied(earlier).await.unwrap();
+        assert!(screenshot_waits(&d), "an earlier image waits");
+        let shots = [
+            begun(&d, "screenshot.capture", json!({"region": true})).await,
+            begun(&d, "screenshot.capture", json!({"region": true})).await,
+        ];
+        until("the picker", || picker.opened() == 2).await;
+        picker.pick.close(); // the hook panics on this, as a crashed picker would
+        for shot in shots {
+            let reply = tokio::time::timeout(Duration::from_secs(10), shot).await;
+            let shared = matches!(reply.unwrap(), Ok(Ok(v)) if v["capture"] == true);
+            assert!(!shared);
+        }
+    }
+
+    /// `models.list` opens the database file: not on the connection's reader.
+    #[tokio::test]
+    async fn socket_order_model_list_opens_nothing_on_the_reader() {
+        let mut d = daemon();
+        let later = d.db_path.with_file_name("later.sqlite");
+        Arc::get_mut(&mut d).unwrap().db_path = later.clone();
+        let mut run = Box::pin(d.handle("models.list", json!({"provider": "ollama"}), None));
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        assert!(!later.exists());
+    }
+
     /// #199: a question sent while the region was being picked left without the screenshot.
     #[tokio::test(flavor = "multi_thread")]
     async fn picker_holds_questions_in_order_and_the_first_gets_the_image() {
@@ -19523,12 +19608,26 @@ cat "$0.json"
     async fn a_cancelled_question_leaves_nothing_in_the_next_session() {
         let d = daemon();
         let _stub = HeldStub::new(&d).await;
-        let file = d.db_path.parent().unwrap().join("notes.txt");
-        std::fs::write(&file, "from the old session").unwrap();
-        let ask = json!({"text": "zebra", "attachments": [file]});
+        // Opening a pipe waits for its writer, so the import is held.
+        let file = d.db_path.with_file_name("notes.txt");
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        let ask = json!({"text": "zebra", "attachments": [&file]});
         let asked = begun(&d, "chat.send", ask).await;
         d.handle("session.new", json!({}), None).await.unwrap();
-        assert_eq!(replied(asked).await.unwrap()["cancelled"], true);
+        let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+        let next = json!({"text": "zebra next"});
+        let next = tokio::time::timeout(Duration::from_secs(10), d.handle("chat.send", next, None));
+        let next = next.await;
+        // Let the reader thread go before any assertion can fail.
+        drop(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&file),
+        );
+        assert_eq!(asked.expect("held").unwrap().unwrap()["cancelled"], true);
+        assert!(next.expect("held").unwrap()["turn"].is_u64());
         assert!(d.inner.lock().sources.is_empty());
     }
 
@@ -19607,7 +19706,7 @@ cat "$0.json"
 
     /// Hold `cmd` where it really waits, then send `then` on the same connection. True when
     /// `then` is answered, and works, before `cmd` is let go.
-    async fn overtakes(cmd: &str, then: &str) -> bool {
+    async fn overtakes(cmd: &'static str, then: &'static str) -> bool {
         let (d, gog, args) = match cmd {
             "series.suggest" | "series.accept" => {
                 let (d, gog) = gated_calendar().await;
@@ -19675,12 +19774,14 @@ cat "$0.json"
             ("screenshot.capture", "record.pause"),
             ("screenshot.capture", "chat.cancel"),
         ];
-        let runs = cases.map(|(cmd, then)| async move { (cmd, then, overtakes(cmd, then).await) });
-        let blocked: Vec<_> = futures_util::future::join_all(runs)
-            .await
-            .into_iter()
-            .filter(|(.., ok)| !ok)
-            .collect();
+        // A task each: one case's setup must not delay reading another's reply.
+        let runs = cases.map(|(cmd, then)| (cmd, then, tokio::spawn(overtakes(cmd, then))));
+        let mut blocked = Vec::new();
+        for (cmd, then, run) in runs {
+            if !run.await.unwrap() {
+                blocked.push((cmd, then));
+            }
+        }
         assert!(blocked.is_empty(), "{blocked:?}");
     }
 
@@ -19740,6 +19841,24 @@ cat "$0.json"
             assert_eq!(reply["ok"], true, "{id}: {reply}");
         }
         assert!(gog.with_extension("calls").exists());
+
+        // A recipe edited right after it was started still asks with the old text.
+        let d = daemon();
+        start_meeting(&d, json!({"new": true})).await;
+        let stub = HeldStub::new(&d).await;
+        let recipe = json!({"name": "Moons", "prompt": "zebra old moons"});
+        let saved = d.handle("recipes.save", recipe, None).await.unwrap();
+        let picker = HeldPicker::new(&d);
+        begun(&d, "screenshot.capture", json!({"region": true})).await;
+        let edit = json!({"id": saved["id"], "name": "Moons", "prompt": "zebra new moons"});
+        let mut wire = Wire::new(&d);
+        let run = ("recipes.run", json!({"id": saved["id"]}));
+        wire.send(&[run, ("recipes.save", edit)]).await;
+        assert_eq!(wire.reply().await.unwrap().0, 1, "the edit is done first");
+        picker.pick();
+        assert_eq!(wire.reply().await.unwrap().1["ok"], true);
+        until("the question", || stub.seen("old moons") == 1).await;
+        assert_eq!(stub.seen("new moons"), 0);
 
         // Quick commands are answered in the order they were sent.
         let quick: Vec<_> = (0..20).map(|_| ("state.get", json!({}))).collect();

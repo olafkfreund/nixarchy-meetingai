@@ -136,7 +136,9 @@ Revert the merge commit. Nothing is stored in a new form and the protocol is unc
 
 - Step 2: the harness gives the events to `Client.onEvent` itself, so `fake-daemon.py` needs no new commands. `refreshItems` also ignores a reply for a meeting that is no longer open (review finding F5).
 - Step 3: `reset_session` keeps its signature. `reset_session_keeping_capture` puts the waiting screenshot and the open picker back after it, in the same lock, as it did for the screenshot. The screenshot delay also ends at once on Cancel, because the next question now waits behind it.
-- Step 4: the shell checks sit in `harness-lines.qml` with two new `fake-daemon.py` answers. Its time limit in `smoke.sh` goes from 50 to 60 seconds, because the added phases bring it to about 44. The test that edits a recipe right after running it was not written: the recipe text is read in the same first part as the draft, which is tested.
+- Step 4: the shell checks sit in `harness-lines.qml` with two new `fake-daemon.py` answers. Its time limit in `smoke.sh` goes from 50 to 60 seconds, because the added phases bring it to about 44.
+- Step 3, after the diff review: a request for a region no longer shares a whole-screen capture that is still running, it replaces it. Every request that shares a picker gets that picker's own result. Cancel also ends the wait for an attached file.
+- Step 4, after the diff review: `models.list` opens the database in its own task. The plan asked that no cancelled question reaches the provider; that cannot be promised, because the question may already be on its way when Cancel is read. The test checks what matters: Cancel never misses the question, so no answer keeps running.
 
 ## Evidence
 
@@ -158,6 +160,11 @@ Revert the merge commit. Nothing is stored in a new form and the protocol is unc
 - O2: `cargo test --lib retranscribe_shows` → 1 passed, and step 2's shell test
 - O3: `cargo test --lib socket_order_slow` → 1 passed (8 commands; Stop, Pause and Cancel)
 - O5: `cargo test --lib -- picker_holds socket_order_a_question` → 2 passed
+- 3 red: `cargo test --lib -- picker_ a_cancelled_question` before the review fixes → 3 failed: a region request got the whole screen, a failed picker was reported as a success, and a slow file held the next question
+- 4 red: `cargo test --lib socket_order_model` before the review fixes → 1 failed: the database was opened on the connection's reader
+- 4: whole library suite after the review fixes → 997 passed, 0 failed, 5 ignored; clippy and fmt clean
+- 4: `smoke.sh` and `call-state.sh`, complete → rc 0 and rc 0
+- O3: `socket_order_slow` run 30 times → Stop answered in 2 to 40 ms on average, 181 ms at most, with a slow command held
 
 ## Review triage
 
