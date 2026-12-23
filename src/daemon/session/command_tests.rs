@@ -13489,6 +13489,47 @@ async fn gmail_readiness_needs_a_valid_account_with_gmail() {
     assert_eq!(ready(&d), false);
 }
 
+#[tokio::test]
+async fn a_failed_gmail_check_is_repeated_at_the_next_calendar_check() {
+    let mut d = daemon();
+    let dir = d.db_path.parent().unwrap().to_owned();
+    let gog = fake_gog(&dir);
+    Arc::get_mut(&mut d).unwrap().gog_program = gog.to_str().unwrap().to_owned();
+    {
+        // Both places: the refresh loads the settings again. `settings.set` would check by itself.
+        let mut g = d.inner.lock();
+        g.settings.gmail_drafts = true;
+        g.db.connection()
+            .execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('gmail_drafts', 'true')",
+                [],
+            )
+            .unwrap();
+    }
+    let ready = |d: &Arc<Daemon>| d.state_value(&d.inner.lock())["gmail_drafts_ready"].clone();
+    let age = |d: &Arc<Daemon>| {
+        d.inner.lock().gmail_probed = Instant::now().checked_sub(Duration::from_secs(301));
+    };
+    let valid = std::fs::read_to_string(gog.with_extension("auth")).unwrap();
+    let invalid =
+        json!({"accounts": [{"email": "a@example.test", "valid": false, "services": ["gmail"]}]})
+            .to_string();
+    std::fs::write(gog.with_extension("auth"), &invalid).unwrap();
+    d.gmail_probe().await;
+    assert_eq!(ready(&d), false);
+
+    std::fs::write(gog.with_extension("auth"), &valid).unwrap();
+    age(&d);
+    d.calendar_refresh(true).await;
+    assert_eq!(ready(&d), true);
+
+    // A ready account is not asked about again for an hour.
+    std::fs::write(gog.with_extension("auth"), &invalid).unwrap();
+    age(&d);
+    d.calendar_refresh(true).await;
+    assert_eq!(ready(&d), true);
+}
+
 #[test]
 fn cites_are_stripped_as_the_copy_button_does() {
     assert_eq!(strip_cites("Ship it [1] now [N2].", 3, 2), "Ship it now.");
@@ -15894,6 +15935,50 @@ async fn a_meeting_started_during_a_lookup_waits_for_its_signal() {
     assert!(!d.inner.lock().recording.as_ref().unwrap().signal);
     finish_and_settle(&d, &b).await;
     assert_eq!(stored_signal(&d, &b), Some(0));
+}
+
+#[tokio::test]
+async fn a_held_event_without_attendees_is_looked_up_again() {
+    let (d, gog) = slow_calendar().await;
+    let raw = gog.with_extension("raw");
+    let answer = std::fs::read_to_string(&raw).unwrap();
+    std::fs::remove_file(&raw).unwrap();
+    release(&gog);
+    let held = || d.inner.lock().calendar.clone().unwrap();
+    d.calendar_refresh(false).await;
+    assert!(held().attendees.is_empty());
+    std::fs::write(&raw, answer).unwrap();
+    d.calendar_refresh(false).await;
+    assert_eq!(held().attendees, ["Kiran Rao"]);
+    assert_eq!(held().attendee_emails, ["kr@example.test"]);
+}
+
+#[tokio::test]
+async fn a_brief_without_attendees_is_looked_up_again() {
+    let (d, gog) = slow_calendar().await;
+    write_events(&d, &gog, &[(-60.0, 1800.0), (300.0, 2100.0)]);
+    let list = gog.with_extension("json");
+    let mut events: Value = serde_json::from_str(&std::fs::read_to_string(&list).unwrap()).unwrap();
+    events[0]["calendarId"] = json!("primary");
+    events[1]["calendarId"] = json!("primary");
+    std::fs::write(&list, events.to_string()).unwrap();
+    let raw = gog.with_extension("raw");
+    let answer = std::fs::read_to_string(&raw).unwrap();
+    std::fs::remove_file(&raw).unwrap();
+    release(&gog);
+    let brief = || d.inner.lock().brief.clone().unwrap();
+    d.calendar_refresh(false).await;
+    assert_eq!(
+        d.inner.lock().calendar.as_ref().unwrap().event_id,
+        "orbit-0"
+    );
+    assert_eq!(brief().event_id, "orbit-1");
+    assert!(brief().attendees.is_empty() && brief().attendee_emails.is_empty());
+    std::fs::write(&raw, answer).unwrap();
+    d.calendar_refresh(false).await;
+    assert_eq!(brief().event_id, "orbit-1");
+    assert_eq!(brief().attendees, ["Kiran Rao"]);
+    assert_eq!(brief().attendee_emails, ["kr@example.test"]);
 }
 
 /// With two refreshes under way, the first answer alone settles nothing.
