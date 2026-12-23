@@ -613,6 +613,11 @@ impl PlacedExport<'_> {
         &self.path
     }
 
+    /// Whether this is the recorded folder, maybe under a new name.
+    pub fn verified(&self) -> bool {
+        self.previous.is_some()
+    }
+
     /// Write and return ownership for the same pinned directory selected at placement.
     pub fn fill(&self, e: &Export) -> io::Result<Ownership> {
         if e.meeting_id != self.meeting_id {
@@ -733,7 +738,7 @@ fn verified_prior(
     meeting_id: &str,
 ) -> io::Result<bool> {
     match &tracked.ownership {
-        Some(owned) => Ok(owned.meeting_id == meeting_id && owned.ancestry == folder.ancestry),
+        Some(owned) => Ok(owned.meeting_id == meeting_id && owned.is_folder(folder)),
         None if tracked.write_id.is_none() => match &tracked.notes_sha256 {
             Some(hash) => Ok(legacy_notes(&folder.directory, hash)?.is_some()),
             None => names(&folder.directory, meeting_id),
@@ -785,8 +790,16 @@ fn fill_tracked(folder: &Path, e: &Export, stored: Option<&str>) -> io::Result<S
     Ok(sha256(rendered.as_bytes()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Device number, file number and time of creation.
+#[derive(Debug, Clone, Copy, Eq, serde::Serialize, serde::Deserialize)]
 struct Identity(u64, u64, Option<std::time::Duration>);
+
+impl PartialEq for Identity {
+    /// A restart can number the disks differently, so the device counts only without a time.
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1 && self.2 == other.2 && (self.2.is_some() || self.0 == other.0)
+    }
+}
 
 impl Identity {
     fn of(meta: &Metadata) -> Self {
@@ -829,6 +842,11 @@ impl Ownership {
 
     pub fn notes_hash(&self) -> &str {
         &self.notes.sha256
+    }
+
+    /// Only the export folder itself counts: some systems create `/` anew at each start.
+    fn is_folder(&self, folder: &PinnedFolder) -> bool {
+        self.ancestry.last() == folder.ancestry.last()
     }
 }
 
@@ -1261,7 +1279,7 @@ fn fill_pinned(
     pinned.check(path)?;
     let owned = previous
         .and_then(|old| old.ownership.as_ref())
-        .filter(|old| old.meeting_id == e.meeting_id && old.ancestry == pinned.ancestry);
+        .filter(|old| old.meeting_id == e.meeting_id && old.is_folder(pinned));
     let mut previous_notes = owned.map_or_else(Vec::new, |old| {
         let mut notes = old.older_notes.clone();
         notes.push(old.notes.clone());
@@ -1387,7 +1405,7 @@ pub fn prepare_cleanup(tracked: &TrackedExport) -> io::Result<ExportCleanup> {
     let mut subdirectories = Vec::new();
     if let FolderEntry::Directory(pinned) = &folder {
         if let Some(owned) = &tracked.ownership {
-            if owned.ancestry == pinned.ancestry {
+            if owned.is_folder(pinned) {
                 require_safe_cleanup(&pinned.directory)?;
                 notes.push(owned.notes.clone());
                 notes.extend(owned.older_notes.iter().cloned());
@@ -1440,17 +1458,28 @@ pub fn remove_tracked_shot(
     digest: &str,
 ) -> io::Result<()> {
     let cleanup = prepare_cleanup(tracked)?;
-    let FolderEntry::Directory(folder) = &cleanup.folder else {
-        return Ok(());
+    let unrecognised = || {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "The picture may still be in {}, because the app no longer recognises it.",
+                tracked.dir
+            ),
+        ))
+    };
+    let folder = match &cleanup.folder {
+        FolderEntry::Directory(folder) => folder,
+        FolderEntry::Missing => return Ok(()),
+        FolderEntry::Other => return unrecognised(),
     };
     if tracked.ownership.is_none() {
         if verified_prior(folder, tracked, meeting_id)? {
             return remove_legacy_shot(&cleanup.path, folder, digest);
         }
-        return Ok(());
+        return unrecognised();
     }
     if !verified_prior(folder, tracked, meeting_id)? {
-        return Ok(());
+        return unrecognised();
     }
     if tracked
         .ownership
@@ -1462,7 +1491,7 @@ pub fn remove_tracked_shot(
             .iter()
             .any(|child| child.name == "screenshots")
     {
-        return Err(changed_export());
+        return unrecognised();
     }
     for child in cleanup
         .subdirectories
@@ -1933,15 +1962,15 @@ mod tests {
         fs::write(folder.join("notes.md"), b"user notes").unwrap();
         fs::create_dir(folder.join("screenshots")).unwrap();
         fs::write(folder.join("screenshots/shot-01.png"), &e.shots[0].data).unwrap();
-        let abandoned = exports::begin_write(c, &e.meeting_id, path).unwrap();
+        let abandoned = exports::begin_write(c, &e.meeting_id, path, false).unwrap();
         let pending = exports::tracked(c, &e.meeting_id).unwrap().unwrap();
         let report = prepare_cleanup(&pending).unwrap().run().unwrap();
         assert_eq!(report.retained, [PathBuf::from(".")]);
-        let write_id = exports::begin_write(c, &e.meeting_id, path).unwrap();
+        let write_id = exports::begin_write(c, &e.meeting_id, path, false).unwrap();
         let owned = placed.fill(&e).unwrap();
         assert!(exports::publish(c, &e.meeting_id, &abandoned, &owned).is_err());
         exports::publish(c, &e.meeting_id, &write_id, &owned).unwrap();
-        let pending_retry = exports::begin_write(c, &e.meeting_id, path).unwrap();
+        let pending_retry = exports::begin_write(c, &e.meeting_id, path, false).unwrap();
         assert_eq!(
             exports::tracked(c, &e.meeting_id)
                 .unwrap()
@@ -2324,6 +2353,119 @@ mod tests {
         assert!(report.removed.contains(&"documents/cv.pdf".into()));
         assert!(report.removed.contains(&"notes.md".into()));
         assert!(!first.path().join("notes (updated).md").exists());
+    }
+
+    #[test]
+    fn an_export_is_recognised_after_the_disks_are_renumbered() {
+        let t = Tmp::new();
+        let e = fixture("Renumbered");
+        let renumber = |mut owned: Ownership| {
+            let shots = owned.screenshots.as_mut().unwrap();
+            let docs = owned.documents.as_mut().unwrap();
+            for identity in [
+                owned.ancestry.last_mut().unwrap(),
+                &mut owned.notes.identity,
+                &mut shots.identity,
+                &mut docs.identity,
+            ]
+            .into_iter()
+            .chain(shots.files.iter_mut().map(|file| &mut file.identity))
+            .chain(docs.files.iter_mut().map(|file| &mut file.identity))
+            {
+                identity.0 += 1;
+            }
+            owned.ancestry[0] = Identity(0, 0, None);
+            Some(owned)
+        };
+        let first = place_tracked(&t.0, None, &e).unwrap();
+        let folder = first.path().to_owned();
+        let mut tracked = TrackedExport {
+            dir: folder.to_str().unwrap().into(),
+            notes_sha256: None,
+            write_id: Some("published".into()),
+            ownership: renumber(first.fill(&e).unwrap()),
+        };
+
+        let again = place_tracked(&t.0, Some(&tracked), &e).unwrap();
+        assert_eq!(again.path(), folder);
+        let owned = again.fill(&e).unwrap();
+        assert!(!folder.join("notes (updated).md").exists());
+        drop(again);
+        tracked.ownership = renumber(owned);
+        remove_tracked_shot(&tracked, &e.meeting_id, &sha256(&e.shots[0].data)).unwrap();
+        assert!(!folder.join("screenshots/shot-01.png").exists());
+
+        let notes = fs::read(folder.join("notes.md")).unwrap();
+        fs::write(folder.join("notes.md"), b"user edit").unwrap();
+        prepare_cleanup(&tracked).unwrap().run().unwrap();
+        assert!(folder.join("notes.md").exists());
+        fs::write(folder.join("notes.md"), notes).unwrap();
+        let report = prepare_cleanup(&tracked).unwrap().run().unwrap();
+        assert!(report.removed.contains(&"notes.md".into()), "{report:?}");
+
+        // Without a time of creation, the file number alone proves nothing.
+        assert_ne!(Identity(1, 7, None), Identity(2, 7, None));
+    }
+
+    #[test]
+    fn a_picture_in_an_unrecognised_export_is_an_error() {
+        let t = Tmp::new();
+        let e = fixture("Unrecognised");
+        let first = place_tracked(&t.0, None, &e).unwrap();
+        let folder = first.path().to_owned();
+        let digest = sha256(&e.shots[0].data);
+        let mut tracked = TrackedExport {
+            dir: folder.to_str().unwrap().into(),
+            notes_sha256: None,
+            write_id: Some("published".into()),
+            ownership: Some(first.fill(&e).unwrap()),
+        };
+        drop(first);
+        let shot = folder.join("screenshots/shot-01.png");
+        let copy_shot = |from: &Path| {
+            fs::create_dir_all(folder.join("screenshots")).unwrap();
+            fs::copy(from.join("shot-01.png"), &shot).unwrap();
+        };
+        let refused = |tracked: &TrackedExport| {
+            let text = remove_tracked_shot(tracked, &e.meeting_id, &digest)
+                .unwrap_err()
+                .to_string();
+            assert!(text.contains("may still be in"), "{text}");
+            assert!(text.contains(&tracked.dir), "{text}");
+            assert!(shot.is_file());
+        };
+
+        // The app's folder with a replaced `screenshots` folder.
+        let kept_shots = t.0.join("kept-shots");
+        fs::rename(folder.join("screenshots"), &kept_shots).unwrap();
+        copy_shot(&kept_shots);
+        refused(&tracked);
+        fs::remove_dir_all(folder.join("screenshots")).unwrap();
+        fs::rename(&kept_shots, folder.join("screenshots")).unwrap();
+
+        // A new folder with the same files at the same path, then no folder.
+        let kept = t.0.join("kept");
+        fs::rename(&folder, &kept).unwrap();
+        copy_shot(&kept.join("screenshots"));
+        fs::copy(kept.join("notes.md"), folder.join("notes.md")).unwrap();
+        let report = prepare_cleanup(&tracked).unwrap().run().unwrap();
+        assert!(report.removed.is_empty());
+        assert_eq!(report.retained, [PathBuf::from(".")]);
+        refused(&tracked);
+        fs::remove_dir_all(&folder).unwrap();
+        remove_tracked_shot(&tracked, &e.meeting_id, &digest).unwrap();
+        fs::rename(&kept, &folder).unwrap();
+
+        // A record from before issue 111 is recognised by its unchanged notes only.
+        let notes = fs::read(folder.join("notes.md")).unwrap();
+        tracked.notes_sha256 = Some(sha256(&notes));
+        tracked.write_id = None;
+        tracked.ownership = None;
+        fs::write(folder.join("notes.md"), b"user edit").unwrap();
+        refused(&tracked);
+        fs::write(folder.join("notes.md"), notes).unwrap();
+        remove_tracked_shot(&tracked, &e.meeting_id, &digest).unwrap();
+        assert!(!shot.exists());
     }
 
     #[test]

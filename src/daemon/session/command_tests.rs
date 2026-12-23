@@ -4180,6 +4180,43 @@ async fn export_writes_meeting_data_and_remembers_folder() {
 }
 
 #[tokio::test]
+async fn a_failed_export_after_a_rename_keeps_the_folder() {
+    let d = daemon();
+    let root = d.db_path.parent().unwrap().join("exports");
+    let meeting = {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let meeting = meetings::start(c, "Old", "", "en", None, MeetingMode::General).unwrap();
+        screenshots::add(c, &meeting, 2.0, "", "image/png", &[1, 2, 3]).unwrap();
+        meeting
+    };
+    d.handle(
+        "settings.set",
+        json!({"key": "export_folder", "value": root}),
+        None,
+    )
+    .await
+    .unwrap();
+    let export = || d.handle("meetings.export", json!({"meeting": meeting}), None);
+    let folder = PathBuf::from(export().await.unwrap()["path"].as_str().unwrap());
+    meetings::rename(d.inner.lock().db.connection(), &meeting, "New").unwrap();
+    let shots = folder.join("screenshots");
+    std::fs::remove_dir_all(&shots).unwrap();
+    std::fs::write(&shots, b"in the way").unwrap();
+    export().await.unwrap_err();
+    let tracked = exports::tracked(d.inner.lock().db.connection(), &meeting)
+        .unwrap()
+        .unwrap();
+    assert!(tracked.dir.ends_with(" New"), "{}", tracked.dir);
+    assert!(tracked.ownership.is_some());
+
+    std::fs::remove_file(Path::new(&tracked.dir).join("screenshots")).unwrap();
+    let result = export().await.unwrap();
+    assert_eq!(result["path"], tracked.dir);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn export_never_contains_the_voice_sample() {
     let d = daemon();
     let root = d.db_path.parent().unwrap().join("exports");

@@ -218,7 +218,6 @@ Item {
         root.client.send("profiles.save", { name: name, personal_context: a, meeting_context: b }, function(r) {
             if (!r.ok) { root.error = String(r.error); return; }
             if (root.loadedProfile.name === name) root.loadedProfile = { name: name, about: a, brief: b };
-            if (root.cur && root.cur.name === name && root.cur.selected) { root.client.setSetting("personal_context", a); root.client.setSetting("meeting_context", b); }
             root.reload();
         });
     }
