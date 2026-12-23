@@ -192,12 +192,30 @@ between keep their correct times.
 
 ## Deviations
 
-None yet.
+- The branch holds #208 and #209 before they are on `main`, so that all three are tested together.
+- Step 1: the tests end a recording with `record.stop` and wait for the notes too, because a resume is
+  refused until those are done. The existing wait helper is split in two (`stop_and_settle`,
+  `settle`).
 
 ## Evidence
 
-None yet.
+- 1: aa42bbe
+- 1 red: `cargo test --lib the_sources, without the new start time` → "new: the clock started 10.28 ms before the sources were open"; a stop during the open: left 0.0113, right 0.0. The resumed meeting failed in the same way (10.16 ms; 0.0203 instead of 0.0102)
+- 2: 3b6aaf5
+- 2 red: `cargo test --lib speech::stt::transcription, old behaviour` → 34 passed, 2 failed: left (1, 0), right (2, 0) in both new tests
+- 3: `the full suite (all workspace tests, doc tests, clippy, fmt)` → on aa42bbe: library 1097 passed, 0 failed, 6 ignored; every other part exit 0
+- O1: `cargo test --lib the_sources` → passed
+- O2: `cargo test --lib speech::stt::transcription` → 36 passed, 0 failed
+- O3: `cargo test --lib speech::stt::transcription` → 36 passed, 0 failed
+
+Not proven here: the effect with a real model load, a real microphone and a real speech engine.
 
 ## Review triage
 
-None yet.
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- Check agent, step 1: 2 findings about the tests, both fixed (aa42bbe)
+- Check agent, step 2: 0 findings
+- claude-diff r1: 3 findings
+- claude-diff r1 F1 a click just after a cut inside a pause can leave the sign "someone speaks" on, so a waiting automatic question is dropped after 20 s => rejected: a lone click could do that before too, and the plan chose to announce the first sound because a real speaker would otherwise be missed
+- claude-diff r1 F2 the clock test does not check that the second round resumes the meeting => fixed (794c3b7)
+- claude-diff r1 F3 the announcement has no test for a cut inside a pause => rejected: both ways reach the same condition, and the tested one covers it
