@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 199
 intent: intent/2026-12-23-199-slow-and-stale.md
 ---
