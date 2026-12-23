@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 209
 intent: intent/2026-12-23-209-search-and-folders.md
 ---
