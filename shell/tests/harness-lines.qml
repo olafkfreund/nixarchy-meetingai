@@ -640,6 +640,8 @@ ShellRoot {
                 c.askReply(c.askSeq - 1)({ ok: false, error: "the older one failed" });
                 const last = c.transcript.get(c.transcript.count - 1);
                 root.out.olderFailureApart = c.answering && c.awaitingStart && c.now.error === "" && last.who === "error" && last.body === "the older one failed";
+                c.refused({ ok: false, error: "no" }, "typed note");
+                root.out.refusalKeepsAnswering = c.answering && c.awaitingStart && c.transcript.get(c.transcript.count - 1).body.indexOf("typed note") >= 0;
                 c.askReply(c.askSeq)({ ok: false, error: "this one failed" });
                 root.out.ownFailureInNow = c.now.error === "this one failed" && !c.answering;
                 console.log("LINES " + JSON.stringify(root.out));
