@@ -722,6 +722,8 @@ impl Daemon {
                             continue;
                         }
                     }
+                    // A pause that came and went meanwhile must not count as audio that waited.
+                    self.sync_pause(session.as_mut().unwrap(), &mut pause_seen);
                 }
                 events.extend(session.as_mut().unwrap().pump());
             }

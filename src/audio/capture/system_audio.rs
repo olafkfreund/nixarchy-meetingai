@@ -10,7 +10,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::devices::{is_speaker_monitor, label};
-use super::microphone::SampleQueue;
+use super::microphone::{MIC_QUEUE_SECS, SampleQueue};
+
+/// How many seconds of speaker audio wait for the session before the oldest are dropped.
+const OUTPUT_QUEUE_SECS: usize = 2;
 
 /// Problems encountered while opening a server source.
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +84,8 @@ struct Follow {
     thread: Option<JoinHandle<()>>,
 }
 
+type GateSlot = Arc<Mutex<Option<std::sync::Weak<super::microphone::PauseGate>>>>;
+
 /// A running `parec` process and its buffered samples.
 pub struct SystemAudio {
     source: String,
@@ -96,7 +101,7 @@ pub struct SystemAudio {
     device: Arc<Mutex<String>>,
     /// The recording's pause gate, once attached: the default-output watcher replaces the
     /// recorder only under its transition lock.
-    gate: Arc<Mutex<Option<std::sync::Weak<super::microphone::PauseGate>>>>,
+    gate: GateSlot,
     /// Per-stream capture leaving out excluded applications (#141); None records the whole sink.
     mix: Option<Mix>,
     /// A notice for the session, once: per-stream capture fell back to the whole sink.
@@ -300,7 +305,7 @@ impl SystemAudio {
     /// Today's capture: the named sink's monitor, or the default sink followed as it changes.
     fn start_whole(program: &str, named: Option<&str>) -> Result<Self, SystemAudioError> {
         if let Some(id) = named {
-            return Self::launch(program, &monitor_id(id), id);
+            return Self::launch(program, &monitor_id(id), id, OUTPUT_QUEUE_SECS);
         }
         Self::start_following(program, || {
             super::devices::pactl(&["get-default-sink"])
@@ -331,7 +336,7 @@ impl SystemAudio {
             let sink = device.strip_suffix(".monitor").unwrap_or(device).to_owned();
             (device.clone(), name.clone(), sink)
         };
-        let mut audio = Self::launch(program, &device, &name)?;
+        let mut audio = Self::launch(program, &device, &name, OUTPUT_QUEUE_SECS)?;
         let stop = Arc::new(AtomicBool::new(false));
         let recorder = Arc::clone(&audio.recorder);
         let recorded = Arc::clone(&audio.device);
@@ -463,6 +468,7 @@ impl SystemAudio {
         let moved = Arc::new(Mutex::new(None));
         let notice = Arc::new(Mutex::new(None));
         let swapped = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Mutex::new(None));
         let (mix, shown) = Mix::start(
             program,
             exclude,
@@ -471,6 +477,7 @@ impl SystemAudio {
             Arc::clone(&moved),
             Arc::clone(&notice),
             Arc::clone(&swapped),
+            Arc::clone(&gate),
             echo_reference,
         )?;
         let monitor = mix.monitor();
@@ -484,7 +491,7 @@ impl SystemAudio {
             swapped,
             program: program.to_owned(),
             device: Arc::new(Mutex::new(monitor)),
-            gate: Arc::new(Mutex::new(None)),
+            gate,
             mix: Some(mix),
             notice,
         })
@@ -507,13 +514,24 @@ impl SystemAudio {
         if !cfg!(target_os = "linux") {
             return Err(SystemAudioError::Unsupported);
         }
-        Self::launch("parec", source, source)
+        Self::start_input_with("parec", source)
+    }
+
+    /// `start_input`, with the recorder program given.
+    fn start_input_with(program: &str, source: &str) -> Result<Self, SystemAudioError> {
+        Self::launch(program, source, source, MIC_QUEUE_SECS)
     }
 
     /// Run `program` (normally `parec`) on `device` and wait briefly to see that it stays up.
-    fn launch(program: &str, device: &str, shown: &str) -> Result<Self, SystemAudioError> {
+    /// Its queue holds `queue_secs` seconds.
+    fn launch(
+        program: &str,
+        device: &str,
+        shown: &str,
+        queue_secs: usize,
+    ) -> Result<Self, SystemAudioError> {
         let samples = Arc::new(Mutex::new(SampleQueue::new(
-            crate::audio::SAMPLE_RATE as usize * 2,
+            crate::audio::SAMPLE_RATE as usize * queue_secs,
         )));
         let recorder = spawn_recorder(program, device, Arc::clone(&samples), true)?;
         Ok(Self {
@@ -920,6 +938,7 @@ struct MixCtx {
     moved: Arc<Mutex<Option<String>>>,
     notice: Arc<Mutex<Option<String>>>,
     swapped: Arc<AtomicBool>,
+    gate: GateSlot,
     reference: Option<Arc<Mutex<SampleQueue>>>,
     dead: Arc<AtomicBool>,
 }
@@ -961,6 +980,101 @@ impl MixCtx {
         }
     }
 
+    /// After the fallback: follow the captured output, also when its recorder died (its sink
+    /// went away). While paused the output is only remembered; resume opens it.
+    fn follow_fallback(&self, shared: &Mutex<MixShared>, sink: &mut (u32, String), due: bool) {
+        let due = due || {
+            let mut s = lock(shared);
+            !s.held && !s.fallback.as_mut().is_some_and(Recorder::running)
+        };
+        if !due || self.dead.load(Ordering::Acquire) {
+            return;
+        }
+        let next = (self.ops.sink)().unwrap_or_else(|| sink.clone());
+        // Before the lock, so a slow lookup cannot delay a pause.
+        let label = (next.1 != sink.1).then(|| describe(&next.1));
+        let gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        // Under the recording's transition lock: neither a pause nor the close can complete
+        // between this check and the new recorders starting.
+        let current = match gate {
+            Some(gate) => gate.with_lock(|t| {
+                !t.closed() && self.replace_fallback(shared, &next.1, label, t.paused())
+            }),
+            None => self.replace_fallback(shared, &next.1, label, false),
+        };
+        if current {
+            *sink = next;
+        }
+    }
+
+    /// Record `sink` from now on. The new recorders start muted, so an output that cannot be
+    /// opened yet leaves the old one recording. Returns whether `sink` is the current output now.
+    fn replace_fallback(
+        &self,
+        shared: &Mutex<MixShared>,
+        sink: &str,
+        label: Option<String>,
+        paused: bool,
+    ) -> bool {
+        let monitor = monitor_id(sink);
+        let (alive, generation) = {
+            let mut s = lock(shared);
+            if paused || s.held {
+                s.monitor = monitor;
+                return true;
+            }
+            let alive = s.fallback.as_mut().is_some_and(Recorder::running);
+            if alive && label.is_none() {
+                return true;
+            }
+            (alive, s.generation)
+        };
+        let Ok(fallback) = spawn_recorder(&self.program, &monitor, Arc::clone(&self.out), false)
+        else {
+            if !alive {
+                self.dead.store(true, Ordering::Release);
+            }
+            return false;
+        };
+        let reference = self.reference.as_ref().and_then(|queue| {
+            spawn_recorder(&self.program, &monitor, Arc::clone(queue), false).ok()
+        });
+        let live: Vec<_> = reference
+            .iter()
+            .chain([&fallback])
+            .map(|recorder| Arc::clone(&recorder.live))
+            .collect();
+        let old = {
+            let mut s = lock(shared);
+            s.monitor = monitor;
+            if s.held || s.generation != generation {
+                return true; // paused before the gate was attached: resume reopens it
+            }
+            (
+                s.fallback.replace(fallback),
+                std::mem::replace(&mut s.reference, reference),
+            )
+        };
+        drop(old); // both feed one queue: the old processes end before the new ones are heard
+        self.swapped.store(true, Ordering::Release);
+        if label.is_some() {
+            *self
+                .moved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = label;
+        }
+        // Both together, after the mark, so the reference stays level with the system channel.
+        for live in live {
+            live.store(true, Ordering::Release);
+        }
+        true
+    }
+
     /// One watcher tick. Returns how much time the mix should advance by.
     fn tick(
         &self,
@@ -969,30 +1083,22 @@ impl MixCtx {
         woke: bool,
         due_list: bool,
     ) {
-        let (generation, fell_back, fallback_alive, dead) = {
+        let (generation, dead) = {
             let mut s = lock(shared);
+            if s.fell_back {
+                drop(s);
+                return self.follow_fallback(shared, sink, due_list);
+            }
             if s.held {
                 return;
             }
-            let fallback_alive = s.fallback.as_mut().is_some_and(Recorder::running);
             let dead: Vec<u32> = s
                 .streams
                 .iter_mut()
                 .filter_map(|(i, st)| (!st.recorder.running()).then_some(*i))
                 .collect();
-            (s.generation, s.fell_back, fallback_alive, dead)
+            (s.generation, dead)
         };
-        if fell_back {
-            if !fallback_alive && !self.dead.load(Ordering::Acquire) {
-                // The whole-sink recorder died (its sink went away): follow the default output.
-                if let Some(next) = (self.ops.sink)() {
-                    *sink = next;
-                    lock(shared).monitor = monitor_id(&sink.1);
-                }
-                self.restart_fallback(shared, &monitor_id(&sink.1), generation);
-            }
-            return;
-        }
         let relist =
             woke || due_list || !dead.is_empty() || std::mem::take(&mut lock(shared).relist);
         if !relist {
@@ -1088,6 +1194,7 @@ impl Mix {
         moved: Arc<Mutex<Option<String>>>,
         notice: Arc<Mutex<Option<String>>>,
         swapped: Arc<AtomicBool>,
+        gate: GateSlot,
         echo_reference: bool,
     ) -> Result<(Self, String), SystemAudioError> {
         let first = (ops.sink)().ok_or(SystemAudioError::NoMonitor)?;
@@ -1143,6 +1250,7 @@ impl Mix {
             moved,
             notice,
             swapped,
+            gate,
             reference: reference.clone(),
             dead: Arc::clone(&dead),
         };
@@ -1476,7 +1584,7 @@ mod tests {
     #[test]
     fn after_teardown_a_resume_starts_no_recorder() {
         let (script, count) = fake_parec_counted("closed");
-        let audio = retry_busy(|| SystemAudio::launch(script.to_str().unwrap(), "dev", "dev"));
+        let audio = retry_busy(|| SystemAudio::launch(script.to_str().unwrap(), "dev", "dev", 2));
         let gate = super::super::microphone::PauseGate::new();
         audio.attach_pause(&gate);
         wait_until(|| runs(&count) == 1);
@@ -1491,10 +1599,24 @@ mod tests {
     }
 
     #[test]
+    fn a_microphone_queue_holds_thirty_seconds() {
+        let (script, args) = fake_parec("micqueue");
+        let audio = retry_busy(|| SystemAudio::start_input_with(script.to_str().unwrap(), "mic"));
+        let queue = audio.queue_handle_for_test();
+        queue.lock().unwrap().push(&vec![0.1; 30 * 16_000]);
+        assert_eq!(audio.dropped(), 0);
+        queue.lock().unwrap().push(&[0.1]);
+        assert_eq!(audio.dropped(), 1);
+        drop(audio);
+        let _ = std::fs::remove_file(script);
+        let _ = std::fs::remove_file(args);
+    }
+
+    #[test]
     fn a_pause_is_never_seen_as_a_dead_recorder() {
         let script = fake_parec_streaming("health");
         let audio = Arc::new(retry_busy(|| {
-            SystemAudio::launch(script.to_str().unwrap(), "dev", "dev")
+            SystemAudio::launch(script.to_str().unwrap(), "dev", "dev", 2)
         }));
         let gate = super::super::microphone::PauseGate::new();
         audio.attach_pause(&gate);
@@ -1528,7 +1650,7 @@ mod tests {
     #[test]
     fn a_pause_stops_the_recorder_and_resume_records_afresh() {
         let script = fake_parec_streaming("pause");
-        let audio = retry_busy(|| SystemAudio::launch(script.to_str().unwrap(), "dev", "dev"));
+        let audio = retry_busy(|| SystemAudio::launch(script.to_str().unwrap(), "dev", "dev", 2));
         let gate = super::super::microphone::PauseGate::new();
         audio.attach_pause(&gate);
         wait_until(|| audio.has_samples());
@@ -1669,7 +1791,7 @@ while :; do printf "$p" || exit; sleep 0.004; done"#,
     fn explicit_launch_has_no_watcher() {
         let (script, args) = fake_parec("explicit");
         let audio = retry_busy(|| {
-            SystemAudio::launch(script.to_str().unwrap(), "chosen.monitor", "chosen")
+            SystemAudio::launch(script.to_str().unwrap(), "chosen.monitor", "chosen", 2)
         });
         assert!(audio.follow.is_none());
         assert_eq!(recorded_device(&args).as_deref(), Some("chosen.monitor"));
@@ -1745,10 +1867,10 @@ while :; do printf "$p" || exit; sleep 0.004; done"#,
 
     #[test]
     fn recorder_that_exits_or_is_absent_is_an_error_and_a_live_one_is_reaped() {
-        let absent = SystemAudio::launch("no-such-recorder-8841", "x", "x");
+        let absent = SystemAudio::launch("no-such-recorder-8841", "x", "x", 2);
         assert!(matches!(absent, Err(SystemAudioError::NoServer)));
         // `true` ignores its arguments and exits at once.
-        let quitter = SystemAudio::launch("true", "x", "x");
+        let quitter = SystemAudio::launch("true", "x", "x", 2);
         assert!(matches!(quitter, Err(SystemAudioError::NoServer)));
         // A stand-in recorder that ignores its arguments and stays up.
         let script = std::env::temp_dir().join(format!("fake-parec-{}", std::process::id()));
@@ -1757,7 +1879,7 @@ while :; do printf "$p" || exit; sleep 0.004; done"#,
             .unwrap();
         let mut attempt = 0;
         let launched = loop {
-            let result = SystemAudio::launch(script.to_str().unwrap(), "x", "shown");
+            let result = SystemAudio::launch(script.to_str().unwrap(), "x", "shown", 2);
             attempt += 1;
             match &result {
                 // Another test forking while the script was open for writing gives ETXTBSY.
@@ -1866,7 +1988,9 @@ d='{d}'
 case "$5" in --monitor-stream=*) n="${{5#--monitor-stream=}}";; *) n=device;; esac
 printf '%s\n' "$@" > "$d/args-$n"
 echo x >> "$d/runs-$n"
+echo "${{6:-$5}}" >> "$d/launches"
 [ "$n" = '{die_now}' ] && exit 1
+[ -f "$d/refuse" ] && exit 1
 case "$n" in 1|5) v='\000\000\200\076';; 2) v='\000\000\000\077';; device) v='\000\000\000\076';; *) v='\000\000\000\000';; esac
 i=0
 while :; do
@@ -1890,6 +2014,13 @@ done
         std::fs::read_to_string(dir.join(format!("runs-{target}")))
             .map(|t| t.lines().count())
             .unwrap_or(0)
+    }
+
+    /// Every launch so far, in order: the device, or the stream option.
+    fn launches(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("launches"))
+            .map(|t| t.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
     }
 
     fn input(index: u32, sink: u32, app: &str) -> String {
@@ -2236,6 +2367,183 @@ done
             audio.take_swapped(),
             "the fallback realigns the system channel"
         );
+    }
+
+    /// The captured output as the audio server tells it; holding `now` holds a lookup.
+    struct Output {
+        now: Mutex<(u32, String)>,
+        waiting: AtomicBool,
+        answered: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Output {
+        fn switch(&self) {
+            *self.now.lock().unwrap() = (8, "spk2".to_owned());
+        }
+
+        /// Wait until the watcher has acted on a lookup answered after `before` others: it asks
+        /// again only after that. A launch ends the wait too, for the caller to judge.
+        fn acted_on(&self, before: usize, dir: &std::path::Path, launched: usize) {
+            wait_until(|| {
+                self.answered.load(Ordering::Acquire) >= before + 2
+                    || launches(dir).len() > launched
+            });
+        }
+    }
+
+    /// Per-stream capture on "spk" that has just fallen back to the whole output.
+    fn fallen_back(script: &std::path::Path, echo_reference: bool) -> (SystemAudio, Arc<Output>) {
+        let output = Arc::new(Output {
+            now: Mutex::new((7, "spk".to_owned())),
+            waiting: AtomicBool::new(false),
+            answered: 0.into(),
+        });
+        let asked = Arc::clone(&output);
+        let ops = MixOps {
+            inputs: Box::new(|| Err("pactl failed".to_owned())),
+            sink: Box::new(move || {
+                asked.waiting.store(true, Ordering::Release);
+                let now = asked.now.lock().unwrap();
+                asked.waiting.store(false, Ordering::Release);
+                asked.answered.fetch_add(1, Ordering::AcqRel);
+                Some(now.clone())
+            }),
+            subscribe: None,
+            poll: Duration::from_millis(100),
+        };
+        let audio = SystemAudio::start_excluding(
+            script.to_str().unwrap(),
+            vec!["nixi".into()],
+            ops,
+            echo_reference,
+        )
+        .unwrap();
+        wait_until(|| lock(&audio.mix.as_ref().unwrap().shared).fallback.is_some());
+        assert!(audio.take_swapped());
+        (audio, output)
+    }
+
+    #[test]
+    fn after_the_fallback_a_change_of_output_is_followed() {
+        let (script, dir) = fake_streams("fallback-moves", "", "");
+        let (audio, output) = fallen_back(&script, false);
+        output.switch();
+        wait_until(|| audio.take_moved().is_some());
+        assert!(audio.take_swapped() && audio.is_running());
+        audio.take(usize::MAX);
+        wait_until(|| audio.has_samples());
+        let before = output.answered.load(Ordering::Acquire);
+        output.acted_on(before, &dir, 2);
+        assert_eq!(launches(&dir), ["spk.monitor", "spk2.monitor"]);
+        assert!(audio.take_moved().is_none() && !audio.take_swapped());
+    }
+
+    #[test]
+    fn an_output_that_cannot_be_opened_yet_leaves_the_old_one_recording() {
+        let (script, dir) = fake_streams("fallback-refused", "", "");
+        let (audio, output) = fallen_back(&script, false);
+        std::fs::write(dir.join("refuse"), "").unwrap();
+        output.switch();
+        wait_until(|| launches(&dir).len() >= 3 || !audio.is_running());
+        assert!(audio.is_running() && audio.take_moved().is_none());
+        audio.take(usize::MAX);
+        wait_until(|| audio.has_samples());
+        std::fs::remove_file(dir.join("refuse")).unwrap();
+        wait_until(|| audio.take_moved().is_some());
+        assert!(audio.take_swapped() && audio.is_running());
+    }
+
+    #[test]
+    fn after_the_fallback_a_change_during_a_pause_is_opened_at_resume() {
+        let (script, dir) = fake_streams("fallback-paused", "", "");
+        let (audio, output) = fallen_back(&script, false);
+        let gate = super::super::microphone::PauseGate::new();
+        audio.attach_pause(&gate);
+        gate.set(true).unwrap();
+        output.switch();
+        let before = output.answered.load(Ordering::Acquire);
+        output.acted_on(before, &dir, 1);
+        assert_eq!(launches(&dir), ["spk.monitor"], "nothing starts in a pause");
+        assert!(audio.is_running());
+        gate.set(false).unwrap();
+        let before = output.answered.load(Ordering::Acquire);
+        output.acted_on(before, &dir, 2);
+        assert_eq!(launches(&dir), ["spk.monitor", "spk2.monitor"]);
+        wait_until(|| audio.has_samples());
+    }
+
+    #[test]
+    fn a_lookup_that_outlasts_a_pause_or_the_close_starts_nothing() {
+        for close in [true, false] {
+            let (script, dir) = fake_streams("fallback-held", "", "");
+            let (audio, output) = fallen_back(&script, false);
+            let gate = super::super::microphone::PauseGate::new();
+            audio.attach_pause(&gate);
+            let mut now = output.now.lock().unwrap();
+            // The recorder dies, so the watcher asks at once.
+            std::fs::write(dir.join("end-device"), "").unwrap();
+            wait_until(|| {
+                output.waiting.load(Ordering::Acquire)
+                    && !lock(&audio.mix.as_ref().unwrap().shared)
+                        .fallback
+                        .as_mut()
+                        .unwrap()
+                        .running()
+            });
+            std::fs::remove_file(dir.join("end-device")).unwrap();
+            if close {
+                gate.close();
+            } else {
+                gate.set(true).unwrap();
+            }
+            *now = (8, "spk2".to_owned());
+            let before = output.answered.load(Ordering::Acquire);
+            drop(now);
+            output.acted_on(before, &dir, 1);
+            assert_eq!(launches(&dir), ["spk.monitor"], "closed: {close}");
+            if !close {
+                gate.set(false).unwrap();
+                wait_until(|| launches(&dir) == ["spk.monitor", "spk2.monitor"]);
+            }
+        }
+    }
+
+    #[test]
+    fn after_the_fallback_a_named_output_stays() {
+        let (script, dir) = fake_streams("fallback-named", "", "");
+        let sinks = r#"[{"index":7,"name":"cedar"},{"index":9,"name":"oak"}]"#;
+        // The default output is oak; the named one is cedar.
+        let (pactl, calls) = fake_pactl("oak", sinks, "not json");
+        let ops = MixOps {
+            poll: Duration::from_millis(100),
+            ..excluding_ops(Some("cedar".to_owned()), pactl, None)
+        };
+        let audio =
+            SystemAudio::start_excluding(script.to_str().unwrap(), vec!["nixi".into()], ops, false)
+                .unwrap();
+        wait_until(|| runs_of(&dir, "device") == 1);
+        let asked = || calls.lock().unwrap().len();
+        let before = asked();
+        // Each check lists the inputs or the sinks once: these come after the fallback.
+        wait_until(|| asked() >= before + 3);
+        assert_eq!(launches(&dir), ["cedar.monitor"]);
+        assert!(audio.is_running() && audio.take_moved().is_none());
+        assert!(!calls.lock().unwrap().contains(&"get-default-sink".into()));
+    }
+
+    #[test]
+    fn after_the_fallback_the_echo_reference_moves_too() {
+        let (script, dir) = fake_streams("fallback-echo", "", "");
+        let (audio, output) = fallen_back(&script, true);
+        output.switch();
+        wait_until(|| audio.take_moved().is_some());
+        let moved = ["spk.monitor", "spk.monitor", "spk2.monitor", "spk2.monitor"];
+        wait_until(|| launches(&dir) == moved);
+        wait_until(|| {
+            audio
+                .take_reference(usize::MAX)
+                .is_some_and(|samples| !samples.is_empty())
+        });
     }
 
     #[test]

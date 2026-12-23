@@ -195,7 +195,16 @@ Revert the merge commit. Nothing stored changes.
 
 ## Deviations
 
-None yet.
+- Step 3: the new recorder starts first, muted, and the old one stops only when the new one
+  runs. The plan stopped the old one first; then an output that could not be opened at once
+  ended system audio for the rest of the recording. Now the old one goes on and the next
+  check tries again. Muted recorders write nothing, so the two never mix, which was the
+  spec's reason against this order.
+- Step 1: `pump` takes the queues and hands them to `catch_up`. The 2 seconds include what is
+  still in the assembler. When more system than microphone audio waits, the microphone side
+  gets silence at the end. A pause also clears `catch_up_due` and `lost_in_open`.
+- Step 1: the `sync_pause` call after the second toggle has no test of its own; reaching it in
+  the daemon would start real audio capture.
 
 ## Evidence
 
