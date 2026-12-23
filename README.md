@@ -494,6 +494,7 @@ removes it. The row shows how many files are indexed.
   `project-index.sqlite` beside the database, and changed or deleted files
   are picked up when you select the profile, start a meeting, write the
   notes, or ask (at most once a minute). Lookups never wait for a scan.
+  The index is not encrypted.
 - Indexed: text, Markdown, code, config and PDF files (text files up to
   1 MB, PDFs up to 10 MB), at most 5,000 files and 50 MB of text.
 - Never indexed: likely secrets (`.env*`, `*.pem`, `*.key`, `*.p12`,

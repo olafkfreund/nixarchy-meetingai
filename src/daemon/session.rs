@@ -2226,11 +2226,12 @@ impl Daemon {
         let profile = profile.to_owned();
         tokio::task::spawn_blocking(move || {
             loop {
-                let folder =
-                    profiles::folder(me.inner.lock().db.connection(), &profile).unwrap_or_default();
-                let result = if folder.is_empty() {
-                    index.forget(&profile)
-                } else {
+                let folder = profiles::folder(me.inner.lock().db.connection(), &profile)
+                    .map_err(|e| e.to_string());
+                let result = folder.and_then(|folder| {
+                    if folder.is_empty() {
+                        return Ok(());
+                    }
                     let still_set = || {
                         profiles::folder(me.inner.lock().db.connection(), &profile)
                             .map(|now| now == folder)
@@ -2239,7 +2240,7 @@ impl Daemon {
                     index
                         .refresh(&profile, Path::new(&folder), still_set)
                         .map(|_| ())
-                };
+                });
                 if let Err(error) = &result {
                     tracing::warn!(event = "project_scan_failed", %error);
                 }
@@ -2253,8 +2254,27 @@ impl Daemon {
                 scan.running = false;
                 break;
             }
+            me.clean_index(&index);
             me.emit("profiles.indexed", json!({"profile": profile}));
         });
+    }
+
+    /// Remove the indexed text of every profile without a project folder, in the background.
+    pub fn clean_projects(self: &Arc<Self>) -> JoinHandle<()> {
+        let me = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            if let Some(index) = &me.project {
+                me.clean_index(index);
+            }
+        })
+    }
+
+    fn clean_index(&self, index: &project::Index) {
+        let keep =
+            || profiles::with_folder(self.inner.lock().db.connection()).map_err(|e| e.to_string());
+        if let Err(error) = index.clean(keep) {
+            tracing::warn!(event = "project_clean_failed", %error);
+        }
     }
 
     /// `project.search` and `project.read` (#180): read-only lookups in the selected

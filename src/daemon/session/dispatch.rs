@@ -685,6 +685,9 @@ impl Daemon {
                             self.refresh_project(&id, true);
                         }
                     }
+                    "profiles.delete" => {
+                        self.clean_projects();
+                    }
                     "profiles.list" => self.project_states(&mut out),
                     _ => {}
                 }

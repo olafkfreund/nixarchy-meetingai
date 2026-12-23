@@ -152,17 +152,6 @@ impl Index {
             .map_err(|e| e.to_string())
     }
 
-    /// Drop everything indexed for a profile.
-    pub fn forget(&self, profile: &str) -> Result<(), String> {
-        let mut c = self.connection()?;
-        let tx = c.transaction().map_err(|e| e.to_string())?;
-        for table in ["files", "chunks", "scans"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE profile=?1"), [profile])
-                .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())
-    }
-
     /// Remove every profile that `keep` does not name, and all text of deleted rows, from the
     /// index files. `PRAGMA user_version` is 1 only while the files are known to be clean.
     pub fn clean(
@@ -791,7 +780,7 @@ mod tests {
         other.write("c.md", b"gamma");
         scan(&index, "p", &other.0).unwrap();
         assert!(paths(&index, "walrus").is_empty());
-        index.forget("p").unwrap();
+        index.clean(|| keep(&[])).unwrap();
         assert!(paths(&index, "gamma").is_empty());
     }
 

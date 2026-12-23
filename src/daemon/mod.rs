@@ -65,6 +65,7 @@ pub fn run() -> Result<(), String> {
         // After the Nix settings: `keep_audio` forced off deletes kept audio at once.
         daemon.spawn_audio_sweep(std::time::Duration::from_secs(3600));
         tracing::info!(version = env!("CARGO_PKG_VERSION"), socket = %socket.display(), "daemon ready");
+        daemon.clean_projects();
         for name in ["claude", "codex", "agy", "opencode"] {
             if let Some(path) = which_on_path(name) {
                 tracing::info!(cli = name, path = %path.display(), "provider CLI found");
