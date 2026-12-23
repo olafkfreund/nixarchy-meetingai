@@ -5,6 +5,7 @@ use nixarchy_meetingai::{
     cli,
     core::{credentials, vault::Vault},
     daemon::{Daemon, Options, server},
+    db::{Database, meetings},
     speech::transcription::{LiveEvent, TranscriptLine},
 };
 use serde_json::{Value, json};
@@ -417,4 +418,66 @@ async fn mcp_flow() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn meetings_list_reaches_the_oldest_of_many_meetings() {
+    let root = std::env::temp_dir().join(format!(
+        "nm.l{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    let vault_dir = root.join("data");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let db_path = vault_dir.join("test.db");
+    {
+        let db = Database::open(&db_path).unwrap();
+        let c = db.connection();
+        for i in 0..45 {
+            let title = if i == 0 { "ÅRETS Økonomi" } else { "Weekly" };
+            let id = meetings::start(c, title, "", "en", None, Default::default()).unwrap();
+            c.execute(
+                "UPDATE meetings SET started_at=?2 WHERE id=?1",
+                [id, format!("2026-01-01 10:{i:02}:00")],
+            )
+            .unwrap();
+        }
+    }
+    let daemon = Daemon::new(Options {
+        db_path,
+        vault_dir,
+        capture: false,
+    })
+    .unwrap();
+    let socket = cli::socket_path_in(&root.join("run"));
+    let serving = {
+        let socket = socket.clone();
+        tokio::spawn(async move { server::serve(&socket, daemon).await })
+    };
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut mcp = Mcp::start(&root.join("run")).await;
+    let mut counts = Vec::new();
+    for args in [
+        json!({"query": " årets ØKONOMI "}),
+        json!({"limit": 45}),
+        json!({}),
+    ] {
+        let (is_error, text, list) = mcp.tool("meetings_list", args).await;
+        assert!(!is_error, "{text}");
+        counts.push(list["meetings"].as_array().unwrap().len());
+    }
+    assert_eq!(counts, [1, 45, 20]);
+
+    assert_eq!(socket_call(&socket, "quit", json!({})).await["ok"], true);
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

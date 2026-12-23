@@ -407,15 +407,18 @@ pub fn search_lines(
     query: &str,
     meeting: Option<&str>,
     limit: usize,
+    for_agent: bool,
 ) -> Result<Vec<LineHit>> {
     let mut s = c.prepare(
         "SELECT l.meeting_id,m.title,m.started_at,l.id,l.who,l.speaker,l.text,l.start_time
          FROM meeting_lines l JOIN meetings m ON m.id=l.meeting_id
          WHERE instr(lower(l.text),lower(?1))>0 AND (?2 IS NULL OR l.meeting_id=?2)
+           AND NOT (?4 AND EXISTS(SELECT 1 FROM candidates x WHERE x.meeting_id=l.meeting_id AND x.local_only=1))
          ORDER BY m.started_at DESC,l.start_time LIMIT ?3",
     )?;
-    Ok(
-        s.query_map(params![query, meeting, limit.min(500) as i64], |r| {
+    Ok(s.query_map(
+        params![query, meeting, limit.min(500) as i64, for_agent],
+        |r| {
             Ok(LineHit {
                 meeting: r.get(0)?,
                 title: r.get(1)?,
@@ -426,9 +429,9 @@ pub fn search_lines(
                 text: r.get(6)?,
                 start_time: r.get(7)?,
             })
-        })?
-        .collect::<std::result::Result<_, _>>()?,
-    )
+        },
+    )?
+    .collect::<std::result::Result<_, _>>()?)
 }
 pub fn finish(c: &Connection, meeting_id: &str, duration_seconds: i64) -> Result<()> {
     c.execute(
@@ -534,6 +537,31 @@ pub fn delete(c: &Connection, meeting_id: &str) -> Result<()> {
 }
 pub fn list(c: &Connection, limit: usize) -> Result<Vec<MeetingRecord>> {
     search(c, "", limit)
+}
+/// Meetings whose title contains `query` (all when empty), without local-only interviews.
+pub fn list_for_agents(c: &Connection, query: &str, limit: usize) -> Result<Vec<MeetingRecord>> {
+    let mut s = c.prepare(
+        "SELECT m.id,m.title,m.context,m.language,m.started_at,m.ended_at,m.duration_seconds,
+           (SELECT count(*) FROM meeting_lines l WHERE l.meeting_id=m.id),m.capture_interrupted
+         FROM meetings m
+         WHERE NOT EXISTS(SELECT 1 FROM candidates x WHERE x.meeting_id=m.id AND x.local_only=1)
+           AND (?1='' OR instr(lower(m.title),lower(?1))>0)
+         ORDER BY m.started_at DESC,m.rowid DESC LIMIT ?2",
+    )?;
+    Ok(s.query_map(params![query, limit as i64], |r| {
+        Ok(MeetingRecord {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            context: r.get(2)?,
+            language: chosen_language(&r.get::<_, String>(3)?).map(str::to_owned),
+            started_at: r.get(4)?,
+            ended_at: r.get(5)?,
+            duration_seconds: r.get(6)?,
+            line_count: r.get(7)?,
+            capture_interrupted: r.get(8)?,
+        })
+    })?
+    .collect::<std::result::Result<_, _>>()?)
 }
 pub fn get(c: &Connection, id: &str) -> Result<Option<MeetingRecord>> {
     Ok(c.query_row(
@@ -2700,5 +2728,84 @@ mod tests {
         )
         .unwrap();
         assert!(!discardable(c, &linked).unwrap());
+    }
+
+    #[test]
+    fn search_ignores_lower_case_and_capitals_of_all_letters() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = start(c, "Orbit", "", "en", None, MeetingMode::General).unwrap();
+        for text in ["Åse takes the ØSTERS task", "ΟΔΟΣ", "ΠΡΟΟΔΟΣΑ"] {
+            add_line(c, &id, "them", None, text, 1.0, 2.0).unwrap();
+        }
+        let hits = |q: &str| {
+            (
+                search(c, q, 10).unwrap().len(),
+                search_lines(c, q, None, 10, false).unwrap().len(),
+            )
+        };
+        let found = ["ase", "ΟΔΟΣ", "åse", "østers", "οδος"].map(|q| (q, hits(q)));
+        assert_eq!(
+            found,
+            [
+                ("ase", (0, 0)),
+                ("ΟΔΟΣ", (1, 2)),
+                ("åse", (1, 1)),
+                ("østers", (1, 1)),
+                ("οδος", (1, 2)),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "timing for #209, run by hand"]
+    fn search_cost() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let found = ["basalt", "cobalt", "marble", "quartz"];
+        let absent = ["granite", "obsidian", "pumice", "feldspar"];
+        let tx = c.unchecked_transaction().unwrap();
+        for m in 0..500 {
+            let id = start(c, "Orbit", "", "en", None, MeetingMode::General).unwrap();
+            for l in 0..1000 {
+                let text = match found.get(m % 25) {
+                    Some(word) if l == 500 => {
+                        format!("The crew put the {word} sample on the shelf and wrote its number on the list")
+                    }
+                    _ if l % 4 == 0 => {
+                        "På mötet gick alla igenom øvelsen och skrev en kort lista för nästa omgång".into()
+                    }
+                    _ => {
+                        "The crew checked the harbour lights and wrote a short list for the next round".into()
+                    }
+                };
+                add_line(c, &id, "them", None, &text, l as f64, l as f64 + 1.0).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let clock = std::time::Instant::now();
+        let hits = search(c, absent[0], 500).unwrap();
+        let one = clock.elapsed().as_millis();
+        assert!(hits.is_empty());
+
+        // The searches of `meetings_ask`.
+        let words = [found, absent].concat();
+        let clock = std::time::Instant::now();
+        let mut meetings = Vec::new();
+        for word in &words {
+            meetings.extend(search(c, word, 500).unwrap());
+        }
+        let mut lines = 0;
+        for m in meetings.iter().take(12) {
+            for word in &words {
+                lines += search_lines(c, word, Some(&m.id), 8, false).unwrap().len();
+            }
+        }
+        let eight = clock.elapsed().as_millis();
+        assert_eq!((meetings.len(), lines), (80, 12));
+
+        println!("search_cost one word: {one} ms");
+        println!("search_cost eight words: {eight} ms");
     }
 }
