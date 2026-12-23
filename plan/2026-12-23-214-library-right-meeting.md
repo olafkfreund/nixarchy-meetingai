@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 214
 spec: spec/2026-12-23-214-library-right-meeting.md
 tiers:
