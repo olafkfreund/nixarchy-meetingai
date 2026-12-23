@@ -329,10 +329,51 @@ manager commits each group separately. B goes back as a whole (steps 3 and 4).
 
 ## Deviations
 
-None yet.
+- Step 1: the refusal names a custom provider by its saved name, because its definition only says
+  "Custom".
+- Step 3: after the length reason, every other end of the stream (a broken connection, half an
+  event, a malformed event) is also reported as a cut-off answer.
+- Step 4: the new field in `Inner` is called `chunk_wait`; the plan gave no name.
+- Step 6: `run` has eight arguments now, so it allows the lint for that, as `opencode.rs` does.
+- README.md also changes: three points about pictures, cut-off answers and silent commands, because
+  the owner asked on 2026-12-23 to document every change.
+- Step 7: Codex is out of quota, so a fresh Claude agent did the diff review with only the plan,
+  the diff and the reviewer contract.
 
 ## Evidence
+
+- 1: 3bfbfa6
+- 1 red: `cargo test --lib picture, old behaviour` → 6 tests failed: the chain kept text-only providers, a picture question was accepted (Ok {turn: 2}), an old picture refused a plain question
+- 2: 3bfbfa6
+- 2 red: `cargo test --lib picture, old behaviour` → 3 tests failed: the question was sent without a picture (Ok {turn: 1}) after a failed capture, after a pause and with nothing waiting
+- 3: 13698b2, b67cc64
+- 3 red: `cargo test --test provider_flow, before the change` → "length, whole: Ok("Ship on")"; max_tokens 4096 instead of 8192
+- 3 red: `cargo test --test provider_flow cut_off, before each fix` → "length, broken event" and "length, malformed event": Err(Protocol("malformed SSE JSON: ..."))
+- 4: 13698b2
+- 4 red: `cargo test --lib cut_off, callers unchanged` → "Couldn't get an answer" instead of "The answer is incomplete"; 3 requests for one notes piece instead of 1; providers.test ok false
+- 5: 6037951
+- 5 red: `cargo test --lib ai::chat::opencode, before the change` → no `DELETE /session/s1` arrived; the answer waited for the clean-up: Elapsed
+- 6: 2114560
+- 6 red: `cargo test --lib ai::chat::cli, no limit` → the script ran its full 8 s; the end took 8.02 s
+- 7: `the full suite (all workspace tests, doc tests, clippy, fmt) on 13698b2, and again on f2524be with main merged` → library 1071 passed, 0 failed, 5 ignored; every other part exit 0
+- 7: `cargo test --test provider_flow, cargo test --lib ai::chat, clippy, fmt on b67cc64` → 15 and 83 passed, 0 failed; clippy and fmt exit 0
+- 7: `shell/tests/call-state.sh, lint.sh, keys.sh` → rc 0 (keys.sh ran out of its 27 seconds once, beside three other checks, and passed twice alone)
+- 7: `shell/tests/smoke.sh` → no complete local run yet: two runs on a busy machine stopped at different sections with short time limits ("no Take notes offer", "reask: no dump"). No shell file changes here; the shell check in CI decides before the merge.
+- O1: `cargo test --lib picture` → 9 passed
+- O2: `cargo test --lib picture` → 9 passed
+- O3: `cargo test --test provider_flow; cargo test --lib cut_off` → passed
+- O4: `cargo test --lib ai::chat::opencode` → passed
+- O5: `cargo test --lib ai::chat::cli` → passed
+
+Not proven here: real providers, a real OpenCode server, and that each command line program stays
+within its limit while it is working. Dropping an answer before OpenCode has given a session id
+cleans up nothing, because the id is not known yet.
 
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted: the codex subscription is out of quota; try later or use another backend)
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 a malformed event after the length reason gave another error => fixed (b67cc64)
+- claude-diff r1 F2 Evidence and Deviations were still empty => fixed (this commit)
+- Check agents, groups A to D: 2 findings, both in group B (half an event after the reason, code that never ran), fixed in 13698b2
