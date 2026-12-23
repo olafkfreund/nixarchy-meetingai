@@ -45,7 +45,7 @@ const TEXT_EXTENSIONS: &[&str] = &[
 ];
 const TEXT_NAMES: &[&str] = &["makefile", "dockerfile", "justfile", "readme", "changelog"];
 
-/// True for file names that commonly hold secrets; such files are never read.
+/// True for file and folder names that commonly hold secrets; such files are never read.
 pub fn is_secret(name: &str) -> bool {
     let n = name.to_lowercase();
     n.starts_with(".env")
@@ -203,19 +203,22 @@ impl Index {
         let mut seen = HashSet::new();
         let mut total = 0usize;
         let mut partial = false;
+        // In a repository, its ignore files count up to its root. The crate only sees that root with
+        // `require_git`; without it, it would go on and apply `~/.gitignore` too.
+        let in_repo = folder.ancestors().any(|p| p.join(".git").exists());
         let walker = ignore::WalkBuilder::new(folder)
             .hidden(true)
             .ignore(true)
             .git_ignore(true)
             .git_exclude(true)
             .git_global(false)
-            .parents(false)
-            .require_git(false)
+            .parents(in_repo)
+            .require_git(in_repo)
             .follow_links(false)
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
                 if e.file_type().is_some_and(|t| t.is_dir()) {
-                    e.depth() == 0 || !SKIP_DIRS.contains(&name.as_ref())
+                    e.depth() == 0 || !(SKIP_DIRS.contains(&name.as_ref()) || is_secret(&name))
                 } else {
                     !is_secret(&name)
                 }
@@ -561,6 +564,82 @@ mod tests {
         folder.write("deploy/.aws/config.toml", b"zebrafish = 1");
         index.refresh("p", &folder.0).unwrap();
         assert_eq!(paths(&index, "zebrafish"), ["notes.md"]);
+    }
+
+    /// Index every file, as a scan before the rules in question did.
+    fn index_before(index: &Index, folder: &Path, rels: &[&str]) {
+        let c = index.connection().unwrap();
+        let text = folder.to_string_lossy();
+        c.execute(
+            "INSERT OR REPLACE INTO scans(profile,folder,files,partial,indexed_at) VALUES('p',?1,1,0,0)",
+            [&text],
+        )
+        .unwrap();
+        for rel in rels {
+            c.execute(
+                "INSERT INTO files(profile,path,mtime,size,bytes) VALUES('p',?1,0,0,0)",
+                [rel],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO chunks(profile,path,first,last,body) VALUES('p',?1,1,1,'numbat')",
+                [rel],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn secret_folders_are_not_indexed_and_earlier_rows_go() {
+        let (outer, _store, index) = setup();
+        // The chosen folder may have any name: only folders inside it are refused.
+        let folder = outer.0.join("secrets");
+        outer.write("secrets/notes.md", b"numbat");
+        outer.write("secrets/secrets/prod.yaml", b"numbat");
+        outer.write("secrets/deploy/credentials/aws.json", b"\"numbat\"");
+        let earlier = ["secrets/prod.yaml", "deploy/credentials/aws.json"];
+        index_before(&index, &folder, &earlier);
+        assert_eq!(paths(&index, "numbat").len(), 2);
+        index.refresh("p", &folder).unwrap();
+        assert_eq!(paths(&index, "numbat"), ["notes.md"]);
+    }
+
+    #[test]
+    fn a_repository_s_own_ignore_file_counts_in_a_subfolder() {
+        let (outer, _store, index) = setup();
+        // Above the repository root: must not count, or `*` would empty the index.
+        outer.write(".gitignore", b"*\n");
+        outer.write("repo/.git/HEAD", b"ref: refs/heads/main\n");
+        outer.write("repo/.gitignore", b"local-*.json\n/app/private/\nnotes/\n");
+        outer.write("repo/app/main.md", b"numbat");
+        outer.write("repo/app/local-config.json", b"\"numbat\"");
+        outer.write("repo/app/private/plan.md", b"numbat");
+        outer.write("repo/notes/plan.md", b"numbat");
+        outer.write("repo/notes/local-config.json", b"\"numbat\"");
+        let app = outer.0.join("repo/app");
+        index_before(&index, &app, &["local-config.json", "private/plan.md"]);
+        index.refresh("p", &app).unwrap();
+        assert_eq!(paths(&index, "numbat"), ["main.md"]);
+        // A folder that is itself ignored was chosen on purpose; rules inside it still count.
+        index.refresh("p", &outer.0.join("repo/notes")).unwrap();
+        assert_eq!(paths(&index, "numbat"), ["plan.md"]);
+    }
+
+    #[test]
+    fn a_worktree_counts_as_a_repository_and_a_plain_folder_does_not() {
+        let (outer, _store, index) = setup();
+        outer.write(".gitignore", b"*.md\n");
+        outer.write("tree/.git", b"gitdir: /elsewhere\n");
+        outer.write("tree/.gitignore", b"draft.md\n");
+        outer.write("tree/docs/draft.md", b"numbat");
+        outer.write("tree/docs/guide.md", b"numbat");
+        index.refresh("p", &outer.0.join("tree/docs")).unwrap();
+        assert_eq!(paths(&index, "numbat"), ["guide.md"]);
+        outer.write("plain/docs/.gitignore", b"draft.md\n");
+        outer.write("plain/docs/draft.md", b"numbat");
+        outer.write("plain/docs/guide.md", b"numbat");
+        index.refresh("p", &outer.0.join("plain/docs")).unwrap();
+        assert_eq!(paths(&index, "numbat"), ["guide.md"]);
     }
 
     #[test]
