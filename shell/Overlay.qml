@@ -336,6 +336,7 @@ Item {
     property string resetLive: ""   // (a provider, not a flag: a settings echo can flip the provider back and forth before the list arrives)
     property string modelsError: ""
     property string liveModelsError: ""
+    property int pstatusRequest: 0   // only the latest providers.status counts
     property var pstatus: ({})   // providers.status by id, for the fix shown under a failed list
     onChatProviderChanged: root.loadModelList(false, true)
     onLiveProviderChanged: root.loadModelList(true, true)
@@ -367,9 +368,13 @@ Item {
             var list = r.ok ? (r.data || []).map(String) : [], err = r.ok ? "" : String(r.error || "request failed"), reset = (live ? root.resetLive : root.resetChat) === p;
             if (reset) { if (live) root.resetLive = ""; else root.resetChat = ""; }
             if (live) { root.liveModels = list; root.liveModelsError = err; } else { root.models = list; root.modelsError = err; }
-            if (!r.ok) backend.send("providers.status", {}, function(s) { if (s.ok) { var m = {}; (s.data || []).forEach(function(row) { m[row.id] = row; }); root.pstatus = m; } });
+            if (!r.ok) root.refreshStatus();
             else if (reset && list.length > 0) backend.setSetting(live ? "live_model" : "chat_model", list[0]);
         });
+    }
+    function refreshStatus() {
+        var request = ++root.pstatusRequest;
+        backend.send("providers.status", {}, function(s) { if (s.ok && root.pstatusRequest === request) { var m = {}; (s.data || []).forEach(function(row) { m[row.id] = row; }); root.pstatus = m; } });
     }
     function fix(id) { var s = root.pstatus[id]; return s && s.state !== "ready" && s.login ? " Fix: " + s.login + "." : ""; }
     function setProvider(live, id) {   // the provider pickers, and tests/harness-providers.qml

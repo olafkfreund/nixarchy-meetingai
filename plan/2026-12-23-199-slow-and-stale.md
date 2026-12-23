@@ -136,6 +136,7 @@ Revert the merge commit. Nothing is stored in a new form and the protocol is unc
 
 - Step 2: the harness gives the events to `Client.onEvent` itself, so `fake-daemon.py` needs no new commands. `refreshItems` also ignores a reply for a meeting that is no longer open (review finding F5).
 - Step 3: `reset_session` keeps its signature. `reset_session_keeping_capture` puts the waiting screenshot and the open picker back after it, in the same lock, as it did for the screenshot. The screenshot delay also ends at once on Cancel, because the next question now waits behind it.
+- Step 4: the shell checks sit in `harness-lines.qml` with two new `fake-daemon.py` answers. Its time limit in `smoke.sh` goes from 50 to 60 seconds, because the added phases bring it to about 44. The test that edits a recipe right after running it was not written: the recipe text is read in the same first part as the draft, which is tested.
 
 ## Evidence
 
@@ -149,6 +150,14 @@ Revert the merge commit. Nothing is stored in a new form and the protocol is unc
 - 3: `cargo test --lib -- picker a_cancelled agent_ capture chat_send screenshot pause` → 128 passed
 - 3: whole library suite → 989 passed, 0 failed, 5 ignored; clippy and fmt clean
 - O4: `cargo test --lib picker_result` → 2 passed
+- 4 red: `cargo test --lib socket_order` on the old `server.rs` → all 8 commands held up the next one until the 10 s deadline, and Cancel missed the question sent just before it 200 times out of 200; the 3 guards passed
+- 4 red: `smoke.sh` (lines section) on the old shell → a late older provider status won in the Library and in the overlay, and a cancelled typed question kept waiting
+- 4: `cargo test --lib -- socket_order picker calendar` → 38 passed
+- 4: `cargo test --test daemon_flow` → 13 passed, 3 ignored; `smoke.sh` (lines section) → ok; `lint.sh` → rc 0
+- 4: whole library suite → 994 passed, 0 failed, 5 ignored; clippy and fmt clean
+- O2: `cargo test --lib retranscribe_shows` → 1 passed, and step 2's shell test
+- O3: `cargo test --lib socket_order_slow` → 1 passed (8 commands; Stop, Pause and Cancel)
+- O5: `cargo test --lib -- picker_holds socket_order_a_question` → 2 passed
 
 ## Review triage
 

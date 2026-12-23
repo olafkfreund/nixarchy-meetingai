@@ -886,6 +886,9 @@ pub struct Daemon {
     /// Tests: stands in for the region picker of `screenshot.capture`.
     #[cfg(test)]
     picker: Mutex<Option<PickerHook>>,
+    /// Tests: `providers.status` waits here.
+    #[cfg(test)]
+    status_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
     auto_unlocked: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
     #[cfg(test)]
@@ -2038,6 +2041,8 @@ impl Daemon {
             chat_capture: Mutex::new(None),
             #[cfg(test)]
             picker: Mutex::new(None),
+            #[cfg(test)]
+            status_hold: Mutex::new(None),
             #[cfg(test)]
             auto_unlocked: Mutex::new(None),
             #[cfg(test)]
@@ -9710,6 +9715,13 @@ impl Daemon {
 
     /// Readiness of every chat provider with the fix for the ones that are not ready.
     async fn providers_status(&self) -> Value {
+        #[cfg(test)]
+        {
+            let hold = self.status_hold.lock().take();
+            if let Some(hold) = hold {
+                let _ = hold.await;
+            }
+        }
         let rows = CHAT_PROVIDERS.iter().map(|p| async move {
             #[cfg(test)]
             if self.skip_chat_clis.load(Ordering::Relaxed)
@@ -19533,6 +19545,228 @@ cat "$0.json"
         assert_eq!(replied(asked).await.unwrap()["cancelled"], true);
         let next = begun(&d, "chat.send", json!({"text": "zebra two"})).await;
         assert!(replied(next).await.unwrap()["turn"].is_u64());
+    }
+
+    /// One connection to the daemon, as the shell has it.
+    struct Wire {
+        write: tokio::net::unix::OwnedWriteHalf,
+        lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+    }
+
+    impl Wire {
+        fn new(d: &Arc<Daemon>) -> Self {
+            use tokio::io::AsyncBufReadExt;
+            let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+            tokio::spawn(crate::daemon::server::client(theirs, d.clone()));
+            let (read, write) = ours.into_split();
+            let lines = tokio::io::BufReader::new(read).lines();
+            Self { write, lines }
+        }
+
+        /// Send commands in one write; each one's id is its position.
+        async fn send(&mut self, commands: &[(&str, Value)]) {
+            use tokio::io::AsyncWriteExt;
+            let mut text = String::new();
+            for (id, (cmd, args)) in commands.iter().enumerate() {
+                text += &format!("{}\n", json!({"id": id, "cmd": cmd, "args": args}));
+            }
+            self.write.write_all(text.as_bytes()).await.unwrap();
+        }
+
+        /// The next reply and its id, or None after ten seconds.
+        async fn reply(&mut self) -> Option<(u64, Value)> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let line = self.lines.next_line().await.unwrap().unwrap();
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    if let Some(id) = value["id"].as_u64() {
+                        return (id, value);
+                    }
+                }
+            })
+            .await
+            .ok()
+        }
+    }
+
+    /// A team meeting that ended `days` ago, eligible for a series.
+    fn series_meeting(d: &Daemon, days: i64, recurrence: Option<&str>) -> String {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let id = meetings::start(c, "Orbit", "", "en", None, MeetingMode::TeamMeeting).unwrap();
+        c.execute(
+            "UPDATE meetings SET started_at=datetime('now', ?2) WHERE id=?1",
+            [&id, &format!("-{days} days")],
+        )
+        .unwrap();
+        if let Some(r) = recurrence {
+            meetings::set_recurrence(c, &id, r).unwrap();
+        }
+        id
+    }
+
+    /// Hold `cmd` where it really waits, then send `then` on the same connection. True when
+    /// `then` is answered, and works, before `cmd` is let go.
+    async fn overtakes(cmd: &str, then: &str) -> bool {
+        let (d, gog, args) = match cmd {
+            "series.suggest" | "series.accept" => {
+                let (d, gog) = gated_calendar().await;
+                write_events(&d, &gog, &[]);
+                let m = series_meeting(&d, 0, None);
+                (d, Some(gog), json!({"meeting": m, "backfill": false}))
+            }
+            "gmail.draft" => {
+                let (d, gog, _, turn) = drafted("Thanks all.").await;
+                let script = "#!/bin/sh\nwhile [ ! -e \"$0.go\" ]; do sleep 0.02; done\n";
+                std::fs::write(&gog, script).unwrap();
+                (d, Some(gog), json!({"turn": turn}))
+            }
+            "recipes.run" => (daemon(), None, json!({"id": 1})),
+            _ => (daemon(), None, json!({})),
+        };
+        // Accepting a series is refused while recording.
+        if !matches!(cmd, "gmail.draft" | "series.accept") {
+            let m = start_meeting(&d, json!({"new": true})).await;
+            let g = d.inner.lock();
+            meetings::add_line(g.db.connection(), &m, "them", None, "a line", 0.0, 1.0).unwrap();
+        }
+        let _stub = HeldStub::new(&d).await;
+        let picker = HeldPicker::new(&d);
+        let (go, hold) = tokio::sync::oneshot::channel();
+        *d.status_hold.lock() = Some(hold);
+        d.skip_chat_clis.store(true, Ordering::Relaxed);
+        if matches!(cmd, "chat.catch_up" | "chat.ask_recent" | "recipes.run") {
+            begun(&d, "screenshot.capture", json!({"region": true})).await;
+        }
+        let mut wire = Wire::new(&d);
+        let then_args = match then {
+            "record.pause" => json!({"on": true}),
+            _ => json!({}),
+        };
+        wire.send(&[(cmd, args), (then, then_args)]).await;
+        let first = wire.reply().await;
+        let worked = match then {
+            "record.stop" => !Daemon::recording_live(&d.inner.lock()),
+            "record.pause" => Daemon::paused(&d.inner.lock()),
+            _ => true,
+        };
+        picker.pick();
+        let _ = go.send(());
+        if let Some(gog) = gog {
+            release(&gog);
+        }
+        matches!(first, Some((1, reply)) if reply["ok"] == true)
+            && worked
+            && matches!(wire.reply().await, Some((0, _)))
+    }
+
+    /// #199: Stop waited behind these on the same connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_slow_commands_do_not_hold_up_stop() {
+        let cases = [
+            ("series.suggest", "record.stop"),
+            ("series.accept", "chat.cancel"),
+            ("screenshot.capture", "record.stop"),
+            ("gmail.draft", "record.stop"),
+            ("providers.status", "record.stop"),
+            ("chat.catch_up", "record.stop"),
+            ("chat.ask_recent", "record.stop"),
+            ("recipes.run", "record.stop"),
+            ("screenshot.capture", "record.pause"),
+            ("screenshot.capture", "chat.cancel"),
+        ];
+        let runs = cases.map(|(cmd, then)| async move { (cmd, then, overtakes(cmd, then).await) });
+        let blocked: Vec<_> = futures_util::future::join_all(runs)
+            .await
+            .into_iter()
+            .filter(|(.., ok)| !ok)
+            .collect();
+        assert!(blocked.is_empty(), "{blocked:?}");
+    }
+
+    /// #199: Cancel could run before the question it followed, and miss it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_cancel_never_misses_the_question_before_it() {
+        let d = daemon();
+        let _stub = HeldStub::new(&d).await;
+        let mut wire = Wire::new(&d);
+        let mut missed = 0;
+        for _ in 0..200 {
+            let ask = ("chat.send", json!({"text": "zebra"}));
+            wire.send(&[ask, ("chat.cancel", json!({}))]).await;
+            for _ in 0..2 {
+                assert_eq!(wire.reply().await.unwrap().1["ok"], true);
+            }
+            missed += usize::from(d.inner.lock().chat.is_streaming());
+        }
+        assert_eq!(missed, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_a_question_gets_the_screenshot_requested_before_it() {
+        for (cmd, args) in [
+            ("chat.send", json!({"text": "zebra"})),
+            ("recipes.run", json!({"id": 1})),
+        ] {
+            let d = daemon();
+            let m = start_meeting(&d, json!({"new": true})).await;
+            let stub = HeldStub::new(&d).await;
+            let picker = HeldPicker::new(&d);
+            let mut wire = Wire::new(&d);
+            let shot = ("screenshot.capture", json!({"region": true}));
+            wire.send(&[shot, (cmd, args)]).await;
+            until("the picker", || picker.opened() == 1).await;
+            picker.pick();
+            for _ in 0..2 {
+                assert_eq!(wire.reply().await.unwrap().1["ok"], true, "{cmd}");
+            }
+            until("the question", || stub.seen("data:image") == 1).await;
+            let shots = screenshots::list(d.inner.lock().db.connection(), &m).unwrap();
+            assert_eq!(shots.len(), 1, "{cmd}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_commands_keep_what_they_read() {
+        // A draft followed at once by New is still made.
+        let (d, gog, _, turn) = drafted("Thanks all.").await;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        until("the end", || Daemon::require_idle(&d.inner.lock()).is_ok()).await;
+        let mut wire = Wire::new(&d);
+        let draft = ("gmail.draft", json!({"turn": turn}));
+        wire.send(&[draft, ("session.new", json!({}))]).await;
+        for _ in 0..2 {
+            let (id, reply) = wire.reply().await.unwrap();
+            assert_eq!(reply["ok"], true, "{id}: {reply}");
+        }
+        assert!(gog.with_extension("calls").exists());
+
+        // Quick commands are answered in the order they were sent.
+        let quick: Vec<_> = (0..20).map(|_| ("state.get", json!({}))).collect();
+        wire.send(&quick).await;
+        for id in 0..20 {
+            assert_eq!(wire.reply().await.unwrap().0, id);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn socket_order_two_accepts_make_one_series() {
+        let (d, gog) = gated_calendar().await;
+        write_events(&d, &gog, &[]);
+        let m = series_meeting(&d, 0, Some("orbit-r"));
+        series_meeting(&d, 1, None); // an earlier meeting to look up
+        let accept = ("series.accept", json!({"meeting": m, "backfill": true}));
+        let mut wire = Wire::new(&d);
+        wire.send(&[accept.clone(), accept]).await;
+        release(&gog);
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            results.push(wire.reply().await.unwrap().1["ok"] == true);
+        }
+        results.sort();
+        assert_eq!(results, [false, true]);
+        let g = d.inner.lock();
+        assert_eq!(items::series_list(g.db.connection()).unwrap().len(), 1);
     }
 
     /// A team meeting with a room aside, a `them` line of speaker 2 named "Ines", an old note

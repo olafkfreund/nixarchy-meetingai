@@ -253,7 +253,14 @@ Item {
         root.suggestions = [];
         // NOW shows the question and the waiting bar at once; answer.started fills in the rest
         root.now = { turn: -1, question: text, automatic: false, asker: "You", provider: "", model: "", body: "", error: "" };
-        root.send("chat.send", { text: text, attachments: root.lastAsk.attachments, screenshot: root.lastAsk.screenshot, no_context: root.lastAsk.noContext, line: root.lastAsk.line !== "" ? root.lastAsk.line : undefined, app_request: root.lastAsk.app ? true : undefined }, function(r) { if (!r.ok) root.answerFailed(String(r.error || "request failed")); });
+        root.send("chat.send", { text: text, attachments: root.lastAsk.attachments, screenshot: root.lastAsk.screenshot, no_context: root.lastAsk.noContext, line: root.lastAsk.line !== "" ? root.lastAsk.line : undefined, app_request: root.lastAsk.app ? true : undefined }, root.askReply(root.askSeq));
+    }
+    function askReply(seq) {
+        return function(r) {
+            if (!r.ok) root.answerFailed(String(r.error || "request failed"));
+            // Cancelled before it started (another client cancelled): stop waiting, unless a newer ask is pending.
+            else if (r.data && r.data.cancelled && root.askSeq === seq && root.awaitingStart) { root.awaitingStart = false; root.answering = false; }
+        };
     }
     // A question the daemon builds (a recipe, catch-up): NOW shows `label` until answer.started, and a failure stays in NOW with Retry.
     function askCommand(cmd, args, label) {
@@ -265,11 +272,7 @@ Item {
         root.answering = true;
         root.suggestions = [];
         root.now = { turn: -1, question: label, automatic: false, asker: "You", provider: "", model: "", body: "", error: "" };
-        root.send(cmd, args, function(r) {
-            if (!r.ok) root.answerFailed(String(r.error || "request failed"));
-            // Cancelled before it started (another client cancelled): stop waiting, unless a newer ask is pending.
-            else if (r.data && r.data.cancelled && root.askSeq === seq && root.awaitingStart) { root.awaitingStart = false; root.answering = false; }
-        });
+        root.send(cmd, args, root.askReply(seq));
     }
     function retry() {
         if (!root.lastAsk) return;

@@ -569,6 +569,19 @@ ShellRoot {
                 var late = [];
                 for (var li = 0; li < c.transcript.count; li++) late.push(c.transcript.get(li).body);
                 root.out.lateReplyIgnored = late.join("|") === "asked before|answered before|new one|new two|new three" && !c.viewingPast;
+                c.ask("cancel me");
+                c.send("test.status_race", {});
+                overlay.showLibrary("providers");
+                root.libOf(card).load();   // asks again before the first reply
+            } else if (root.phase === 85) {
+                root.out.askCancelStopsWaiting = !c.answering && !c.awaitingStart;
+                var race = root.libOf(card).status["race"];
+                root.out.libraryStatusLatest = !!race && race.state === "newer";
+                c.send("test.status_race", {});
+                c.settings = Object.assign({}, c.settings, { chat_provider: "nope" });   // its model list fails, so the status is asked for
+                overlay.loadModelList(false, false);
+            } else if (root.phase === 87) {
+                root.out.overlayStatusLatest = !!overlay.pstatus["race"] && overlay.pstatus["race"].state === "newer";
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }
