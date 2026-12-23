@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 208
 spec: spec/2026-12-23-208-answers-end-whole.md
 tiers:
