@@ -257,10 +257,6 @@ impl Daemon {
         .then(|| g.settings.research_allowed())
     }
 
-    pub(super) fn append_research_tools(system: &mut String) {
-        system.push_str("\n\nYou have read-only research tools. Look things up in the user's project folder with project_search and project_read first; use other tools only when the folder does not answer. Name the tool or file behind each fact you got from a tool.");
-    }
-
     /// Start one chat turn. Returns its turn number.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_send(
@@ -298,6 +294,10 @@ impl Daemon {
         }
         if automatic && g.recording.is_none() {
             return Err("Not recording.".into());
+        }
+        // The lock was free during the folder search: the user may have asked something meanwhile.
+        if automatic && g.chat.is_streaming() {
+            return Ok(None);
         }
         if g.dictation.is_some() {
             return Err("Finish dictation before sending your message.".into());
@@ -516,10 +516,8 @@ impl Daemon {
         }
         // Research tools (#180): only on a turn the user asked for, with a project folder.
         // Only the Claude Code CLI acts on them; every other provider ignores the field.
+        // The prompt text about the tools is made in `cli.rs`, for that CLI alone.
         let research = self.research_tools_enabled(g, automatic, no_context);
-        if research.is_some() {
-            Self::append_research_tools(&mut system);
-        }
         let context = TurnContext {
             system: Some(system),
             images,

@@ -16780,6 +16780,76 @@ async fn late_delta_of_an_old_turn_is_dropped() {
 }
 
 #[tokio::test]
+async fn an_automatic_question_never_stops_a_running_answer() {
+    let d = daemon();
+    let id = local_custom(&d, "openai", "http://127.0.0.1:9/v1").await;
+    {
+        let mut g = d.inner.lock();
+        g.settings.live_provider = id;
+        g.recording = Some(reserved_recording());
+    }
+    let running = answering(&d, "the user's question");
+    let mut events = d.subscribe();
+    let turn = d.begin_send(
+        "automatic question".into(),
+        None,
+        true,
+        false,
+        None,
+        None,
+        false,
+        false,
+        None,
+        false,
+        None,
+        None,
+        Vec::new(),
+        false,
+    );
+    assert_eq!(turn, Ok(None));
+    let g = d.inner.lock();
+    assert_eq!(g.turn, running);
+    assert!(g.chat.is_streaming());
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event["event"], "answer.done", "{event}");
+    }
+}
+
+#[tokio::test]
+async fn only_claude_code_is_told_about_the_research_tools() {
+    let d = daemon();
+    let request = reply_test_provider(&d, "kiln question", "ok", Duration::ZERO).await;
+    let (_, folder) = index_project(&d, "Work", "The kiln relay is blue.").await;
+    d.handle("profiles.select", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    {
+        let mut g = d.inner.lock();
+        g.settings.research_tools = true;
+        assert!(d.research_tools_enabled(&g, false, false).is_some());
+    }
+    let preview = d
+        .handle(
+            "prompts.preview",
+            json!({"kind": "recipe", "recipe": recipe_id(&d, 0)}),
+            None,
+        )
+        .await
+        .unwrap();
+    d.handle("chat.send", json!({"text": "kiln question"}), None)
+        .await
+        .unwrap();
+    let sent = sent_request(request).await;
+    let told = |text: &str| text.contains("read-only research tools");
+    assert_eq!(
+        (told(&sent), told(preview["system"].as_str().unwrap())),
+        (false, false),
+        "(request, preview)"
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
 async fn late_follow_ups_do_not_enter_a_new_session_or_profile() {
     let d = daemon();
     let turn = answering(&d, "first");
