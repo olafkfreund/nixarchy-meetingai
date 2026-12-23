@@ -21,6 +21,8 @@ const MAX_PDF_FILE: u64 = 10 * 1024 * 1024;
 /// Chunks are at most this many characters, cut on line breaks where possible.
 pub const CHUNK_CHARS: usize = 1_500;
 const SEARCH_ROWS: usize = 60;
+/// Held for a whole scan or clean-up. Take it before the main database's lock, never after.
+static WORKING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Skipped wherever they appear, ignore files or not.
 const SKIP_DIRS: &[&str] = &[
@@ -126,6 +128,9 @@ impl Index {
         let c = Connection::open(&self.path).map_err(|e| e.to_string())?;
         c.busy_timeout(Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
+        // `VACUUM` would otherwise write a second copy of the text to a temporary file.
+        c.execute_batch("PRAGMA temp_store=MEMORY")
+            .map_err(|e| e.to_string())?;
         Ok(c)
     }
 
@@ -158,11 +163,69 @@ impl Index {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Remove every profile that `keep` does not name, and all text of deleted rows, from the
+    /// index files. `PRAGMA user_version` is 1 only while the files are known to be clean.
+    pub fn clean(
+        &self,
+        keep: impl FnOnce() -> Result<HashSet<String>, String>,
+    ) -> Result<(), String> {
+        let _working = WORKING.lock();
+        let keep = keep()?;
+        let mut c = self.connection()?;
+        let mark: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let mut gone: Vec<String> = c
+            .prepare("SELECT profile FROM scans UNION SELECT profile FROM files")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .map_err(|e| e.to_string())?;
+        gone.retain(|profile| !keep.contains(profile));
+        if gone.is_empty() && mark == 1 {
+            return Ok(());
+        }
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        for profile in &gone {
+            for table in ["files", "chunks", "scans"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE profile=?1"), [profile])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        // Deleted words stay in the full-text index until it is rebuilt.
+        tx.execute_batch("INSERT INTO chunks(chunks) VALUES('rebuild'); PRAGMA user_version=0;")
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        c.execute_batch("VACUUM").map_err(|e| e.to_string())?;
+        // A blocked checkpoint is reported in its result row, not as an error.
+        let blocked: i64 = c
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if blocked != 0 {
+            return Err("The project index is being read; old text is still in its files.".into());
+        }
+        c.execute_batch("PRAGMA user_version=1")
+            .map_err(|e| e.to_string())
+    }
+
     /// Bring the index up to date with `folder`: new and changed files are read again,
     /// unchanged ones (same mtime and size) are kept, and deleted ones are dropped.
-    pub fn refresh(&self, profile: &str, folder: &Path) -> Result<Stats, String> {
+    /// Nothing is written unless `still_set` confirms, under the lock, that `folder` is still
+    /// the profile's folder.
+    pub fn refresh(
+        &self,
+        profile: &str,
+        folder: &Path,
+        still_set: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Stats, String> {
         if !folder.is_dir() {
             return Err("The project folder is missing.".into());
+        }
+        let _working = WORKING
+            .try_lock_for(Duration::from_secs(60))
+            .ok_or("The project index is busy.")?;
+        if !still_set()? {
+            return Err("The project folder was changed.".into());
         }
         let folder_text = folder.to_string_lossy().into_owned();
         let mut c = self.connection()?;
@@ -182,6 +245,10 @@ impl Index {
         if known_folder.as_deref() != Some(folder_text.as_str()) {
             for table in ["files", "chunks"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE profile=?1"), [profile])
+                    .map_err(|e| e.to_string())?;
+            }
+            if known_folder.is_some() {
+                tx.execute_batch("PRAGMA user_version=0")
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -486,6 +553,7 @@ fn chunks(text: &str) -> Vec<(usize, usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     struct Temp(PathBuf);
     impl Temp {
@@ -511,6 +579,32 @@ mod tests {
         let store = Temp::new();
         let index = Index::open(&store.0.join("index.sqlite")).unwrap();
         (folder, store, index)
+    }
+
+    fn scan(index: &Index, profile: &str, folder: &Path) -> Result<Stats, String> {
+        index.refresh(profile, folder, || Ok(true))
+    }
+
+    /// Whether the index file or its `-wal` file holds `word`.
+    fn on_disk(store: &Temp, word: &str) -> bool {
+        ["index.sqlite", "index.sqlite-wal"].iter().any(|name| {
+            std::fs::read(store.0.join(name))
+                .unwrap_or_default()
+                .windows(word.len())
+                .any(|w| w == word.as_bytes())
+        })
+    }
+
+    fn mark(index: &Index) -> i64 {
+        index
+            .connection()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn keep(profiles: &[&str]) -> Result<HashSet<String>, String> {
+        Ok(profiles.iter().map(|p| (*p).to_owned()).collect())
     }
 
     fn words(w: &[&str]) -> Vec<String> {
@@ -562,7 +656,7 @@ mod tests {
         folder.write("config/credentials.json", b"{\"zebrafish\": 1}");
         folder.write(".ssh/config", b"zebrafish host");
         folder.write("deploy/.aws/config.toml", b"zebrafish = 1");
-        index.refresh("p", &folder.0).unwrap();
+        scan(&index, "p", &folder.0).unwrap();
         assert_eq!(paths(&index, "zebrafish"), ["notes.md"]);
     }
 
@@ -600,7 +694,7 @@ mod tests {
         let earlier = ["secrets/prod.yaml", "deploy/credentials/aws.json"];
         index_before(&index, &folder, &earlier);
         assert_eq!(paths(&index, "numbat").len(), 2);
-        index.refresh("p", &folder).unwrap();
+        scan(&index, "p", &folder).unwrap();
         assert_eq!(paths(&index, "numbat"), ["notes.md"]);
     }
 
@@ -618,10 +712,10 @@ mod tests {
         outer.write("repo/notes/local-config.json", b"\"numbat\"");
         let app = outer.0.join("repo/app");
         index_before(&index, &app, &["local-config.json", "private/plan.md"]);
-        index.refresh("p", &app).unwrap();
+        scan(&index, "p", &app).unwrap();
         assert_eq!(paths(&index, "numbat"), ["main.md"]);
         // A folder that is itself ignored was chosen on purpose; rules inside it still count.
-        index.refresh("p", &outer.0.join("repo/notes")).unwrap();
+        scan(&index, "p", &outer.0.join("repo/notes")).unwrap();
         assert_eq!(paths(&index, "numbat"), ["plan.md"]);
     }
 
@@ -633,12 +727,12 @@ mod tests {
         outer.write("tree/.gitignore", b"draft.md\n");
         outer.write("tree/docs/draft.md", b"numbat");
         outer.write("tree/docs/guide.md", b"numbat");
-        index.refresh("p", &outer.0.join("tree/docs")).unwrap();
+        scan(&index, "p", &outer.0.join("tree/docs")).unwrap();
         assert_eq!(paths(&index, "numbat"), ["guide.md"]);
         outer.write("plain/docs/.gitignore", b"draft.md\n");
         outer.write("plain/docs/draft.md", b"numbat");
         outer.write("plain/docs/guide.md", b"numbat");
-        index.refresh("p", &outer.0.join("plain/docs")).unwrap();
+        scan(&index, "p", &outer.0.join("plain/docs")).unwrap();
         assert_eq!(paths(&index, "numbat"), ["guide.md"]);
     }
 
@@ -655,7 +749,7 @@ mod tests {
         folder.write("image.png", b"quokka png");
         folder.write(".hidden/a.md", b"quokka hidden");
         folder.write("Makefile", b"quokka:\n\ttrue\n");
-        index.refresh("p", &folder.0).unwrap();
+        scan(&index, "p", &folder.0).unwrap();
         assert_eq!(paths(&index, "quokka"), ["Makefile", "docs/guide.md"]);
     }
 
@@ -664,12 +758,12 @@ mod tests {
         let (folder, _store, index) = setup();
         folder.write("big.md", &vec![b'a'; (MAX_TEXT_FILE + 1) as usize]);
         folder.write("small.md", b"okapi");
-        let stats = index.refresh("p", &folder.0).unwrap();
+        let stats = scan(&index, "p", &folder.0).unwrap();
         assert_eq!((stats.files, stats.partial), (1, false));
         for i in 0..=MAX_FILES {
             folder.write(&format!("many/{i}.txt"), b"x");
         }
-        let stats = index.refresh("p", &folder.0).unwrap();
+        let stats = scan(&index, "p", &folder.0).unwrap();
         assert!(stats.partial);
         assert_eq!(stats.files, MAX_FILES);
         assert_eq!(
@@ -683,19 +777,19 @@ mod tests {
         let (folder, _store, index) = setup();
         folder.write("a.md", b"alpha narwhal");
         folder.write("b.md", b"beta narwhal");
-        index.refresh("p", &folder.0).unwrap();
+        scan(&index, "p", &folder.0).unwrap();
         assert_eq!(paths(&index, "narwhal"), ["a.md", "b.md"]);
         // A different size makes the change visible even within one mtime tick.
         folder.write("a.md", b"alpha walrus, edited");
         std::fs::remove_file(folder.0.join("b.md")).unwrap();
-        let stats = index.refresh("p", &folder.0).unwrap();
+        let stats = scan(&index, "p", &folder.0).unwrap();
         assert_eq!(stats.files, 1);
         assert!(paths(&index, "narwhal").is_empty());
         assert_eq!(paths(&index, "walrus"), ["a.md"]);
         // Another folder for the same profile replaces the old contents.
         let other = Temp::new();
         other.write("c.md", b"gamma");
-        index.refresh("p", &other.0).unwrap();
+        scan(&index, "p", &other.0).unwrap();
         assert!(paths(&index, "walrus").is_empty());
         index.forget("p").unwrap();
         assert!(paths(&index, "gamma").is_empty());
@@ -711,7 +805,7 @@ mod tests {
         for i in 0..20 {
             folder.write(&format!("notes/{i}.md"), "relay ".repeat(200).as_bytes());
         }
-        index.refresh("p", &folder.0).unwrap();
+        scan(&index, "p", &folder.0).unwrap();
         let hits = index
             .search("p", &words(&["err_flux_capacitor_42"]), 10_000)
             .unwrap();
@@ -735,7 +829,7 @@ mod tests {
     fn search_answers_while_a_scan_is_writing() {
         let (folder, _store, index) = setup();
         folder.write("a.md", b"pangolin");
-        index.refresh("p", &folder.0).unwrap();
+        scan(&index, "p", &folder.0).unwrap();
         let mut writer = index.connection().unwrap();
         let tx = writer.transaction().unwrap();
         tx.execute(
@@ -759,12 +853,207 @@ mod tests {
         let scans: Vec<_> = (0..4)
             .map(|_| {
                 let (index, path) = (index.clone(), folder.0.clone());
-                std::thread::spawn(move || index.refresh("p", &path))
+                std::thread::spawn(move || scan(&index, "p", &path))
             })
             .collect();
         for scan in scans {
             assert_eq!(scan.join().unwrap().unwrap().files, 200);
         }
+    }
+
+    #[test]
+    fn clean_removes_the_text_of_a_profile_that_is_gone() {
+        let (folder, store, index) = setup();
+        folder.write("a.md", b"numbat");
+        let other = Temp::new();
+        other.write("b.md", b"wallaby");
+        scan(&index, "gone", &folder.0).unwrap();
+        scan(&index, "p", &other.0).unwrap();
+        assert!(on_disk(&store, "numbat"));
+        index.clean(|| keep(&["p"])).unwrap();
+        assert!(!on_disk(&store, "numbat"));
+        assert_eq!(paths(&index, "wallaby"), ["b.md"]);
+        assert_eq!(mark(&index), 1);
+    }
+
+    #[test]
+    fn clean_removes_remains_of_rows_deleted_earlier() {
+        let (folder, store, index) = setup();
+        folder.write("a.md", b"numbat");
+        folder.write("b.md", b"wallaby");
+        scan(&index, "p", &folder.0).unwrap();
+        index
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM chunks WHERE path='a.md'; DELETE FROM files WHERE path='a.md';",
+            )
+            .unwrap();
+        assert!(paths(&index, "numbat").is_empty());
+        assert!(on_disk(&store, "numbat"));
+        assert_eq!(mark(&index), 0);
+        index.clean(|| keep(&["p"])).unwrap();
+        assert!(!on_disk(&store, "numbat"));
+        assert_eq!(paths(&index, "wallaby"), ["b.md"]);
+        assert_eq!(mark(&index), 1);
+    }
+
+    #[test]
+    fn clean_removes_nothing_when_the_profiles_cannot_be_read() {
+        let (folder, store, index) = setup();
+        folder.write("a.md", b"numbat");
+        scan(&index, "p", &folder.0).unwrap();
+        assert!(on_disk(&store, "numbat"));
+        assert_eq!(index.clean(|| Err("no".into())), Err("no".into()));
+        assert_eq!(paths(&index, "numbat"), ["a.md"]);
+        assert!(
+            index
+                .stats("p", &folder.0.to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_scan_of_a_folder_no_longer_set_writes_nothing() {
+        let (folder, store, index) = setup();
+        folder.write("a.md", b"numbat");
+        scan(&index, "p", &folder.0).unwrap();
+        assert!(on_disk(&store, "numbat"));
+        let other = Temp::new();
+        other.write("b.md", b"wallaby");
+        for answer in [Ok(false), Err("unreadable".to_owned())] {
+            assert!(index.refresh("p", &other.0, || answer).is_err());
+            assert!(!on_disk(&store, "wallaby"));
+            assert_eq!(paths(&index, "numbat"), ["a.md"]);
+        }
+    }
+
+    #[test]
+    fn clean_waits_for_a_running_scan_and_removes_its_text() {
+        let (folder, store, index) = setup();
+        folder.write("a.md", b"numbat");
+        scan(&index, "p", &folder.0).unwrap();
+        assert!(on_disk(&store, "numbat"));
+        folder.write("b.md", b"wallaby");
+        let (held, is_held) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (asked, is_asked) = mpsc::channel();
+        std::thread::scope(|s| {
+            let running = s.spawn(|| {
+                index.refresh("p", &folder.0, move || {
+                    held.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(true)
+                })
+            });
+            is_held.recv().unwrap();
+            let cleaning = s.spawn(|| {
+                index.clean(move || {
+                    asked.send(()).unwrap();
+                    keep(&[])
+                })
+            });
+            let early = is_asked.recv_timeout(Duration::from_millis(300));
+            go.send(()).unwrap();
+            assert_eq!(running.join().unwrap().unwrap().files, 2);
+            cleaning.join().unwrap().unwrap();
+            assert!(early.is_err(), "clean ran during the scan");
+        });
+        assert!(paths(&index, "wallaby").is_empty());
+        for word in ["numbat", "wallaby"] {
+            assert!(!on_disk(&store, word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_second_clean_removes_what_the_first_still_kept() {
+        let (folder, store, index) = setup();
+        folder.write("a.md", b"numbat");
+        let other = Temp::new();
+        other.write("b.md", b"wallaby");
+        scan(&index, "p", &folder.0).unwrap();
+        scan(&index, "q", &other.0).unwrap();
+        assert!(on_disk(&store, "numbat") && on_disk(&store, "wallaby"));
+        let kept = &parking_lot::Mutex::new(keep(&["q"]).unwrap());
+        let (held, is_held) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (asked, is_asked) = mpsc::channel();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| {
+                index.clean(move || {
+                    let now = kept.lock().clone();
+                    held.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(now)
+                })
+            });
+            is_held.recv().unwrap();
+            kept.lock().clear();
+            let second = s.spawn(|| {
+                index.clean(move || {
+                    asked.send(()).unwrap();
+                    Ok(kept.lock().clone())
+                })
+            });
+            let early = is_asked.recv_timeout(Duration::from_millis(300));
+            go.send(()).unwrap();
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+            assert!(early.is_err(), "the second clean-up ran during the first");
+        });
+        for word in ["numbat", "wallaby"] {
+            assert!(!on_disk(&store, word), "{word}");
+        }
+        assert_eq!(mark(&index), 1);
+    }
+
+    #[test]
+    fn another_folder_leaves_no_text_of_the_first() {
+        let (folder, store, index) = setup();
+        folder.write("a.md", b"numbat");
+        let other = Temp::new();
+        other.write("b.md", b"wallaby");
+        let (held, is_held) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let running = s.spawn(|| {
+                index.refresh("p", &folder.0, move || {
+                    held.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(true)
+                })
+            });
+            is_held.recv().unwrap();
+            // The profile gets folder two here, after the scan of folder one has checked it.
+            go.send(()).unwrap();
+            running.join().unwrap().unwrap();
+        });
+        assert!(on_disk(&store, "numbat"));
+        // A clean index must be marked again when the folder changes.
+        index.clean(|| keep(&["p"])).unwrap();
+        scan(&index, "p", &other.0).unwrap();
+        index.clean(|| keep(&["p"])).unwrap();
+        assert!(!on_disk(&store, "numbat"));
+        assert_eq!(paths(&index, "wallaby"), ["b.md"]);
+    }
+
+    #[test]
+    fn clean_fails_while_an_open_read_holds_old_text() {
+        let (folder, store, index) = setup();
+        folder.write("a.md", b"numbat");
+        scan(&index, "p", &folder.0).unwrap();
+        assert!(on_disk(&store, "numbat"));
+        let reader = index.connection().unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM files;")
+            .unwrap();
+        assert!(index.clean(|| keep(&[])).is_err());
+        assert_eq!(mark(&index), 0);
+        reader.execute_batch("COMMIT").unwrap();
+        index.clean(|| keep(&[])).unwrap();
+        assert!(!on_disk(&store, "numbat"));
+        assert_eq!(mark(&index), 1);
     }
 
     #[test]
@@ -777,7 +1066,7 @@ mod tests {
         folder.write(".env", b"TOKEN=x");
         folder.write("ignored.md", b"x");
         folder.write(".gitignore", b"ignored.md\n");
-        index.refresh("p", &folder.0).unwrap();
+        scan(&index, "p", &folder.0).unwrap();
         let (first, next) = index.read("p", "docs/guide.md", 1, 3_000).unwrap().unwrap();
         assert!(first.starts_with("line 1 of") && first.chars().count() <= 3_000);
         let next = next.expect("more to read");

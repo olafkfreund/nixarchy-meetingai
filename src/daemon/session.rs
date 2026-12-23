@@ -2231,7 +2231,14 @@ impl Daemon {
                 let result = if folder.is_empty() {
                     index.forget(&profile)
                 } else {
-                    index.refresh(&profile, Path::new(&folder)).map(|_| ())
+                    let still_set = || {
+                        profiles::folder(me.inner.lock().db.connection(), &profile)
+                            .map(|now| now == folder)
+                            .map_err(|e| e.to_string())
+                    };
+                    index
+                        .refresh(&profile, Path::new(&folder), still_set)
+                        .map(|_| ())
                 };
                 if let Err(error) = &result {
                     tracing::warn!(event = "project_scan_failed", %error);
