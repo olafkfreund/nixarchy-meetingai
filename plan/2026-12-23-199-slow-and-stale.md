@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 199
 spec: spec/2026-12-23-199-slow-and-stale.md
 tiers:
