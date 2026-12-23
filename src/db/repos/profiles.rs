@@ -390,6 +390,7 @@ mod tests {
 
     #[test]
     fn watch_rules_default_to_empty_for_existing_profile() {
+        db::ready();
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(db::schema::SCHEMA).unwrap();
         c.execute(

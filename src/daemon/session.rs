@@ -936,6 +936,9 @@ pub struct Daemon {
     /// Tests: a pause or resume waits here after changing capture, before publishing.
     #[cfg(test)]
     pause_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// Tests: a start waits here while the sound sources are opening.
+    #[cfg(test)]
+    open_hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     #[cfg(test)]
     chunk_panic: AtomicBool,
     /// The session's candidate is local-only: only ollama, parakeet-local and a loopback openai-compatible-stt may be used.
@@ -2086,6 +2089,8 @@ impl Daemon {
             fail_open: AtomicBool::new(false),
             #[cfg(test)]
             pause_hold: Mutex::new(None),
+            #[cfg(test)]
+            open_hold: Mutex::new(None),
             #[cfg(test)]
             chunk_panic: AtomicBool::new(false),
             local_only: AtomicBool::new(false),
