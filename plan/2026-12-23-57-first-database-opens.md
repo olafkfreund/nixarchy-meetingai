@@ -65,7 +65,7 @@ Revert the commit. Nothing is stored.
 ## Evidence
 
 - 1: 907f472, e54888a
-- 1 red: `gdb, first thread held at sqlcipher_extra_init, test program first_open, before the fix` → 3 other threads fail in `Database::open`: "An error occurred with PRAGMA key or rekey"
+- 1 red: `gdb, first thread held at sqlcipher_extra_init, test program first_open, before the fix` → 5 other threads fail in `Database::open`: "An error occurred with PRAGMA key or rekey"
 - 1: `the same debugger run after the fix` → the first thread held in the same place, no thread fails
 - 1: `cargo test --test first_open` → 1 passed
 - 1: `the full suite on 6f06202 (all workspace tests, doc tests, clippy, fmt)` → library 1097 passed, 0 failed, 6 ignored; every other part exit 0
