@@ -5,6 +5,10 @@ use crate::audio::{SAMPLE_RATE, encode_wav};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::mpsc::{self, error::SendTimeoutError};
 use tokio::sync::watch;
@@ -872,8 +876,13 @@ pub struct LiveTranscriber {
     updates: mpsc::Receiver<LiveEvent>,
     finish_tx: watch::Sender<bool>,
     worker: tokio::task::JoinHandle<()>,
+    /// Chunks a batch engine has answered, silent and failed ones too.
+    finished: Arc<AtomicU64>,
 }
 impl LiveTranscriber {
+    pub fn finished(&self) -> u64 {
+        self.finished.load(Ordering::Relaxed)
+    }
     pub async fn connect_config(config: &ProviderConfig) -> Result<Self, SttError> {
         Self::connect_config_with(config, SttHints::default()).await
     }
@@ -982,18 +991,28 @@ impl LiveTranscriber {
             updates,
             finish_tx,
             worker,
+            finished: Arc::default(),
         }
     }
     fn connect_batch(config: ProviderConfig, hints: SttHints) -> Self {
         let (pcm_tx, pcm_rx) = mpsc::channel(32);
         let (notify, updates) = mpsc::channel(EVENT_BACKLOG);
         let (finish_tx, finish_rx) = watch::channel(false);
-        let worker = tokio::spawn(batch_task(config, hints, pcm_rx, notify, finish_rx));
+        let finished = Arc::new(AtomicU64::new(0));
+        let worker = tokio::spawn(batch_task(
+            config,
+            hints,
+            pcm_rx,
+            notify,
+            finish_rx,
+            finished.clone(),
+        ));
         Self {
             pcm_tx,
             updates,
             finish_tx,
             worker,
+            finished,
         }
     }
     pub async fn push(&self, samples: &[f32]) -> Result<(), SttError> {
@@ -1282,7 +1301,9 @@ async fn handle_chunk_result(
     filter: &mut LineFilter,
     tx: &mpsc::Sender<LiveEvent>,
     error: &mut Option<String>,
+    finished: &AtomicU64,
 ) -> bool {
+    finished.fetch_add(1, Ordering::Relaxed);
     if channel == 1 {
         system_requests.pop_front();
     }
@@ -1328,6 +1349,7 @@ async fn batch_task(
     mut input: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<LiveEvent>,
     mut stop: watch::Receiver<bool>,
+    finished: Arc<AtomicU64>,
 ) {
     let mut chunks = BatchChunks::default();
     let mut filter = LineFilter::default();
@@ -1344,7 +1366,7 @@ async fn batch_task(
             biased;
             result = pending.next(), if !pending.is_empty() => {
                 if let Some(done) = result {
-                    if !handle_chunk_result(done, &mut system_requests, &mut failing_since, &mut filter, &tx, &mut error).await {
+                    if !handle_chunk_result(done, &mut system_requests, &mut failing_since, &mut filter, &tx, &mut error, &finished).await {
                         break;
                     }
                     queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx).await;
@@ -1383,6 +1405,7 @@ async fn batch_task(
                 &mut filter,
                 &tx,
                 &mut error,
+                &finished,
             )
             .await
             {

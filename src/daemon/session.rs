@@ -414,6 +414,53 @@ fn lock_state(success: bool, stdout: &str) -> LockState {
     }
 }
 
+/// How long the transcript may take after Stop (#195).
+#[derive(Clone, Copy)]
+struct DrainLimits {
+    /// At most, while chunks keep finishing.
+    total: Duration,
+    /// Without a finished chunk.
+    stalled: Duration,
+    quitting: Duration,
+    /// Another recording is waiting to start.
+    waiting: Duration,
+}
+
+impl DrainLimits {
+    fn over(
+        &self,
+        since_stop: Duration,
+        since_progress: Duration,
+        quitting: bool,
+        waiting: bool,
+    ) -> bool {
+        since_stop >= self.total
+            || since_progress >= self.stalled
+            || (quitting && since_stop >= self.quitting)
+            || (waiting && since_stop >= self.waiting)
+    }
+}
+
+/// When a recording ended: at Stop, or at the pause it was stopped in.
+struct Ended {
+    at: Instant,
+    /// The same moment, epoch ms.
+    ms: i64,
+    /// The call reported at Stop.
+    call: CallReading,
+}
+
+impl Default for DrainLimits {
+    fn default() -> Self {
+        Self {
+            total: Duration::from_secs(120),
+            stalled: Duration::from_secs(30),
+            quitting: Duration::from_secs(60),
+            waiting: Duration::from_secs(15),
+        }
+    }
+}
+
 struct Recording {
     started: Instant,
     since_ms: i64,
@@ -435,12 +482,32 @@ struct Recording {
     signal: bool,
     /// The stored signal before this recording (a new meeting counts as 0); see `finish_recording`.
     pre: Option<i64>,
+    /// Set at Stop: the transcript may take a while longer.
+    ended: Option<Ended>,
+    /// A start was refused because this recording's transcript is not finished.
+    start_waiting: bool,
 }
 
 impl Recording {
+    fn end(&mut self, call: &CallReading) {
+        if self.ended.is_none() {
+            let at = self.paused_at.map_or_else(Instant::now, |p| p.0);
+            self.ended = Some(Ended {
+                at,
+                ms: now_ms() - at.elapsed().as_millis() as i64,
+                call: call.clone(),
+            });
+        }
+    }
+
     /// Recording time without the pauses.
     fn active(&self) -> Duration {
-        let end = self.paused_at.map_or_else(Instant::now, |p| p.0);
+        let end = self
+            .ended
+            .as_ref()
+            .map(|e| e.at)
+            .or(self.paused_at.map(|p| p.0))
+            .unwrap_or_else(Instant::now);
         end.saturating_duration_since(self.started)
             .saturating_sub(self.paused)
     }
@@ -571,6 +638,14 @@ impl SoundClock {
     fn frames_live(&self, now: Instant) -> bool {
         self.last_frame
             .is_some_and(|l| now.saturating_duration_since(l) < FRAME_GAP)
+    }
+}
+
+/// Whether `now` is a different call from the one with this identity and window class.
+fn another_call(identity: Option<&str>, class: &str, now: &CallReading) -> bool {
+    match (identity, now.call_identity.as_deref()) {
+        (Some(previous), Some(current)) => previous != current,
+        _ => !class.is_empty() && !now.window_class.is_empty() && class != now.window_class,
     }
 }
 
@@ -750,6 +825,10 @@ pub struct Daemon {
     #[cfg(test)]
     auto_hyprctl: Mutex<Option<AutoHyprctl>>,
     lock_seen: Mutex<Option<LockState>>,
+    /// Shortened by tests.
+    drain: Mutex<DrainLimits>,
+    /// The app is closing: no new recording may start.
+    quitting: AtomicBool,
     #[cfg(test)]
     auto_schedules: Mutex<Vec<Duration>>,
     /// Tests: the capture open fails the way a panicked blocking task does.
@@ -1904,6 +1983,8 @@ impl Daemon {
             #[cfg(test)]
             auto_hyprctl: Mutex::new(None),
             lock_seen: Mutex::new(None),
+            drain: Mutex::default(),
+            quitting: AtomicBool::new(false),
             #[cfg(test)]
             auto_schedules: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -2958,17 +3039,13 @@ impl Daemon {
         self.elig_gen.fetch_add(1, Ordering::AcqRel);
         Self::sync_auto_pause(&mut g);
         if g.call.call == "call" {
-            let class = g.call.window_class.clone();
-            let identity = g.call.call_identity.clone();
+            let call = g.call.clone();
             if let Some(r) = g
                 .recording
                 .as_mut()
                 .filter(|r| r.for_call && !r.stop.load(Ordering::Relaxed))
             {
-                let different = match (&r.call_identity, &identity) {
-                    (Some(previous), Some(current)) => previous != current,
-                    _ => !r.call_class.is_empty() && !class.is_empty() && r.call_class != class,
-                };
+                let different = another_call(r.call_identity.as_deref(), &r.call_class, &call);
                 if !r.kept && different {
                     g.handoff_seq += 1;
                     g.handoff = Some(Handoff {
@@ -2978,10 +3055,10 @@ impl Daemon {
                     let _ = self.stop_locked(&mut g, "new_call", "system");
                 } else {
                     if r.call_identity.is_none() {
-                        r.call_identity = identity;
+                        r.call_identity = call.call_identity;
                     }
-                    if !class.is_empty() {
-                        r.call_class = class;
+                    if !call.window_class.is_empty() {
+                        r.call_class = call.window_class;
                     }
                 }
             }
@@ -3347,6 +3424,7 @@ impl Daemon {
 
     /// Stop recording (finishing the meeting), then ask the server to exit.
     pub fn quit(self: &Arc<Self>) {
+        self.quitting.store(true, Ordering::Release);
         let me = self.clone();
         tokio::spawn(async move {
             if let Some(r) = &me.inner.lock().recording {
@@ -5654,11 +5732,16 @@ impl Daemon {
         let (stop, speech, device, output_device, system, echo_gate, capture_exclude) = {
             let mut guard = self.inner.lock();
             let g = &mut *guard;
+            // Under the lock that reserves the slot, so `quit` sees every recording that started.
+            if self.quitting.load(Ordering::Acquire) {
+                return Err("The app is closing.".into());
+            }
             if g.finishing_meeting.is_some() && g.recording.is_none() {
                 return Err("Finishing the previous transcript. Try again shortly.".into());
             }
-            if let Some(r) = &g.recording {
+            if let Some(r) = &mut g.recording {
                 return Err(if r.stop.load(Ordering::Relaxed) {
+                    r.start_waiting = true;
                     "Finishing the previous transcript. Try again shortly.".into()
                 } else {
                     "Already recording.".into()
@@ -5802,6 +5885,8 @@ impl Daemon {
                                 .iter()
                                 .any(|&(start, end)| start <= since_ms && end > since_ms))),
                 pre: None,
+                ended: None,
+                start_waiting: false,
             });
             g.sound = SoundClock::default();
             g.sound.reset(Instant::now());
@@ -6110,6 +6195,38 @@ impl Daemon {
         Ok(json!({}))
     }
 
+    /// Whether to stop waiting for the transcript of a stopped recording; says so when it is.
+    fn drain_is_over(&self, since_stop: Duration, since_progress: Duration) -> bool {
+        let limits = *self.drain.lock();
+        let g = self.inner.lock();
+        let waiting = g.handoff.is_some()
+            || g.recording.as_ref().is_some_and(|r| {
+                let next_call = r.ended.as_ref().is_some_and(|e| {
+                    g.call.call == "call"
+                        && (e.call.call != "call"
+                            || another_call(
+                                e.call.call_identity.as_deref(),
+                                &e.call.window_class,
+                                &g.call,
+                            ))
+                });
+                r.start_waiting || next_call
+            });
+        let quitting = self.quitting.load(Ordering::Acquire);
+        if !limits.over(since_stop, since_progress, quitting, waiting) {
+            return false;
+        }
+        let mut text =
+            "Transcription did not finish in time, so the end of the transcript may be missing."
+                .to_owned();
+        if g.audio_writer.is_some() {
+            text.push_str(" Transcribe again on the meeting's page can recover it.");
+        }
+        tracing::warn!(event = "drain_cut", quitting, waiting);
+        self.emit("notice", json!({"text": text}));
+        true
+    }
+
     /// Everything on this computer that uses captured audio, with the controls as they are now.
     fn take_audio(
         self: &Arc<Self>,
@@ -6160,7 +6277,9 @@ impl Daemon {
                 config, hints,
             )));
         }
-        let (mut closing, mut done, mut deadline) = (false, false, None);
+        let (mut closing, mut done) = (false, false);
+        // After Stop: when that was, the finished chunks, and when the last one finished.
+        let mut drain = None;
         let mut system_on = true;
         // A new gate starts at generation 0, so a pause made while connecting is seen below.
         let mut pause_seen = 0;
@@ -6192,7 +6311,15 @@ impl Daemon {
             let stopping = stop.load(Ordering::Relaxed);
             if stopping && !closing {
                 closing = true;
-                deadline = Some(Instant::now() + Duration::from_secs(15));
+                let now = Instant::now();
+                drain = Some((now, live.as_ref().map_or(0, LiveTranscriber::finished), now));
+                {
+                    let mut g = self.inner.lock();
+                    let g = &mut *g;
+                    if let Some(r) = &mut g.recording {
+                        r.end(&g.call);
+                    }
+                }
                 if let Some(mut s) = session.take() {
                     // Teardown under the transition lock: waits for a resume in progress, and no
                     // later transition can reopen a source.
@@ -6298,11 +6425,17 @@ impl Daemon {
                 }
             }
             self.answer_pending_question();
-            if closing
-                && ((live.is_none() && connecting.is_none())
-                    || deadline.is_some_and(|d| Instant::now() > d))
-            {
+            if closing && live.is_none() && connecting.is_none() {
                 done = true;
+            }
+            if !done && let Some((stopped, finished, progress)) = &mut drain {
+                let count = live.as_ref().map_or(0, LiveTranscriber::finished);
+                if count != *finished {
+                    (*finished, *progress) = (count, Instant::now());
+                }
+                if self.drain_is_over(stopped.elapsed(), progress.elapsed()) {
+                    done = true;
+                }
             }
             if !done {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -6872,6 +7005,12 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|r| r.stop.swap(true, Ordering::Relaxed));
             g.finishing_meeting = Some(meeting.to_owned());
+            {
+                let g = &mut *g;
+                if let Some(r) = &mut g.recording {
+                    r.end(&g.call);
+                }
+            }
             if !announced {
                 self.emit_state(&g);
             }
@@ -6891,7 +7030,11 @@ impl Daemon {
             // Stored with the end in one statement, so a failure leaves NULL (never discardable).
             // 1 when anything was seen or it was 1 before; 0 only when it was 0 before (or is new)
             // and no calendar lookup for it is pending; otherwise NULL. See `settle_lookup`.
-            let now = now_ms();
+            let now = g
+                .recording
+                .as_ref()
+                .and_then(|r| r.ended.as_ref())
+                .map_or_else(now_ms, |e| e.ms);
             let pending = g.lookups.contains_key(meeting);
             let (signal, deferred) = g.recording.as_ref().map_or((None, false), |r| {
                 let overlaps = |(start, end): (i64, i64)| start < now && end > r.since_ms;
@@ -18788,6 +18931,8 @@ cat "$0.json"
             pause: crate::audio::microphone::PauseGate::new(),
             signal: false,
             pre: None,
+            ended: None,
+            start_waiting: false,
         });
         d.local_only.store(true, Ordering::Relaxed);
         let err = d.handle("record.tap", tap, None).await.unwrap_err();
@@ -22130,6 +22275,8 @@ cat "$0.json"
                 pause: crate::audio::microphone::PauseGate::new(),
                 signal: false,
                 pre: None,
+                ended: None,
+                start_waiting: false,
             });
         }
         // Local-only now: the settings alone say local.
@@ -24213,6 +24360,8 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
             pause: crate::audio::microphone::PauseGate::new(),
             signal: false,
             pre: None,
+            ended: None,
+            start_waiting: false,
         };
         {
             let mut g = d.inner.lock();
@@ -24729,6 +24878,8 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
                 pause: gate.clone(),
                 signal: false,
                 pre: None,
+                ended: None,
+                start_waiting: false,
             });
         }
         let (capture, _queue) = crate::speech::session::ListenSession::with_test_mic(None);
@@ -24918,6 +25069,8 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
                 pause: gate.clone(),
                 signal: false,
                 pre: None,
+                ended: None,
+                start_waiting: false,
             });
         }
         // Not attached to the gate: this checks the capture loop's own view of the pause.
@@ -25009,6 +25162,12 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
                 }
                 block_numbers(heard.into_iter())
             });
+            let mut speech = ProviderConfig::new("deepgram-stt", "test-key", "nova-3");
+            speech.base_url = format!("http://{address}/v1/listen");
+            Self::with(speech, peer).await
+        }
+
+        async fn with(speech: ProviderConfig, peer: tokio::task::JoinHandle<Vec<u32>>) -> Self {
             let d = daemon();
             d.handle(
                 "settings.set",
@@ -25047,13 +25206,13 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
                     pause: gate.clone(),
                     signal: false,
                     pre: None,
+                    ended: None,
+                    start_waiting: false,
                 });
                 d.open_audio_writer(&mut g, &m);
                 m
             };
             let (capture, queue) = crate::speech::session::ListenSession::with_test_mic(None);
-            let mut speech = ProviderConfig::new("deepgram-stt", "test-key", "nova-3");
-            speech.base_url = format!("http://{address}/v1/listen");
             let task = tokio::spawn(d.clone().recording_task(
                 Some(capture),
                 Some(speech),
@@ -25163,6 +25322,267 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
         // Everything up to the hang-up at two seconds, in order.
         assert!(kept.len() >= 36, "{kept:?}");
         assert_eq!(kept, (1..=kept.len() as u32).collect::<Vec<_>>());
+    }
+
+    /// A local speech engine that answers nothing until `open`, then one request per `every`.
+    /// Requests 2 to 4 of a run come back silent.
+    struct Backlog {
+        c: Connecting,
+        open: Arc<AtomicBool>,
+        events: broadcast::Receiver<Value>,
+    }
+
+    impl Backlog {
+        async fn start(every: Duration, limits: DrainLimits) -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let open = Arc::new(AtomicBool::new(false));
+            let turn = Arc::new(std::sync::Mutex::new(0));
+            let gate = open.clone();
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    let (mut socket, gate, turn) = (socket.unwrap(), gate.clone(), turn.clone());
+                    std::thread::spawn(move || {
+                        let mut request = Vec::new();
+                        let mut part = [0; 65536];
+                        let complete = |r: &[u8]| {
+                            let end = r.windows(4).position(|w| w == b"\r\n\r\n")?;
+                            let head = String::from_utf8_lossy(&r[..end]).to_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length: "))?
+                                .parse::<usize>()
+                                .ok()?;
+                            (r.len() >= end + 4 + length).then_some(())
+                        };
+                        while complete(&request).is_none() {
+                            let n = socket.read(&mut part).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&part[..n]);
+                        }
+                        let given_up = Instant::now() + Duration::from_secs(60);
+                        while !gate.load(Ordering::Relaxed) && Instant::now() < given_up {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        let mut turn = turn.lock().unwrap();
+                        std::thread::sleep(every);
+                        *turn += 1;
+                        let text = match *turn {
+                            2..=4 => String::new(),
+                            n => format!("this is spoken sentence {n}"),
+                        };
+                        let body = json!({"text": text}).to_string();
+                        let _ = write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    });
+                }
+            });
+            let mut speech = ProviderConfig::new("openai-compatible-stt", "", "test");
+            speech.base_url = format!("http://{address}/v1");
+            let c = Connecting::with(speech, tokio::spawn(async { Vec::new() })).await;
+            *c.d.drain.lock() = limits;
+            let events = c.d.subscribe();
+            Self { c, open, events }
+        }
+
+        /// Five short sentences with silence between them, each its own chunk.
+        async fn speak(&self) {
+            for _ in 0..5 {
+                for level in [0.3; 6].into_iter().chain([0.0; 15]) {
+                    self.c.queue.lock().unwrap().push(&[level; 800]);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+
+        fn stop(&self) {
+            self.c.d.record_stop().unwrap();
+        }
+
+        async fn ends_within(&mut self, limit: Duration) -> bool {
+            tokio::time::timeout(limit, &mut self.c.task).await.is_ok()
+        }
+
+        fn lines(&self) -> Vec<String> {
+            let g = self.c.d.inner.lock();
+            let lines = meetings::lines(g.db.connection(), &self.c.meeting).unwrap();
+            lines.into_iter().map(|l| l.text).collect()
+        }
+
+        fn told_it_was_cut(&mut self) -> bool {
+            std::iter::from_fn(|| self.events.try_recv().ok()).any(|e| {
+                e["event"] == "notice"
+                    && e["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("end of the transcript may be missing"))
+            })
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(40);
+    const PATIENT: DrainLimits = DrainLimits {
+        total: LONG,
+        stalled: LONG,
+        quitting: LONG,
+        waiting: Duration::from_secs(1),
+    };
+
+    /// #195: whatever was not transcribed 15 seconds after Stop was lost without a word.
+    #[tokio::test]
+    async fn drain_goes_on_while_chunks_finish_even_silent_ones() {
+        // First to last sentence takes 3.2 seconds, longer than a stall.
+        let limits = DrainLimits {
+            stalled: Duration::from_millis(2_500),
+            ..PATIENT
+        };
+        let mut b = Backlog::start(Duration::from_millis(800), limits).await;
+        b.speak().await;
+        b.stop();
+        b.open.store(true, Ordering::Relaxed);
+        assert!(b.ends_within(Duration::from_secs(20)).await);
+        assert_eq!(
+            b.lines(),
+            ["this is spoken sentence 1", "this is spoken sentence 5"]
+        );
+        assert!(!b.told_it_was_cut());
+    }
+
+    #[tokio::test]
+    async fn drain_gives_up_on_a_stuck_engine_and_says_so() {
+        let run = |limits| async move {
+            let mut b = Backlog::start(Duration::ZERO, limits).await;
+            b.speak().await;
+            b.stop();
+            assert!(b.ends_within(Duration::from_secs(5)).await);
+            b.told_it_was_cut()
+        };
+        let short = Duration::from_millis(500);
+        let stalled = run(DrainLimits {
+            stalled: short,
+            waiting: LONG,
+            ..PATIENT
+        });
+        let total = run(DrainLimits {
+            total: short,
+            waiting: LONG,
+            ..PATIENT
+        });
+        assert_eq!(tokio::join!(stalled, total), (true, true));
+    }
+
+    #[tokio::test]
+    async fn drain_is_cut_short_for_a_waiting_recording_only() {
+        let call = |id: &str| {
+            let mut call = classed_call("teams");
+            call.call_identity = Some(id.into());
+            call
+        };
+        // A refused start.
+        let refused = async {
+            let mut b = Backlog::start(Duration::ZERO, PATIENT).await;
+            b.c.d.on_call_reading(call("one"));
+            b.speak().await;
+            b.stop();
+            // The same call, read again.
+            let mut again = call("one");
+            again.window_seq += 1;
+            b.c.d.on_call_reading(again);
+            assert!(
+                !b.ends_within(Duration::from_millis(2_500)).await,
+                "same call"
+            );
+            let start = b.c.d.handle("record.start", json!({}), None).await;
+            assert!(start.unwrap_err().contains("Finishing"));
+            assert!(b.ends_within(Duration::from_secs(5)).await, "refused start");
+        };
+        // Another call after a manual Stop.
+        let next_call = async {
+            let mut b = Backlog::start(Duration::ZERO, PATIENT).await;
+            b.c.d.on_call_reading(call("one"));
+            b.speak().await;
+            b.stop();
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            assert!(!b.c.task.is_finished(), "nobody waits");
+            b.c.d.on_call_reading(call("two"));
+            assert!(b.ends_within(Duration::from_secs(5)).await, "another call");
+        };
+        // Another call that itself ends the recording: a handoff.
+        let handoff = async {
+            let mut b = Backlog::start(Duration::ZERO, PATIENT).await;
+            {
+                let mut g = b.c.d.inner.lock();
+                let r = g.recording.as_mut().unwrap();
+                r.for_call = true;
+                r.call_identity = Some("one".into());
+            }
+            b.speak().await;
+            b.c.d.on_call_reading(call("two"));
+            assert!(b.c.d.inner.lock().handoff.is_some());
+            assert!(b.ends_within(Duration::from_secs(5)).await, "handoff");
+        };
+        tokio::join!(refused, next_call, handoff);
+    }
+
+    #[tokio::test]
+    async fn drain_time_is_not_part_of_the_recording() {
+        let run = |pause: bool| async move {
+            let limits = DrainLimits {
+                stalled: Duration::from_secs(1),
+                ..PATIENT
+            };
+            let mut b = Backlog::start(Duration::ZERO, limits).await;
+            b.c.d.inner.lock().recording.as_mut().unwrap().pre = Some(0);
+            b.speak().await;
+            if pause {
+                b.c.d
+                    .handle("record.pause", json!({"on": true}), None)
+                    .await
+                    .unwrap();
+            }
+            let elapsed = |b: &Backlog| {
+                let g = b.c.d.inner.lock();
+                g.recording.as_ref().unwrap().active().as_secs_f64()
+            };
+            let at = elapsed(&b);
+            if pause {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            b.stop();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // An event that begins while the transcript is still being written.
+            b.c.d.inner.lock().calendar_spans = vec![(now_ms(), now_ms() + 3_600_000)];
+            assert!(b.ends_within(Duration::from_secs(5)).await);
+            let g = b.c.d.inner.lock();
+            assert!((g.last_elapsed - at).abs() < 0.4, "{} {at}", g.last_elapsed);
+            drop(g);
+            assert_eq!(stored_signal(&b.c.d, &b.c.meeting), Some(0));
+        };
+        tokio::join!(run(false), run(true));
+    }
+
+    #[tokio::test]
+    async fn quit_accepts_no_new_recording_and_cuts_the_drain() {
+        let d = daemon();
+        d.quit();
+        let refused = d.handle("record.start", json!({}), None).await;
+        assert!(refused.unwrap_err().contains("closing"));
+
+        let limits = DrainLimits {
+            quitting: Duration::from_millis(500),
+            waiting: LONG,
+            ..PATIENT
+        };
+        let mut b = Backlog::start(Duration::ZERO, limits).await;
+        b.speak().await;
+        b.c.d.quit();
+        assert!(b.ends_within(Duration::from_secs(5)).await);
+        assert!(b.told_it_was_cut());
     }
 
     #[tokio::test]
