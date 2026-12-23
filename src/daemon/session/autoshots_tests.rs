@@ -212,6 +212,27 @@ async fn lock_poll_changes_pause_and_generation() {
     assert_eq!(d.inner.lock().autoshots.as_ref().unwrap().paused, None);
 }
 
+#[tokio::test]
+async fn a_lock_pause_from_a_capture_ends_at_the_next_unlocked_poll() {
+    let d = daemon();
+    let meeting = started(&d).await;
+    d.handle("autoshots.start", json!({}), None).await.unwrap();
+    let generation = d.inner.lock().autoshots.as_ref().unwrap().generation;
+    let paused = || d.inner.lock().autoshots.as_ref().unwrap().paused;
+    d.auto_poll_lock().await;
+    // A capture's own lock check fails; the poll never saw the state change.
+    *d.auto_unlocked.lock() = None;
+    d.inner.lock().autoshots.as_mut().unwrap().last_capture = None;
+    d.auto_capture_once(&meeting, generation).await;
+    assert_eq!(paused(), Some("locked"));
+    *d.auto_unlocked.lock() = Some(Box::new(|| true));
+    d.auto_poll_lock().await;
+    assert_eq!(paused(), None);
+    let elig = d.elig_gen.load(Ordering::Acquire);
+    d.auto_poll_lock().await;
+    assert_eq!(d.elig_gen.load(Ordering::Acquire), elig);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_eligibility_flip_reverted_during_capture_is_discarded() {
     for source in [

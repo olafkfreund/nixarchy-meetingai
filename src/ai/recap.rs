@@ -1013,11 +1013,13 @@ async fn chunk_pending(
         let (owned, series) = (id.to_owned(), series.clone());
         continued.extend(
             db(path, move |db| {
-                meetings::add_chunk(db.connection(), &owned, &chunk)?;
+                // Together: a stored piece is not read again, so its items would be lost.
+                let tx = db.connection().unchecked_transaction()?;
+                meetings::add_chunk(&tx, &owned, &chunk)?;
                 let mut continued = Vec::new();
                 for (item, line, owner, due, earlier) in &stored {
                     let new_item = items::insert(
-                        db.connection(),
+                        &tx,
                         &NewItem {
                             meeting_id: &owned,
                             series_id: series.as_deref(),
@@ -1039,6 +1041,7 @@ async fn chunk_pending(
                         });
                     }
                 }
+                tx.commit()?;
                 Ok(continued)
             })
             .await?,

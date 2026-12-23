@@ -7886,6 +7886,48 @@ async fn retranscribe_keeps_items_speakers_and_drops_old_chunks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_notes_piece_and_its_action_items_are_saved_together_or_not_at_all() {
+    let d = daemon();
+    let m = short_meeting(&d).await;
+    let (address, server) = team_chat_stub(&d).await;
+    let provider = d.inner.lock().settings.chat_provider.clone();
+    let config = d.provider_config(&provider, "").unwrap();
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        c.execute(
+            "UPDATE meetings SET mode=?2 WHERE id=?1",
+            rusqlite::params![m, MeetingMode::TeamMeeting.as_str()],
+        )
+        .unwrap();
+        meetings::add_line(c, &m, "me", None, "send the figures", 0.0, 301.0).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER no_items BEFORE INSERT ON meeting_items
+             BEGIN SELECT RAISE(ABORT,'full'); END",
+        )
+        .unwrap();
+    }
+    crate::ai::recap::maybe_chunk_items(&d.db_path, &m, &config, "en")
+        .await
+        .unwrap_err();
+    let chunks = || meetings::chunks(d.inner.lock().db.connection(), &m).unwrap();
+    assert!(chunks().is_empty(), "a piece without its items was stored");
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch("DROP TRIGGER no_items")
+        .unwrap();
+    crate::ai::recap::maybe_chunk_items(&d.db_path, &m, &config, "en")
+        .await
+        .unwrap();
+    assert_eq!(chunks().len(), 1);
+    assert_eq!(meeting_items(&d, &m).len(), 1);
+    drop(std::net::TcpStream::connect(address).unwrap());
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn retranscribe_then_a_later_regenerate_still_extracts_no_second_copy() {
     let d = daemon();
     let (m, _) = retake_meeting(&d).await;
