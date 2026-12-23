@@ -6456,6 +6456,115 @@ fn generated_questions_that_judge_are_dropped() {
     assert!(!judges("Describe the migration.", Some("rust")));
 }
 
+/// A candidate with one document and one old generated question, and a model that answers `reply`.
+async fn question_bank(reply: Value) -> (Arc<Daemon>, String) {
+    let d = daemon();
+    let candidate = {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let candidate = candidates::create(c, "Workshop Guest").unwrap().id;
+        candidates::add_document(
+            c,
+            &candidate,
+            "cv",
+            "cv.txt",
+            "Led the kiln rebuild project last year.",
+            None,
+            "text/plain",
+        )
+        .unwrap();
+        let source = "Led the kiln rebuild project";
+        candidates::add_question(c, &candidate, "Old question?", source, None).unwrap();
+        candidate
+    };
+    // The stub thread is left to itself: these tests look only at what is stored.
+    reply_test_provider(
+        &d,
+        "interview questions",
+        &reply.to_string(),
+        Duration::ZERO,
+    )
+    .await;
+    (d, candidate)
+}
+
+fn question_texts(d: &Daemon, candidate: &str) -> Vec<String> {
+    let g = d.inner.lock();
+    let stored = candidates::questions(g.db.connection(), candidate).unwrap();
+    stored.into_iter().map(|q| q.text).collect()
+}
+
+fn generated(text: &str) -> Value {
+    json!({"text": text, "source": "Led the kiln rebuild project"})
+}
+
+async fn generate_keeps_the_old_question(reply: Value) {
+    let (d, candidate) = question_bank(reply).await;
+    let result = d.questions_generate(&candidate).await.unwrap();
+    assert_eq!(result["questions"], json!([]));
+    assert_eq!(question_texts(&d, &candidate), ["Old question?"]);
+}
+
+#[tokio::test]
+async fn a_reply_with_empty_text_keeps_the_old_questions() {
+    generate_keeps_the_old_question(json!([generated(" ")])).await;
+}
+
+#[tokio::test]
+async fn a_usable_question_after_the_first_twelve_keeps_the_old_questions() {
+    let unquoted = json!({"text": "Why?", "source": "not a quote from the document"});
+    let mut reply = vec![unquoted; 12];
+    reply.push(generated("Which part was hardest?"));
+    generate_keeps_the_old_question(json!(reply)).await;
+}
+
+#[tokio::test]
+async fn a_judging_reply_keeps_the_old_questions() {
+    let mut entry = generated("Which part was hardest?");
+    entry["competency"] = json!("culture fit");
+    generate_keeps_the_old_question(json!([entry])).await;
+}
+
+#[tokio::test]
+async fn a_failed_save_keeps_exactly_the_old_questions() {
+    let reply = json!([generated("First?"), generated("Second?")]);
+    let (d, candidate) = question_bank(reply).await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_second BEFORE INSERT ON interview_questions
+             WHEN NEW.text = 'Second?' BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    assert!(d.questions_generate(&candidate).await.is_err());
+    assert_eq!(question_texts(&d, &candidate), ["Old question?"]);
+}
+
+#[tokio::test]
+async fn a_usable_reply_replaces_only_the_unused_questions() {
+    let (d, candidate) = question_bank(json!([generated("New question?")])).await;
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        candidates::add_question(c, &candidate, "By hand?", "manual", None).unwrap();
+        let source = "Led the kiln rebuild project";
+        let noted = candidates::add_question(c, &candidate, "Noted?", source, None).unwrap();
+        c.execute(
+            "UPDATE interview_questions SET note = 'seen' WHERE id = ?1",
+            [&noted.id],
+        )
+        .unwrap();
+    }
+    let result = d.questions_generate(&candidate).await.unwrap();
+    assert_eq!(result["dropped"], json!(0));
+    assert_eq!(
+        question_texts(&d, &candidate),
+        ["By hand?", "Noted?", "New question?"]
+    );
+}
+
 #[test]
 fn question_sources_ignore_case_whitespace_and_soft_hyphens() {
     assert_eq!(

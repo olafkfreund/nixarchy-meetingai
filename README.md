@@ -322,7 +322,9 @@ The copilot helps you ask; it never judges the candidate.
 - **Before:** in Settings, Candidate, create the candidate, attach the CV and
   the job description, and generate a question bank. Every question quotes
   the CV or job text it came from; questions whose quote is not in the
-  documents are dropped. Edit, reorder, add and delete freely.
+  documents are dropped. Generating again replaces the generated questions you
+  have not used yet, but only when at least one new question can be used.
+  Edit, reorder, add and delete freely.
 - **During:** a question you say aloud is marked asked; mark questions
   covered or skipped and keep an evidence note for each. After each answer
   you get one to three follow-up probes that quote what the candidate said.
