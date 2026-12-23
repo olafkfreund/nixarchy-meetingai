@@ -317,12 +317,59 @@ Revert the merge commit. Nothing stored changes.
 
 ## Deviations
 
-None yet.
+- The branch holds #208 and #209 before they are on `main`, so that all are tested together.
+- One commit per group (steps 1 and 2, 3 and 4, 5 to 7). A rollback of one step therefore reverts its
+  neighbours too.
+- Step 1: the test client moves to a meeting that has items first; five new phases in the lines
+  harness. `smoke.sh` got new names in existing lists as well as new lines.
+- Step 3: the question before "Restore defaults" also says that unsaved text in the editor is removed
+  (a8851a8); a check agent found that it did not.
+- Step 7: the list of warnings in the plan was not complete. `qmllint` also counts warnings that it
+  does not print: 35 `var` declarations in blocks, which are now `const` or `let`, and one property
+  named `state`, which has a comment that allows it. `shell/Select.qml` changed for this and is not
+  in `files:`. When the lint refuses a file, it prints the reasons as JSON.
 
 ## Evidence
 
-To be filled in per step.
+- 1: d05d299
+- 1 red: `lines and delete-export harness, old shell code` → "FAIL (lines): refusedSettingBack: want True, got False" and 6 more; "refusedNoteBack: False"
+- 2: d05d299
+- 2 red: `shell/tests/lint.sh, before the link change` → "FAIL (lint): openUrlExternally outside Client.qml: Library.qml, NowCard.qml, Transcript.qml"
+- 2 red: `images harness, openAnswerLink passing everything` → file, obsidian and mailto links were opened
+- 3: 96b30d5, a8851a8
+- 3 red: `library and lines harness, old shell code` → "FAIL (library): resetAsks: want True, got False", "FAIL (lines): recipeDeleteAsks: want True, got False"
+- 4: 96b30d5
+- 4 red: `live-shots.sh SCENARIO=show-prompt, old shell code` → "FAIL (show-prompt): Escape or shield"
+- 5: a90660c
+- 5 red: `desktop harness, old shell code` → the notify-send calls had no "--"
+- 6: a90660c
+- 6 red: `nix build .#checks.x86_64-linux.hm-service-options, old module` → "service options not applied"
+- 7: a90660c
+- 7 red: `lint.sh without --max-warnings` → "FAIL (lint): a file with a warning passed"
+- 8: a8851a8
+- 8: `nix build hm-service-options and docs-match` → both build
+- 8: `smoke.sh, call-state.sh, keys.sh and live-shots.sh show-prompt at 100 and 150 percent, on a8851a8` → all exit 0
+- O1: `smoke.sh (images); lint.sh` → passed
+- O2: `smoke.sh (lines, delete-export)` → passed
+- O3: `smoke.sh (lines)` → passed
+- O4: `smoke.sh (lines, library)` → passed
+- O5: `live-shots.sh, SCENARIO=show-prompt` → passed at 100 and 150 percent
+- O6: `smoke.sh (desktop)` → passed
+- O7: `nix build .#checks.x86_64-linux.hm-service-options` → builds
+- O8: `lint.sh` → passed; a file with a warning is refused
+
+Not proven here: a refusal by the real daemon, a real key press or mouse click, a real notification,
+and systemd reading a quoted value on a running unit.
 
 ## Review triage
 
-To be filled in after the diff review.
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- Check agents, groups A and C: 0 findings
+- Check agent, group B: 2 findings: existing test lines were edited, no conflict came of it; the question before "Restore defaults", fixed (a8851a8)
+- claude-diff r1: 6 findings, none blocking
+- claude-diff r1 F1 an evidence note may be sent twice after Enter => deferred: #223
+- claude-diff r1 F2 a settings field left before the reply can send the same value twice => rejected: the value is the same, and at most an error shows twice
+- claude-diff r1 F3 the mouse wheel can still scroll the page under the preview => rejected: O5 is about clicks, and scrolling changes nothing
+- claude-diff r1 F4 the lint rule does not refuse a link handler that calls openLink directly => rejected: no view does this
+- claude-diff r1 F5 shell/Select.qml is not in files: => rejected: already recorded under Deviations
+- claude-diff r1 F6 any refusal ends the answering state of another question => deferred: #223
