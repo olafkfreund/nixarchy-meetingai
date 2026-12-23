@@ -331,6 +331,23 @@ impl Drop for CheckGuard {
     }
 }
 
+/// A `screenshot.capture` that is running, usually an open region picker.
+struct Picking {
+    /// Cleared by Clear and a session change: the result is dropped.
+    wanted: bool,
+    pause_gen: u64,
+}
+
+/// Dropping it (even on a panic) ends the wait for the picker.
+struct PickerGuard(Arc<Daemon>);
+
+impl Drop for PickerGuard {
+    fn drop(&mut self) {
+        self.0.inner.lock().picking = None;
+        self.0.picker_changed.notify_waiters();
+    }
+}
+
 /// Longest notes wait for a voice check, so a stuck one cannot stop them.
 const CHECK_WAIT: Duration = Duration::from_secs(10);
 
@@ -363,6 +380,12 @@ const AUTO_PHRASES: [&str; 9] = [
 
 #[cfg(test)]
 type ChatCapture = Box<dyn Fn() -> Result<CapturedImage, String> + Send + Sync>;
+#[cfg(test)]
+type PickerHook = Arc<
+    dyn Fn() -> futures_util::future::BoxFuture<'static, Result<CapturedImage, String>>
+        + Send
+        + Sync,
+>;
 #[cfg(test)]
 type AutoCapture = Box<dyn Fn(&Target) -> Result<(Vec<u8>, Vec<u8>), String> + Send + Sync>;
 #[cfg(test)]
@@ -710,6 +733,7 @@ struct Inner {
     watch: Watch,
     sources: Vec<Attachment>,
     pending_capture: Option<CapturedImage>,
+    picking: Option<Picking>,
     autoshots: Option<AutoShots>,
     // Recording.
     recording: Option<Recording>,
@@ -837,6 +861,10 @@ pub struct Daemon {
     pub shutdown: Notify,
     /// Bumped by Cancel and a session reset: a `chat.send` still preparing (screenshot delay) drops out.
     send_epoch: AtomicU64,
+    /// The picker closed or is no longer wanted, or `send_epoch` changed.
+    picker_changed: Notify,
+    /// The owner's questions start one at a time, in the order they came.
+    question_gate: tokio::sync::Mutex<()>,
     autoshots_epoch: AtomicU64,
     elig_gen: AtomicU64,
     /// Running chat turns whose provider chain can leave the machine: Cloud stays on while any runs.
@@ -855,6 +883,9 @@ pub struct Daemon {
     recognise_hook: Mutex<Option<RecogniseHook>>,
     #[cfg(test)]
     chat_capture: Mutex<Option<ChatCapture>>,
+    /// Tests: stands in for the region picker of `screenshot.capture`.
+    #[cfg(test)]
+    picker: Mutex<Option<PickerHook>>,
     #[cfg(test)]
     auto_unlocked: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
     #[cfg(test)]
@@ -1990,6 +2021,8 @@ impl Daemon {
             tx,
             shutdown: Notify::new(),
             send_epoch: AtomicU64::new(0),
+            picker_changed: Notify::new(),
+            question_gate: tokio::sync::Mutex::new(()),
             autoshots_epoch: AtomicU64::new(0),
             elig_gen: AtomicU64::new(0),
             remote_turns: Arc::new(AtomicUsize::new(0)),
@@ -2003,6 +2036,8 @@ impl Daemon {
             recognise_hook: Mutex::new(None),
             #[cfg(test)]
             chat_capture: Mutex::new(None),
+            #[cfg(test)]
+            picker: Mutex::new(None),
             #[cfg(test)]
             auto_unlocked: Mutex::new(None),
             #[cfg(test)]
@@ -2055,6 +2090,7 @@ impl Daemon {
                 watch: Watch::default(),
                 sources: Vec::new(),
                 pending_capture: None,
+                picking: None,
                 autoshots: None,
                 recording: None,
                 stopping: None,
@@ -4197,6 +4233,19 @@ impl Daemon {
             .as_ref()
             .map_or_else(|| self.send_epoch.load(Ordering::Relaxed), |(_, e)| *e);
         let cancelled = || Ok(json!({"turn": null, "cancelled": true}));
+        let dropped = || self.send_epoch.load(Ordering::Relaxed) != epoch;
+        // Held until the question has started. An open picker is for the first one in line.
+        let _turn = if agent {
+            None
+        } else {
+            let turn = self.question_gate.lock().await;
+            self.picker_wait(|g| dropped() || !g.picking.as_ref().is_some_and(|p| p.wanted))
+                .await;
+            if dropped() {
+                return cancelled();
+            }
+            Some(turn)
+        };
         let recipe_meeting = args
             .recipe
             .clone()
@@ -4231,6 +4280,9 @@ impl Daemon {
         // The screenshot is taken before the lock: grim/slurp can wait on the user.
         let (want_capture, delay, pause_gen) = {
             let mut g = self.inner.lock();
+            if dropped() {
+                return cancelled();
+            }
             if args.screenshot && Self::paused(&g) {
                 return Err("Recording is paused".into());
             }
@@ -4247,8 +4299,14 @@ impl Daemon {
                 g.pause_gen,
             )
         };
+        // This question's own screenshot; a waiting one may belong to a newer session.
+        let mut own = None;
         if want_capture {
-            tokio::time::sleep(Duration::from_secs(u64::from(delay))).await;
+            let delay = Duration::from_secs(u64::from(delay));
+            let _ = tokio::time::timeout(delay, self.picker_wait(|_| dropped())).await;
+            if dropped() {
+                return cancelled();
+            }
             #[cfg(test)]
             let grabbed = self.chat_capture.lock().as_ref().map_or_else(
                 || Err("Test chat capture is not configured.".into()),
@@ -4256,30 +4314,25 @@ impl Daemon {
             );
             #[cfg(not(test))]
             let grabbed = grab_screen(false).await;
-            if self.send_epoch.load(Ordering::Relaxed) != epoch {
+            if dropped() {
                 return cancelled();
             }
             match grabbed {
-                Ok(image) => {
-                    let mut g = self.inner.lock();
-                    // A pause or resume during the capture drops it.
-                    if g.pause_gen == pause_gen {
-                        g.pending_capture = Some(image);
-                    }
-                }
+                // A pause or resume during the capture drops it.
+                Ok(image) => own = (self.inner.lock().pause_gen == pause_gen).then_some(image),
                 // A failed capture must not hold up the question.
                 Err(error) => self.error(error),
             }
         }
         let image = {
             let mut g = self.inner.lock();
-            if self.send_epoch.load(Ordering::Relaxed) != epoch {
+            if dropped() {
                 return cancelled();
             }
             let image = if agent {
                 None
             } else {
-                g.pending_capture.take()
+                own.or_else(|| g.pending_capture.take())
             };
             if image.is_some() {
                 self.emit_state(&g);
@@ -8111,7 +8164,7 @@ impl Daemon {
         g.transcript.clear();
         g.speaker_names.clear();
         g.sources.clear();
-        g.pending_capture = None;
+        self.drop_capture(g);
         self.autoshots_epoch.fetch_add(1, Ordering::AcqRel);
         g.autoshots = None;
         g.resume_meeting = None;
@@ -8132,18 +8185,36 @@ impl Daemon {
         self.local_only.store(false, Ordering::Relaxed);
     }
 
-    /// An agent's reset keeps the owner's waiting screenshot: it exists nowhere else.
+    /// Drop the waiting screenshot, and the one still being picked.
+    fn drop_capture(&self, g: &mut Inner) {
+        g.pending_capture = None;
+        if let Some(picking) = &mut g.picking {
+            picking.wanted = false;
+        }
+        self.picker_changed.notify_waiters();
+    }
+
+    /// Wait until `done`, checked again whenever the picker or `send_epoch` changes.
+    async fn picker_wait(&self, done: impl Fn(&Inner) -> bool) {
+        loop {
+            let mut changed = std::pin::pin!(self.picker_changed.notified());
+            changed.as_mut().enable();
+            if done(&self.inner.lock()) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// An agent's reset keeps the owner's waiting screenshot, or the one still being picked: it
+    /// exists nowhere else.
     fn reset_session_keeping_capture(&self, g: &mut Inner, agent: bool) {
         g.draft_answer = None;
         g.recipe_turn = None;
-        let kept = if agent {
-            g.pending_capture.take()
-        } else {
-            None
-        };
+        let kept = agent.then(|| (g.pending_capture.take(), g.picking.take()));
         self.reset_session(g);
-        if kept.is_some() {
-            g.pending_capture = kept;
+        if let Some((capture, picking)) = kept {
+            (g.pending_capture, g.picking) = (capture, picking);
         }
     }
 
@@ -11571,6 +11642,7 @@ impl Daemon {
                 let tasks = {
                     let mut g = self.inner.lock();
                     self.send_epoch.fetch_add(1, Ordering::Relaxed);
+                    self.picker_changed.notify_waiters();
                     let tasks = [g.request.take(), g.follow_up_task.take()];
                     self.interrupt(&mut g);
                     tasks
@@ -11594,25 +11666,54 @@ impl Daemon {
             "dictate.stop" => self.dictate_stop().await,
             "screenshot.capture" => {
                 let region = parse::<protocol::RegionArg>(args)?.region;
-                let pause_gen = {
-                    let g = self.inner.lock();
+                let open = {
+                    let mut g = self.inner.lock();
                     if Self::paused(&g) {
                         return Err("Recording is paused".into());
                     }
-                    g.pause_gen
+                    let picking = Picking {
+                        wanted: true,
+                        pause_gen: g.pause_gen,
+                    };
+                    g.picking.replace(picking).is_some()
                 };
-                let image = grab_screen(region).await?;
-                let mut g = self.inner.lock();
-                if g.pause_gen != pause_gen {
-                    return Err("Recording is paused".into());
+                if open {
+                    // One picker at a time: this request shares what is picked in the open one.
+                    self.picker_wait(|g| g.picking.is_none()).await;
+                    return Ok(json!({"capture": self.inner.lock().pending_capture.is_some()}));
                 }
-                g.pending_capture = Some(image);
-                self.emit_state(&g);
-                Ok(json!({"capture": true}))
+                let guard = PickerGuard(self.clone());
+                #[cfg(test)]
+                let hook = self.picker.lock().clone();
+                #[cfg(test)]
+                let image = match hook {
+                    Some(hook) => hook().await,
+                    None => grab_screen(region).await,
+                };
+                #[cfg(not(test))]
+                let image = grab_screen(region).await;
+                let kept = {
+                    let mut g = self.inner.lock();
+                    let pause_gen = g.pause_gen;
+                    match (image, &g.picking) {
+                        (Err(error), _) => Err(error),
+                        (Ok(_), Some(p)) if p.wanted && p.pause_gen != pause_gen => {
+                            Err("Recording is paused".into())
+                        }
+                        (Ok(image), Some(p)) if p.wanted => {
+                            g.pending_capture = Some(image);
+                            self.emit_state(&g);
+                            Ok(true)
+                        }
+                        _ => Ok(false),
+                    }
+                };
+                drop(guard);
+                Ok(json!({"capture": kept?}))
             }
             "capture.clear" => {
                 let mut g = self.inner.lock();
-                g.pending_capture = None;
+                self.drop_capture(&mut g);
                 self.emit_state(&g);
                 Ok(json!({}))
             }
@@ -19203,6 +19304,235 @@ cat "$0.json"
         until("the answer", || !d.inner.lock().chat.is_streaming()).await;
         let g = d.inner.lock();
         assert_eq!((g.turn, g.chat.answer()), (turn, "the answer"));
+    }
+
+    /// A region picker that stays open until the test releases it.
+    struct HeldPicker {
+        opened: Arc<AtomicUsize>,
+        pick: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl HeldPicker {
+        fn new(d: &Daemon) -> Self {
+            let opened = Arc::new(AtomicUsize::new(0));
+            let pick = Arc::new(tokio::sync::Semaphore::new(0));
+            let hook = (opened.clone(), pick.clone());
+            *d.picker.lock() = Some(Arc::new(move || {
+                let (opened, pick) = hook.clone();
+                Box::pin(async move {
+                    opened.fetch_add(1, Ordering::Relaxed);
+                    pick.acquire().await.unwrap().forget();
+                    Ok(CapturedImage {
+                        base64: "AA==".into(),
+                        mime: "image/png",
+                    })
+                })
+            }));
+            Self { opened, pick }
+        }
+
+        fn opened(&self) -> usize {
+            self.opened.load(Ordering::Relaxed)
+        }
+
+        fn pick(&self) {
+            self.pick.add_permits(1);
+        }
+    }
+
+    type Reply = tokio::task::JoinHandle<Result<Value, String>>;
+
+    /// Run a command up to its first wait, as the socket does, and the rest in a task.
+    async fn begun(d: &Arc<Daemon>, cmd: &'static str, args: Value) -> Reply {
+        let d = d.clone();
+        let mut run = Box::pin(async move { d.handle(cmd, args, None).await });
+        match std::future::poll_fn(|cx| std::task::Poll::Ready(run.as_mut().poll(cx))).await {
+            std::task::Poll::Ready(reply) => tokio::spawn(async move { reply }),
+            std::task::Poll::Pending => tokio::spawn(run),
+        }
+    }
+
+    async fn replied(reply: Reply) -> Result<Value, String> {
+        tokio::time::timeout(Duration::from_secs(10), reply)
+            .await
+            .expect("no reply")
+            .unwrap()
+    }
+
+    fn screenshot_waits(d: &Daemon) -> bool {
+        d.inner.lock().pending_capture.is_some()
+    }
+
+    /// #199: a screenshot finished after Clear or New came back into the session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_result_is_dropped_after_clear_or_a_session_change() {
+        for cmd in ["capture.clear", "session.new", "session.restore"] {
+            let d = daemon();
+            let m = short_meeting(&d).await;
+            let picker = HeldPicker::new(&d);
+            let shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+            until("the picker", || picker.opened() == 1).await;
+            d.handle(cmd, json!({"id": m}), None).await.unwrap();
+            picker.pick();
+            assert_eq!(
+                replied(shot).await.unwrap(),
+                json!({"capture": false}),
+                "{cmd}"
+            );
+            assert!(!screenshot_waits(&d), "{cmd}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_result_survives_agents_and_refused_requests_but_not_a_pause() {
+        let d = daemon();
+        let picker = HeldPicker::new(&d);
+        let shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 1).await;
+        for (cmd, args, origin) in [
+            ("screenshot.capture", json!({"region": true}), Some("mcp")),
+            ("screenshot.capture", json!({"region": true}), Some("agent")),
+            ("screenshot.capture", json!({"region": "yes"}), None),
+        ] {
+            assert!(d.handle(cmd, args, origin).await.is_err());
+        }
+        {
+            let mut g = d.inner.lock();
+            d.reset_session_keeping_capture(&mut g, true); // an agent's session.new
+        }
+        picker.pick();
+        assert_eq!(replied(shot).await.unwrap(), json!({"capture": true}));
+        assert!(screenshot_waits(&d));
+
+        d.handle("record.start", json!({}), None).await.unwrap();
+        d.inner.lock().pending_capture = None;
+        let shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 2).await;
+        for on in [true, false] {
+            d.handle("record.pause", json!({"on": on}), None)
+                .await
+                .unwrap();
+        }
+        picker.pick();
+        assert_eq!(replied(shot).await.unwrap_err(), "Recording is paused");
+        assert!(!screenshot_waits(&d));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_opens_once_and_a_second_request_shares_it() {
+        let d = daemon();
+        let picker = HeldPicker::new(&d);
+        let first = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 1).await;
+        // Clear drops the open picker's result; asking again wants it after all.
+        d.handle("capture.clear", json!({}), None).await.unwrap();
+        let second = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        picker.pick();
+        for reply in [first, second] {
+            assert_eq!(replied(reply).await.unwrap(), json!({"capture": true}));
+        }
+        assert_eq!(picker.opened(), 1);
+        assert!(screenshot_waits(&d));
+    }
+
+    /// #199: a question sent while the region was being picked left without the screenshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_holds_questions_in_order_and_the_first_gets_the_image() {
+        let d = daemon();
+        let m = start_meeting(&d, json!({"new": true})).await;
+        let _stub = HeldStub::new(&d).await;
+        let picker = HeldPicker::new(&d);
+        let mut events = d.subscribe();
+        let shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        let one = begun(&d, "chat.send", json!({"text": "zebra one"})).await;
+        let two = begun(&d, "chat.send", json!({"text": "zebra two"})).await;
+        until("the picker", || picker.opened() == 1).await;
+        assert!(!d.inner.lock().chat.is_streaming(), "waits for the picker");
+        picker.pick();
+        replied(shot).await.unwrap();
+        let (one, two) = (replied(one).await.unwrap(), replied(two).await.unwrap());
+        assert!(one["turn"].as_u64().unwrap() < two["turn"].as_u64().unwrap());
+        let mut asked = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if ev["event"] == "answer.started" {
+                asked.push(ev["question"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(asked, ["zebra one", "zebra two"]);
+        let shots = screenshots::list(d.inner.lock().db.connection(), &m).unwrap();
+        let of: Vec<_> = shots.iter().map(|s| s.question.as_str()).collect();
+        assert_eq!(of, ["zebra one"]);
+        assert_eq!(d.inner.lock().turn, two["turn"].as_u64().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_wait_ends_on_cancel_new_and_clear() {
+        for cmd in ["chat.cancel", "session.new", "capture.clear"] {
+            let d = daemon();
+            let stub = HeldStub::new(&d).await;
+            let picker = HeldPicker::new(&d);
+            let _shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+            let asked = begun(&d, "chat.send", json!({"text": "zebra one"})).await;
+            until("the picker", || picker.opened() == 1).await;
+            d.handle(cmd, json!({}), None).await.unwrap();
+            let reply = replied(asked).await.unwrap();
+            if cmd == "capture.clear" {
+                assert!(reply["turn"].is_u64(), "goes out without an image: {reply}");
+                until("the question", || stub.seen("zebra one") == 1).await;
+                assert_eq!(stub.seen("data:image"), 0);
+            } else {
+                assert_eq!(reply["cancelled"], true, "{cmd}: {reply}");
+                assert_eq!(stub.seen("zebra"), 0, "{cmd}");
+                // The next question does not wait for the dropped one.
+                if cmd == "session.new" {
+                    let next = begun(&d, "chat.send", json!({"text": "zebra two"})).await;
+                    assert!(replied(next).await.unwrap()["turn"].is_u64());
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picker_does_not_hold_an_agents_question() {
+        let d = daemon();
+        let stub = HeldStub::new(&d).await;
+        let picker = HeldPicker::new(&d);
+        let _shot = begun(&d, "screenshot.capture", json!({"region": true})).await;
+        until("the picker", || picker.opened() == 1).await;
+        let ask = d.handle("chat.send", json!({"text": "zebra agent"}), Some("mcp"));
+        let reply = tokio::time::timeout(Duration::from_secs(10), ask).await;
+        assert!(reply.unwrap().unwrap()["turn"].is_u64());
+        until("the question", || stub.seen("zebra agent") == 1).await;
+        assert_eq!(stub.seen("data:image"), 0);
+    }
+
+    /// #199: a cancelled question still added its file to the session that replaced its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_question_leaves_nothing_in_the_next_session() {
+        let d = daemon();
+        let _stub = HeldStub::new(&d).await;
+        let file = d.db_path.parent().unwrap().join("notes.txt");
+        std::fs::write(&file, "from the old session").unwrap();
+        let ask = json!({"text": "zebra", "attachments": [file]});
+        let asked = begun(&d, "chat.send", ask).await;
+        d.handle("session.new", json!({}), None).await.unwrap();
+        assert_eq!(replied(asked).await.unwrap()["cancelled"], true);
+        assert!(d.inner.lock().sources.is_empty());
+    }
+
+    /// A question cancelled during its screenshot delay must not hold the next one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_screenshot_delay_ends_at_once() {
+        let d = daemon();
+        let _stub = HeldStub::new(&d).await;
+        *d.chat_capture.lock() = Some(Box::new(|| Err("no screen".into())));
+        d.inner.lock().settings.capture_delay_seconds = 60;
+        let ask = json!({"text": "zebra one", "screenshot": true});
+        let asked = begun(&d, "chat.send", ask).await;
+        d.handle("chat.cancel", json!({}), None).await.unwrap();
+        assert_eq!(replied(asked).await.unwrap()["cancelled"], true);
+        let next = begun(&d, "chat.send", json!({"text": "zebra two"})).await;
+        assert!(replied(next).await.unwrap()["turn"].is_u64());
     }
 
     /// A team meeting with a room aside, a `them` line of speaker 2 named "Ines", an old note

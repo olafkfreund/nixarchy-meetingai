@@ -135,6 +135,7 @@ Revert the merge commit. Nothing is stored in a new form and the protocol is unc
 ## Deviations
 
 - Step 2: the harness gives the events to `Client.onEvent` itself, so `fake-daemon.py` needs no new commands. `refreshItems` also ignores a reply for a meeting that is no longer open (review finding F5).
+- Step 3: `reset_session` keeps its signature. `reset_session_keeping_capture` puts the waiting screenshot and the open picker back after it, in the same lock, as it did for the screenshot. The screenshot delay also ends at once on Cancel, because the next question now waits behind it.
 
 ## Evidence
 
@@ -144,6 +145,10 @@ Revert the merge commit. Nothing is stored in a new form and the protocol is unc
 - O1: `cargo test --lib retranscribe_leaves` → 1 passed (another meeting, a new local-only interview, a chat)
 - 2 red: `smoke.sh` (lines section) on the old `Client.qml` → old and unsaved lines stayed next to the new ones, the quote stayed, and a late page changed the rows
 - 2: `smoke.sh` (lines section) → "lines: correct, bookmark, ask, ... ok"; `lint.sh` → rc 0
+- 3 red: `cargo test --lib -- picker a_cancelled` with only the test hook added → 6 of the new tests failed: a dropped screenshot came back, a second picker opened, questions left without the image, Cancel did not end the waits, and a cancelled question left its file in the next session; the 2 guards passed
+- 3: `cargo test --lib -- picker a_cancelled agent_ capture chat_send screenshot pause` → 128 passed
+- 3: whole library suite → 989 passed, 0 failed, 5 ignored; clippy and fmt clean
+- O4: `cargo test --lib picker_result` → 2 passed
 
 ## Review triage
 
