@@ -6370,7 +6370,7 @@ impl Daemon {
             if !store.has(&m) {
                 return Err("No audio is kept for this meeting.".into());
             }
-            if !store.complete(&m) {
+            if !self.audio_covers(&g, store, &m) {
                 return Err("Audio was not kept for the whole meeting.".into());
             }
             // The meeting's own language, as when it was recorded.
@@ -6630,14 +6630,44 @@ impl Daemon {
         }
     }
 
-    /// Marking failed too: delete the audio rather than keep it looking complete.
+    /// When the mark cannot be written the audio stays: `audio_covers` finds the missing stretch.
     fn mark_incomplete(&self, meeting: &str) {
         if let Some(store) = &self.audio
             && store.mark_incomplete(meeting).is_err()
         {
             tracing::warn!(event = "audio_keep_failed", reason = "mark incomplete");
-            self.delete_audio(meeting);
         }
+    }
+
+    /// Whether every line of the meeting starts where audio was kept, give or take a second.
+    /// After a crash the last minute is missing without any mark (#195).
+    fn audio_covers(
+        &self,
+        g: &Inner,
+        store: &crate::daemon::audio_store::AudioStore,
+        meeting: &str,
+    ) -> bool {
+        if !store.complete(meeting) {
+            return false;
+        }
+        // The minute being recorded is not written yet.
+        if g.audio_writer
+            .as_ref()
+            .is_some_and(|w| w.meeting() == meeting)
+        {
+            return true;
+        }
+        let (Ok(spans), Ok(lines)) = (
+            store.spans(meeting),
+            meetings::lines(g.db.connection(), meeting),
+        ) else {
+            return false;
+        };
+        lines.iter().all(|l| {
+            spans
+                .iter()
+                .any(|(start, end)| (start - 1.0..=end + 1.0).contains(&l.start_time))
+        })
     }
 
     /// Stop keeping `meeting`'s audio and delete what was kept. A failed delete is logged;
@@ -8679,28 +8709,28 @@ impl Daemon {
         {
             return Err("Stop recording before deleting this meeting.".into());
         }
+        // Deleting the current chat resets the session, recording state included.
+        if g.chat.conversation_id() == Some(id) {
+            Self::require_idle(g)?;
+        }
         if g.finishing_meeting.as_deref() == Some(id)
             || g.artifacts.contains_key(id)
             || g.rolling.contains_key(id)
         {
             return Err("The meeting's notes are still processing. Try again shortly.".into());
-        // Deleting the current chat resets the session, recording state included.
-        if g.chat.conversation_id() == Some(id) {
-            Self::require_idle(g)?;
-        }
         }
         Ok(())
     }
 
     fn delete_session_rows(&self, g: &mut Inner, id: &str) -> Result<Value, String> {
         if g.chat.conversation_id() == Some(id) || g.resume_meeting.as_deref() == Some(id) {
+            // Again here: an export-confirmed delete lets go of the lock after its check.
+            Self::require_idle(g)?;
             self.reset_session(g);
         }
         conversations::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         meetings::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         self.drop_audio(g, id);
-            // Again here: an export-confirmed delete lets go of the lock after its check.
-            Self::require_idle(g)?;
         Ok(json!({}))
     }
 
@@ -10134,7 +10164,7 @@ impl Daemon {
         let local = self
             .speech_config(&g.settings, false)
             .is_some_and(|c| stays_local(&c));
-        json!({"kept": true, "complete": store.complete(meeting), "expires_at": expires_at,
+        json!({"kept": true, "complete": self.audio_covers(g, store, meeting), "expires_at": expires_at,
             "retranscribing": g.retranscribing.contains(meeting),
             "engine": engine, "engine_local": local})
     }
@@ -18067,6 +18097,10 @@ cat "$0.json"
             assert!(d.audio.as_ref().unwrap().has(&m), "{value}");
             assert!(d.inner.lock().settings.keep_audio, "{value}");
         }
+        // An emptied field arrives as 0, which would be clamped to one hour.
+        let hours = json!({"key": "audio_keep_hours", "value": 0});
+        assert!(d.handle("settings.set", hours, None).await.is_err());
+        assert_eq!(d.inner.lock().settings.audio_keep_hours, 24);
         keeping(&d, false).await;
         assert!(!d.audio.as_ref().unwrap().has(&m));
     }
@@ -18078,10 +18112,6 @@ cat "$0.json"
         put_audio(&d, &m);
         let scale = |n: u32| json!({"key": "text_scale", "value": n});
         d.handle("settings.set", scale(120), None).await.unwrap();
-        // An emptied field arrives as 0, which would be clamped to one hour.
-        let hours = json!({"key": "audio_keep_hours", "value": 0});
-        assert!(d.handle("settings.set", hours, None).await.is_err());
-        assert_eq!(d.inner.lock().settings.audio_keep_hours, 24);
         assert!(d.audio.as_ref().unwrap().has(&m), "keeping is off");
 
         // The settings cannot be read back after the write.
@@ -18610,6 +18640,58 @@ cat "$0.json"
             "Stop recording first."
         );
         stop_and_settle(&d).await;
+    }
+
+    /// #195: after a crash the last minute's audio is missing, and its lines were deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_refuses_lines_without_kept_audio() {
+        let d = daemon();
+        fake_engine(&d);
+        let (m, _) = retake_meeting(&d).await; // audio at 0-6 s and from 70 s
+        let texts = || -> Vec<String> {
+            let g = d.inner.lock();
+            let lines = meetings::lines(g.db.connection(), &m).unwrap();
+            lines.into_iter().map(|l| l.text).collect()
+        };
+        let retranscribe = || d.handle("meetings.retranscribe", json!({"meeting": m}), None);
+        let complete = || d.audio_info(&d.inner.lock(), &m)["complete"].clone();
+        assert_eq!(complete(), true);
+        for (at, place) in [(30.0, "in a gap"), (500.0, "after the last chunk")] {
+            let line = {
+                let g = d.inner.lock();
+                meetings::add_line(g.db.connection(), &m, "me", None, "lost", at, at + 1.0).unwrap()
+            };
+            let before = texts();
+            assert_eq!(complete(), false, "{place}");
+            assert_eq!(
+                retranscribe().await.unwrap_err(),
+                "Audio was not kept for the whole meeting.",
+                "{place}"
+            );
+            assert_eq!(texts(), before, "{place}");
+            let g = d.inner.lock();
+            g.db.connection()
+                .execute("DELETE FROM meeting_lines WHERE id=?1", [&line])
+                .unwrap();
+        }
+        let mut events = d.subscribe();
+        retranscribe().await.unwrap();
+        let (_, done, _) = retranscribed(&mut events).await;
+        assert!(done.get("error").is_none(), "{done}");
+    }
+
+    /// #195: this deleted the audio that was left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keep_audio_that_cannot_be_marked_incomplete_is_not_deleted() {
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        // A folder in the mark's place: it cannot be written.
+        let dir = d.audio.as_ref().unwrap().folder_for_test(&m);
+        std::fs::create_dir(dir.join("manifest")).unwrap();
+        d.mark_incomplete(&m);
+        assert!(d.audio.as_ref().unwrap().has(&m));
+        assert!(!d.audio.as_ref().unwrap().complete(&m));
     }
 
     /// #195: a language the engine cannot transcribe replaced a good transcript.
@@ -25450,55 +25532,6 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
         m
     }
 
-    #[tokio::test]
-    async fn the_discard_offer_follows_the_end_of_meeting_notes() {
-        let d = daemon();
-        let mut events = d.subscribe();
-        let m = start_meeting(&d, json!({})).await;
-        finish_and_settle(&d, &m).await;
-        assert!(discardable_sent(&mut events, &m));
-
-        // A signal, an interview, or a rolling job still registered: no offer.
-        let d = daemon();
-        let mut events = d.subscribe();
-        let m = start_meeting(&d, json!({})).await;
-        d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
-        finish_and_settle(&d, &m).await;
-        assert!(!discardable_sent(&mut events, &m));
-
-        for mode in ["interviewer", "interview"] {
-            let d = daemon();
-            d.handle(
-                "settings.set",
-                json!({"key":"meeting_mode","value":mode}),
-                None,
-            )
-            .await
-            .unwrap();
-            let mut events = d.subscribe();
-            let m = start_meeting(&d, json!({"consent": true})).await;
-            finish_and_settle(&d, &m).await;
-            assert!(!discardable_sent(&mut events, &m), "{mode}");
-        }
-
-        let d = daemon();
-        let m = short_meeting(&d).await;
-        let mut events = d.subscribe();
-        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Regenerate);
-        drop(job);
-        assert!(!discardable_sent(&mut events, &m));
-        d.inner.lock().rolling.insert(m.clone(), Some(false));
-        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Finalize);
-        drop(job);
-        assert!(!discardable_sent(&mut events, &m));
-        d.inner.lock().rolling.remove(&m);
-        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Finalize);
-        drop(job);
-        assert!(discardable_sent(&mut events, &m));
-    }
-
-    #[tokio::test]
-    async fn notes_get_reports_discardable_only_when_a_discard_would_succeed() {
     /// #195: the delete reset the time offset, so new lines landed on top of the old ones.
     #[tokio::test]
     async fn deleting_the_current_chat_waits_for_the_recording() {
@@ -25551,6 +25584,55 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
         delete(&current).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn the_discard_offer_follows_the_end_of_meeting_notes() {
+        let d = daemon();
+        let mut events = d.subscribe();
+        let m = start_meeting(&d, json!({})).await;
+        finish_and_settle(&d, &m).await;
+        assert!(discardable_sent(&mut events, &m));
+
+        // A signal, an interview, or a rolling job still registered: no offer.
+        let d = daemon();
+        let mut events = d.subscribe();
+        let m = start_meeting(&d, json!({})).await;
+        d.on_call_reading(call_reading(2, "call", now_ms() as f64, "native"));
+        finish_and_settle(&d, &m).await;
+        assert!(!discardable_sent(&mut events, &m));
+
+        for mode in ["interviewer", "interview"] {
+            let d = daemon();
+            d.handle(
+                "settings.set",
+                json!({"key":"meeting_mode","value":mode}),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut events = d.subscribe();
+            let m = start_meeting(&d, json!({"consent": true})).await;
+            finish_and_settle(&d, &m).await;
+            assert!(!discardable_sent(&mut events, &m), "{mode}");
+        }
+
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        let mut events = d.subscribe();
+        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Regenerate);
+        drop(job);
+        assert!(!discardable_sent(&mut events, &m));
+        d.inner.lock().rolling.insert(m.clone(), Some(false));
+        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Finalize);
+        drop(job);
+        assert!(!discardable_sent(&mut events, &m));
+        d.inner.lock().rolling.remove(&m);
+        let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Finalize);
+        drop(job);
+        assert!(discardable_sent(&mut events, &m));
+    }
+
+    #[tokio::test]
+    async fn notes_get_reports_discardable_only_when_a_discard_would_succeed() {
         let d = daemon();
         let m = short_meeting(&d).await;
         let discardable = |d: Arc<Daemon>, m: String| async move {
