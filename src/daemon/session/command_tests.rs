@@ -9602,6 +9602,45 @@ async fn transcript_search_orders_filters_and_names_speakers() {
 }
 
 #[tokio::test]
+async fn meetings_ask_ignores_lower_case_and_capitals_of_all_letters() {
+    let d = daemon();
+    let ok = ask_meeting(
+        &d,
+        "Weekly",
+        "2026-01-01 10:00:00",
+        "OKNOTES",
+        &["OKLINE Åse takes the task"],
+        None,
+    );
+    let local = ask_meeting(
+        &d,
+        "Private",
+        "2026-02-01 10:00:00",
+        "LOCALNOTES",
+        &["LOCALLINE Åse takes the task"],
+        None,
+    );
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let cand = candidates::create(c, "Avery Example").unwrap();
+        candidates::link_meeting(c, &cand.id, &local).unwrap();
+        candidates::set_local_only(c, &cand.id, true).unwrap();
+    }
+    let request = reply_test_provider(&d, "OKLINE", "From [M1].", Duration::ZERO).await;
+    let r = d
+        .handle("meetings.ask", json!({"question": "Åse?"}), None)
+        .await
+        .unwrap();
+    assert_eq!(r["searched"], 1, "{r}");
+    assert_eq!(r["sources"][0]["meeting"], ok);
+    let body = sent_request(request).await;
+    for marker in ["LOCALNOTES", "LOCALLINE", "Private"] {
+        assert!(!body.contains(marker), "{marker} was sent");
+    }
+}
+
+#[tokio::test]
 async fn agent_transcript_search_and_around_hide_local_only_lines() {
     let d = daemon();
     let (ordinary, hidden, ordinary_line, hidden_line) = {

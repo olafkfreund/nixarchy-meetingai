@@ -664,18 +664,14 @@ impl Server {
     )]
     async fn meetings_list(&self, Parameters(a): Parameters<ListArgs>) -> CallToolResult {
         done(request("session.list", json!({})).await.map(|all| {
-            let query = a.query.unwrap_or_default().to_lowercase();
+            let query = crate::db::lower(&a.query.unwrap_or_default());
             let meetings: Vec<Value> = all
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|m| m["kind"] == "meeting")
                 .filter(|m| {
-                    m["title"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .contains(&query)
+                    crate::db::lower(m["title"].as_str().unwrap_or_default()).contains(&query)
                 })
                 .take(a.limit.unwrap_or(20).clamp(1, 100))
                 .cloned()

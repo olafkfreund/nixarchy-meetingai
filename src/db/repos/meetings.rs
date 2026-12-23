@@ -2703,6 +2703,33 @@ mod tests {
     }
 
     #[test]
+    fn search_ignores_lower_case_and_capitals_of_all_letters() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let id = start(c, "Orbit", "", "en", None, MeetingMode::General).unwrap();
+        for text in ["Åse takes the ØSTERS task", "ΟΔΟΣ", "ΠΡΟΟΔΟΣΑ"] {
+            add_line(c, &id, "them", None, text, 1.0, 2.0).unwrap();
+        }
+        let hits = |q: &str| {
+            (
+                search(c, q, 10).unwrap().len(),
+                search_lines(c, q, None, 10).unwrap().len(),
+            )
+        };
+        let found = ["ase", "ΟΔΟΣ", "åse", "østers", "οδος"].map(|q| (q, hits(q)));
+        assert_eq!(
+            found,
+            [
+                ("ase", (0, 0)),
+                ("ΟΔΟΣ", (1, 2)),
+                ("åse", (1, 1)),
+                ("østers", (1, 1)),
+                ("οδος", (1, 2)),
+            ]
+        );
+    }
+
+    #[test]
     #[ignore = "timing for #209, run by hand"]
     fn search_cost() {
         let db = Database::in_memory().unwrap();
