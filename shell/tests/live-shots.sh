@@ -123,7 +123,7 @@ done
 if [ "$scenario" = window-states ]; then sleep 0.4; kill "$qs" 2>/dev/null || true; fi
 wait "$qs" || true
 # QML problems: an ERROR, a binding loop, a TypeError, a ReferenceError, any file.qml:line (our own GEO/PROV/KEY dumps are not problems)
-if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE |VOICE_CMD_|WATCH_ALERT |WATCH_SAVED |SPEAKERS_|SHOW_PROMPT |FALLBACK_TOAST |TEAM_ANSWER '; then echo "FAIL: QML problems above" >&2; exit 1; fi
+if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.err" "$work/qs.out" | grep -avE 'GEO \{|COMPACT \{|PROV |KEY |MINOR |DROP |STOPPING |INACTIVITY |WIN_STATE |VOICE_CMD_|WATCH_ALERT |WATCH_SAVED |SPEAKERS_|SHOW_PROMPT |SHOW_PROMPT_ESC |FALLBACK_TOAST |TEAM_ANSWER '; then echo "FAIL: QML problems above" >&2; exit 1; fi
 case $scenario in
     stopping)
         python3 - "$work/qs.out" "$work/fake.log" <<'PY'
@@ -237,7 +237,14 @@ if not line:
 d = json.loads(line[line.index("SHOW_PROMPT ") + 12:])
 if not (d.get("visible") and "Preview system prompt (live)" in d.get("text", "") and "Preview user prompt [transcript]" in d.get("text", "")):
     sys.exit(f"FAIL (show-prompt): dialog mismatch: {d}")
-print("show-prompt: dialog opened with returned prompt ok")
+line = next((l for l in open(sys.argv[1], errors="replace") if "SHOW_PROMPT_ESC " in l), None)
+if not line:
+    sys.exit("FAIL (show-prompt): no SHOW_PROMPT_ESC dump")
+e = json.loads(line[line.index("SHOW_PROMPT_ESC ") + 16:])
+want = {"shield": True, "first": {"preview": False, "library": True}, "second": {"library": False}, "reopened": True, "closedWithLibrary": True}
+if e != want:
+    sys.exit(f"FAIL (show-prompt): Escape or shield: {e}")
+print("show-prompt: dialog opened with returned prompt ok; Escape, shield and Library close ok")
 PY
         ;;
     fallback-toast)

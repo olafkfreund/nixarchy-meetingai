@@ -441,10 +441,19 @@ ShellRoot {
                 root.press(root.find(card, "recipeItem0"));
                 root.out.recipeEditorFills = root.find(card, "recipeName").text === "Follow-up email";
                 root.press(root.find(card, "recipeDelete"));
+                var kept = root.find(card, "recipeItem0");
+                root.out.recipeDeleteAsks = !!root.find(card, "confirmOk") && !!kept && kept.text === "Follow-up email";
+                root.press(root.find(card, "confirmCancel"));
+                root.press(root.find(card, "recipeDelete"));
+                root.press(root.find(card, "confirmOk"));
             } else if (root.phase === 46) {
                 var d0 = root.find(card, "recipeItem0");
                 root.out.recipeDeleted = !!d0 && d0.text === "Status update";
                 root.press(root.find(card, "recipesReset"));
+                root.out.recipesResetAsks = !!root.find(card, "confirmOk");
+                root.press(root.find(card, "confirmCancel"));
+                root.press(root.find(card, "recipesReset"));
+                root.press(root.find(card, "confirmOk"));
             } else if (root.phase === 47) {
                 var names = [0, 1, 2, 3].map(function(i) { var it = root.find(card, "recipeItem" + i); return it ? String(it.text) : ""; });
                 root.out.recipesRestored = names.join("|") === "Follow-up email|Status update|Added elsewhere|Risks";

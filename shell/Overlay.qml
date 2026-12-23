@@ -25,7 +25,7 @@ Item {
     property string seriesError: ""
     property bool autoShotsAsked: false   // the privacy confirmation is shown once per shell session
     property string autoShotsNotice: ""
-    onLibraryChanged: { backend.libraryOpen = root.library; if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); }); }
+    onLibraryChanged: { backend.libraryOpen = root.library; if (!root.library) root.promptPreviewOpen = false; if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); }); }
     property string previewText: ""
 
     // MarkdownText ignores linkColor and paints links web-blue; inline HTML keeps the theme accent.
@@ -278,7 +278,8 @@ Item {
     function addChip(chip) { composer.addChip(chip); }
     function send() { composer.send(); }
     function escapePressed() {
-        if (root.previewText !== "") root.previewText = "";
+        if (root.promptPreviewOpen && !root.compact) root.promptPreviewOpen = false;
+        else if (root.previewText !== "") root.previewText = "";
         else if (root.library) { if (!lib.back()) root.library = false; }
         else if (root.lastOpen) root.lastOpen = false;
         else root.close();
@@ -1284,6 +1285,7 @@ Item {
                 border.color: Commons.Color.popups.border
                 border.width: Style.normalBorderWidth
                 radius: metrics.radius
+                MouseArea { objectName: "promptPreviewShield"; anchors.fill: parent }   // no click reaches the page below
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: Style.spacing.md

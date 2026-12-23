@@ -720,11 +720,13 @@ Item {
     }
     function resetPrompt() {
         var mode = root.promptMode, kind = root.promptKind;
-        root.error = "";
-        root.client.send("prompts.reset", { mode: mode, kind: kind }, function(r) {
-            if (!r.ok) { root.error = String(r.error); return; }
-            if (mode === root.promptMode && kind === root.promptKind) root.loadPrompt(true);
-        });
+        root.confirmRequested("Replace this prompt with the default text? Your text is removed.", "Reset", function() {
+            root.error = "";
+            root.client.send("prompts.reset", { mode: mode, kind: kind }, function(r) {
+                if (!r.ok) { root.error = String(r.error); return; }
+                if (mode === root.promptMode && kind === root.promptKind) root.loadPrompt(true);
+            });
+        }, null);
     }
 
     property string error: ""   // the last failed request made from here, shown under the search field
@@ -2054,8 +2056,8 @@ Item {
                         spacing: Style.spacing.xs
                         IconButton { objectName: "recipeSave"; ts: root.theme.ts; text: "Save"; onClicked: root.recipeSend("recipes.save", root.recipeSel >= 0 ? { id: root.recipeSel, name: recipeName.text, prompt: recipePrompt.text } : { name: recipeName.text, prompt: recipePrompt.text }, function(d) { if (d && d.id !== undefined) root.recipeSel = d.id; }) }
                         IconButton { objectName: "recipeShowPrompt"; ts: root.theme.ts; text: "Show prompt"; visible: root.recipeSel >= 0; onClicked: root.showPromptRequested("recipe", root.recipeSel) }
-                        IconButton { objectName: "recipeDelete"; ts: root.theme.ts; text: "Delete"; visible: root.recipeSel >= 0; onClicked: root.recipeSend("recipes.delete", { id: root.recipeSel }, function() { root.editRecipe(null); }) }
-                        IconButton { objectName: "recipesReset"; ts: root.theme.ts; text: "Restore defaults"; tooltipText: "Put back the shipped recipes; your own stay"; onClicked: root.recipeSend("recipes.reset", {}, function() { root.editRecipe(null); }) }   // the editor may hold text the reset replaced
+                        IconButton { objectName: "recipeDelete"; ts: root.theme.ts; text: "Delete"; visible: root.recipeSel >= 0; onClicked: { var id = root.recipeSel; var r = root.recipes.find(function(x) { return x.id === id; }); root.confirmRequested("Delete the recipe \"" + (r ? r.name : recipeName.text) + "\"?", "Delete", function() { root.recipeSend("recipes.delete", { id: id }, function() { root.editRecipe(null); }); }, null); } }
+                        IconButton { objectName: "recipesReset"; ts: root.theme.ts; text: "Restore defaults"; tooltipText: "Put back the shipped recipes; your own stay, your changes to the shipped ones do not"; onClicked: root.confirmRequested("Put back the shipped recipes? Your changes to them are replaced; your own recipes stay.", "Restore", function() { root.recipeSend("recipes.reset", {}, function() { root.editRecipe(null); }); }, null) }   // the editor may hold text the reset replaced
                     }
                     UiText { objectName: "recipeError"; visible: root.recipeError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + root.recipeError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
                 }
