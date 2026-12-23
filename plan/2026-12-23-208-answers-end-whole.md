@@ -334,3 +334,5 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: not obtained (quota_exhausted: the codex subscription is out of quota; try later or use another backend)
