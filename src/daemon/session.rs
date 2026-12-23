@@ -6793,15 +6793,26 @@ impl Daemon {
             return Err("No speech found".into());
         }
         lines.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let (job, language, open) = {
-            let mut g = self.inner.lock();
+        let (job, language) = {
+            let mut guard = self.inner.lock();
+            let g = &mut *guard;
             meetings::replace_lines(g.db.connection(), m, &lines)
                 .map_err(|e| format!("Could not replace the transcript: {e}"))?;
-            let open = g.resume_meeting.as_deref() == Some(m) && g.recording.is_none();
-            let job = self.register_notes(&mut g, m, NotesJobKind::Regenerate);
-            (job, g.settings.response_language.clone(), open)
+            self.emit("transcript.replaced", json!({"meeting": m}));
+            if g.resume_meeting.as_deref() == Some(m) {
+                // Only what comes from the lines: the chat and its attachments stay (#199).
+                let duration = meetings::get(g.db.connection(), m)
+                    .ok()
+                    .flatten()
+                    .map_or(0, |r| r.duration_seconds);
+                if let Err(error) = self.load_lines(g, m, duration) {
+                    tracing::warn!(%error, "could not show the new transcript");
+                }
+                Self::refresh_restored_source(g, m);
+            }
+            let job = self.register_notes(g, m, NotesJobKind::Regenerate);
+            (job, g.settings.response_language.clone())
         };
-        self.emit("transcript.replaced", json!({"meeting": m}));
         let notes_failed = "Transcribed again; the notes could not be regenerated";
         let Some(job) = job else {
             return Ok(Some(notes_failed.into()));
@@ -6809,10 +6820,6 @@ impl Daemon {
         let written = self
             .write_meeting_artifacts(job, false, false, &language)
             .await;
-        if open {
-            // The session shows this meeting: load its new lines.
-            let _ = self.session_restore(m, false);
-        }
         Ok((!written).then(|| notes_failed.to_owned()))
     }
 
@@ -8487,6 +8494,29 @@ impl Daemon {
         {
             self.restore_chat(g, &chat)?;
         }
+        self.load_lines(g, id, record.duration_seconds)?;
+        context::add(
+            &mut g.sources,
+            Self::restored_source(g.db.connection(), id, &g.speaker_names)?,
+        )?;
+        g.resume_meeting = Some(id.to_owned());
+        g.series = items::meeting_series(g.db.connection(), id).ok().flatten();
+        // Errors fail the restore rather than switch local-only off, and a chat that already
+        // brought back a local-only candidate keeps it.
+        let candidate =
+            candidates::for_meeting(g.db.connection(), id).map_err(|e| e.to_string())?;
+        if !self.local_only.load(Ordering::Relaxed)
+            || candidate.as_ref().is_some_and(|c| c.local_only)
+        {
+            self.set_candidate(g, candidate.map(|c| c.id));
+        }
+        self.emit_state(g);
+        Ok(json!({"kind": "meeting"}))
+    }
+
+    /// Show the meeting's last 500 lines as the session's transcript, here and in the shell.
+    /// A failed read changes nothing.
+    fn load_lines(&self, g: &mut Inner, id: &str, duration: i64) -> Result<(), String> {
         let lines =
             meetings::recent_lines(g.db.connection(), id, 500).map_err(|e| e.to_string())?;
         let (end_time, last_speaker): (f64, Option<i64>) = g
@@ -8498,13 +8528,14 @@ impl Daemon {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|e| e.to_string())?;
-        g.meeting_offset = end_time.max(record.duration_seconds as f64);
-        g.last_elapsed = g.meeting_offset;
-        g.speaker_offset = last_speaker.map_or(0, |s| s + 1);
-        g.speaker_names =
-            meetings::speaker_names(g.db.connection(), id).map_err(|e| e.to_string())?;
+        let names = meetings::speaker_names(g.db.connection(), id).map_err(|e| e.to_string())?;
         let bookmarked =
             meetings::bookmarked_ids(g.db.connection(), id).map_err(|e| e.to_string())?;
+        g.speaker_names = names;
+        g.transcript.clear();
+        g.meeting_offset = end_time.max(duration as f64);
+        g.last_elapsed = g.meeting_offset;
+        g.speaker_offset = last_speaker.map_or(0, |s| s + 1);
         for line in &lines {
             let (who, speaker, key) = Self::who(&g.speaker_names, &line.who, line.speaker);
             // recent_lines cuts each line at 8 000 characters: the shell must not offer Correct on it.
@@ -8525,23 +8556,7 @@ impl Daemon {
                 t0: line.start_time,
             });
         }
-        context::add(
-            &mut g.sources,
-            Self::restored_source(g.db.connection(), id, &g.speaker_names)?,
-        )?;
-        g.resume_meeting = Some(id.to_owned());
-        g.series = items::meeting_series(g.db.connection(), id).ok().flatten();
-        // Errors fail the restore rather than switch local-only off, and a chat that already
-        // brought back a local-only candidate keeps it.
-        let candidate =
-            candidates::for_meeting(g.db.connection(), id).map_err(|e| e.to_string())?;
-        if !self.local_only.load(Ordering::Relaxed)
-            || candidate.as_ref().is_some_and(|c| c.local_only)
-        {
-            self.set_candidate(g, candidate.map(|c| c.id));
-        }
-        self.emit_state(g);
-        Ok(json!({"kind": "meeting"}))
+        Ok(())
     }
 
     fn restored_source(
@@ -18935,6 +18950,259 @@ cat "$0.json"
             .await
             .unwrap();
         assert_eq!(notes["audio"], json!({"kept": false}));
+    }
+
+    /// A chat provider that answers only when told: a request with the word "zebra" waits for
+    /// `chat`, any other (the notes) for `notes`. It keeps every request.
+    struct HeldStub {
+        chat: Arc<AtomicBool>,
+        notes: Arc<AtomicBool>,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HeldStub {
+        async fn new(d: &Arc<Daemon>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/test", listener.local_addr().unwrap());
+            let stub = Self {
+                chat: Default::default(),
+                notes: Default::default(),
+                requests: Default::default(),
+            };
+            let (chat, notes, requests) =
+                (stub.chat.clone(), stub.notes.clone(), stub.requests.clone());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (chat, notes, requests) = (chat.clone(), notes.clone(), requests.clone());
+                    tokio::spawn(async move {
+                        let (mut request, mut buf) = (Vec::new(), [0; 8192]);
+                        loop {
+                            let count = socket.read(&mut buf).await.unwrap_or(0);
+                            if count == 0 {
+                                return;
+                            }
+                            request.extend_from_slice(&buf[..count]);
+                            let text = String::from_utf8_lossy(&request);
+                            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                                continue;
+                            };
+                            let size = head.to_lowercase().lines().find_map(|line| {
+                                line.strip_prefix("content-length: ")?.parse::<usize>().ok()
+                            });
+                            if body.len() >= size.unwrap() {
+                                break;
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&request).into_owned();
+                        let question = text.contains("zebra");
+                        requests.lock().push(text);
+                        let gate = if question { chat } else { notes };
+                        while !gate.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        let reply = if question {
+                            "the answer"
+                        } else {
+                            "fresh recap"
+                        };
+                        let body = json!({"choices":[{"message":{"content": reply}}]}).to_string();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all((head + &body).as_bytes()).await;
+                    });
+                }
+            });
+            let provider = local_custom(d, "openai", &url).await;
+            d.inner.lock().settings.chat_provider = provider;
+            stub
+        }
+
+        fn seen(&self, marker: &str) -> usize {
+            let requests = self.requests.lock();
+            requests.iter().filter(|r| r.contains(marker)).count()
+        }
+    }
+
+    /// Wait until `done`, at most ten seconds.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn waiting_screenshot(d: &Daemon) {
+        d.inner.lock().pending_capture = Some(CapturedImage {
+            base64: "AA==".into(),
+            mime: "image/png",
+        });
+    }
+
+    /// What a finished "Transcribe again" must leave alone.
+    fn session_facts(d: &Daemon) -> Value {
+        let g = d.inner.lock();
+        json!({
+            "open": g.resume_meeting, "series": g.series, "candidate": g.candidate,
+            "consent": g.consent, "local_only": d.local_only.load(Ordering::Relaxed),
+            "sources": g.sources.iter().map(|s| (&s.id, &s.text)).collect::<Vec<_>>(),
+            "screenshot": g.pending_capture.is_some(), "streaming": g.chat.is_streaming(),
+            "turn": g.turn, "chat": g.chat.conversation_id(),
+            "transcript": g.transcript.iter().map(|e| &e.text).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Every event up to and including `retranscribe.done`.
+    async fn events_until_done(events: &mut broadcast::Receiver<Value>) -> Vec<Value> {
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                let done = ev["event"] == "retranscribe.done";
+                seen.push(ev);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("no retranscribe.done");
+        seen
+    }
+
+    /// The open meeting is being transcribed again and its notes are waiting for the stub.
+    async fn retranscribe_held() -> (Arc<Daemon>, String, HeldStub) {
+        let d = daemon();
+        let (m, _) = retake_meeting(&d).await;
+        d.handle("session.restore", json!({"id": m}), None)
+            .await
+            .unwrap();
+        fake_engine(&d);
+        let stub = HeldStub::new(&d).await;
+        (d, m, stub)
+    }
+
+    /// #199: the old meeting was loaded over whatever the user had opened meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_leaves_a_session_the_user_moved_to_alone() {
+        for to in ["meeting", "candidate", "chat"] {
+            let (d, m, stub) = retranscribe_held().await;
+            let other = ask_meeting(
+                &d,
+                "Comet sync",
+                "2026-01-01 10:00:00",
+                "comet notes",
+                &["comet line"],
+                None,
+            );
+            let (candidate, chat) = {
+                let mut g = d.inner.lock();
+                let g = &mut *g;
+                let c = g.db.connection();
+                let candidate = candidates::create(c, "Avery Example").unwrap().id;
+                candidates::set_local_only(c, &candidate, true).unwrap();
+                g.chat.reset();
+                g.chat.begin(Some(&g.db), "an older question").unwrap();
+                g.chat.finish();
+                let chat = g.chat.conversation_id().unwrap().to_owned();
+                g.chat.reset();
+                (candidate, chat)
+            };
+            d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+                .await
+                .unwrap();
+            until("the notes request", || stub.seen("remote voice") > 0).await;
+            let (cmd, args) = match to {
+                "meeting" => ("session.restore", json!({"id": other})),
+                "chat" => ("session.restore", json!({"id": chat})),
+                _ => ("session.new", json!({"candidate": candidate})),
+            };
+            d.handle(cmd, args, None).await.unwrap();
+            d.handle("chat.send", json!({"text": "a zebra question"}), None)
+                .await
+                .unwrap();
+            until("the question", || stub.seen("a zebra question") > 0).await;
+            {
+                let mut g = d.inner.lock();
+                let source =
+                    Attachment::text("extra".into(), "extra".into(), "an extra source".into());
+                context::add(&mut g.sources, source).unwrap();
+            }
+            waiting_screenshot(&d);
+            let before = session_facts(&d);
+            assert_eq!(before["streaming"], true, "{to}");
+            assert_eq!(before["local_only"], to == "candidate");
+            let mut events = d.subscribe();
+            stub.notes.store(true, Ordering::Relaxed);
+            let seen = events_until_done(&mut events).await;
+            assert_eq!(session_facts(&d), before, "{to}");
+            for event in ["session.reset", "transcript.final"] {
+                assert!(seen.iter().all(|e| e["event"] != event), "{to}: {event}");
+            }
+        }
+    }
+
+    /// #199: staying in the meeting stopped the answer and dropped the attachments.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_shows_new_lines_and_keeps_the_answer() {
+        let (d, m, stub) = retranscribe_held().await;
+        d.handle("chat.send", json!({"text": "a zebra question"}), None)
+            .await
+            .unwrap();
+        until("the question", || stub.seen("a zebra question") > 0).await;
+        {
+            let mut g = d.inner.lock();
+            let source = Attachment::text("extra".into(), "extra".into(), "an extra source".into());
+            context::add(&mut g.sources, source).unwrap();
+        }
+        waiting_screenshot(&d);
+        let turn = d.inner.lock().turn;
+        let mut events = d.subscribe();
+        d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+            .await
+            .unwrap();
+        until("the notes request", || {
+            let requests = stub.requests.lock();
+            requests
+                .iter()
+                .any(|r| !r.contains("zebra") && r.contains("remote voice"))
+        })
+        .await;
+        let restored = |d: &Daemon| {
+            let g = d.inner.lock();
+            let source = g.sources.iter().find(|s| s.id.starts_with("restored-"));
+            source.unwrap().text.clone()
+        };
+        let facts = session_facts(&d);
+        assert_eq!(
+            facts["transcript"],
+            json!(["hello from me", "remote voice", "remote voice"]),
+            "shown before the notes are ready"
+        );
+        assert!(restored(&d).contains("remote voice") && !restored(&d).contains("old late"));
+        assert!(d.inner.lock().meeting_offset >= 72.0);
+        stub.notes.store(true, Ordering::Relaxed);
+        let seen = events_until_done(&mut events).await;
+        let names: Vec<&str> = seen.iter().filter_map(|e| e["event"].as_str()).collect();
+        let at = |name| names.iter().position(|n| *n == name);
+        assert!(at("transcript.replaced").unwrap() < at("transcript.final").unwrap());
+        assert_eq!(
+            names.iter().filter(|n| **n == "transcript.final").count(),
+            3
+        );
+        assert_eq!(at("session.reset"), None);
+        let after = session_facts(&d);
+        assert_eq!(after["streaming"], true);
+        assert_eq!(after["screenshot"], true);
+        assert!(after["sources"].to_string().contains("an extra source"));
+        assert!(restored(&d).contains("fresh recap"), "{}", restored(&d));
+        stub.chat.store(true, Ordering::Relaxed);
+        until("the answer", || !d.inner.lock().chat.is_streaming()).await;
+        let g = d.inner.lock();
+        assert_eq!((g.turn, g.chat.answer()), (turn, "the answer"));
     }
 
     /// A team meeting with a room aside, a `them` line of speaker 2 named "Ines", an old note

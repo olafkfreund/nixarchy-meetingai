@@ -138,7 +138,10 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1 red: `cargo test --lib -- retranscribe_leaves retranscribe_shows` → 0 passed, 2 failed: the old meeting replaced the opened one (no source, screenshot or running answer left), and the old lines stayed until the notes were done
+- 1: `cargo test --lib retranscribe` → 10 passed
+- 1: whole library suite → 981 passed, 0 failed, 5 ignored; clippy and fmt clean
+- O1: `cargo test --lib retranscribe_leaves` → 1 passed (another meeting, a new local-only interview, a chat)
 
 ## Review triage
 
