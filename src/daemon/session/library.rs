@@ -413,17 +413,31 @@ impl Daemon {
         {
             return Err("This interview is local-only".into());
         }
-        if conversations::require_conversation(g.db.connection(), id).is_ok() {
-            self.reset_session_keeping_capture(g, agent);
-            self.emit("session.reset", json!({}));
-            self.restore_chat(g, id)?;
-            return Ok(json!({"kind": "chat"}));
-        }
-        let record = meetings::get(g.db.connection(), id)
-            .map_err(|e| e.to_string())?
-            .ok_or("This session no longer exists.")?;
+        let record = if conversations::require_conversation(g.db.connection(), id).is_ok() {
+            None
+        } else {
+            let record = meetings::get(g.db.connection(), id).map_err(|e| e.to_string())?;
+            Some(record.ok_or("This session no longer exists.")?)
+        };
         self.reset_session_keeping_capture(g, agent);
         self.emit("session.reset", json!({}));
+        let kind = if record.is_some() { "meeting" } else { "chat" };
+        let loaded = match record {
+            Some(record) => self.load_meeting(g, id, record),
+            None => self.restore_chat(g, id),
+        };
+        // Also when loading failed: the reset already left the previous session.
+        self.emit_state(g);
+        loaded.map(|()| json!({"kind": kind}))
+    }
+
+    /// The part of `session_restore` after the reset, for a meeting.
+    fn load_meeting(
+        &self,
+        g: &mut Inner,
+        id: &str,
+        record: meetings::MeetingRecord,
+    ) -> Result<(), String> {
         g.meeting_language = record.language;
         if let Some(chat) =
             sessions::meeting_chat(g.db.connection(), id).map_err(|e| e.to_string())?
@@ -433,21 +447,21 @@ impl Daemon {
         self.load_lines(g, id, record.duration_seconds)?;
         let source = Self::restored_source(g.db.connection(), id, &g.speaker_names)?;
         if let Some(source) = Self::replace_restored_source(g, source) {
-            context::add(&mut g.sources, source)?;
+            // Without the size check: the app's own summary never blocks a reopen (#214).
+            g.sources.insert(0, source);
         }
-        g.resume_meeting = Some(id.to_owned());
-        g.series = items::meeting_series(g.db.connection(), id).ok().flatten();
         // Errors fail the restore rather than switch local-only off, and a chat that already
         // brought back a local-only candidate keeps it.
         let candidate =
             candidates::for_meeting(g.db.connection(), id).map_err(|e| e.to_string())?;
+        g.resume_meeting = Some(id.to_owned());
+        g.series = items::meeting_series(g.db.connection(), id).ok().flatten();
         if !self.local_only.load(Ordering::Relaxed)
             || candidate.as_ref().is_some_and(|c| c.local_only)
         {
             self.set_candidate(g, candidate.map(|c| c.id));
         }
-        self.emit_state(g);
-        Ok(json!({"kind": "meeting"}))
+        Ok(())
     }
 
     /// Show the meeting's last 500 lines as the session's transcript, here and in the shell.
@@ -1016,6 +1030,8 @@ impl Daemon {
             // Again here: an export-confirmed delete lets go of the lock after its check.
             Self::require_idle(g)?;
             self.reset_session(g);
+            self.emit("session.reset", json!({}));
+            self.emit_state(g);
         }
         conversations::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         meetings::delete(g.db.connection(), id).map_err(|e| e.to_string())?;

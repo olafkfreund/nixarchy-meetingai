@@ -16107,6 +16107,29 @@ async fn deleting_the_current_chat_waits_for_the_recording() {
 }
 
 #[tokio::test]
+async fn deleting_the_open_meeting_empties_the_panel() {
+    let mut kept = Vec::new();
+    for cmd in ["session.delete", "session.discard"] {
+        let d = daemon();
+        let other = short_meeting(&d).await;
+        d.handle("session.new", json!({}), None).await.unwrap();
+        let m = short_meeting(&d).await;
+        d.session_restore(&m, false).unwrap();
+        let mut events = d.subscribe();
+        d.handle(cmd, json!({"id": other}), None).await.unwrap();
+        assert!(
+            !drain_names(&mut events).contains(&"session.reset".to_owned()),
+            "{cmd}: another meeting is open"
+        );
+        d.handle(cmd, json!({"id": m}), None).await.unwrap();
+        if state_after(&mut events, "session.reset") != Some(Value::Null) {
+            kept.push(cmd);
+        }
+    }
+    assert!(kept.is_empty(), "the panel keeps the meeting: {kept:?}");
+}
+
+#[tokio::test]
 async fn the_discard_offer_follows_the_end_of_meeting_notes() {
     let d = daemon();
     let mut events = d.subscribe();
@@ -16646,6 +16669,104 @@ async fn reopened_meeting_with_a_grown_snapshot_opens_twice() {
         }
         save_chat_of(&d, &m);
         d.reset_session(&mut d.inner.lock());
+    }
+}
+
+#[tokio::test]
+async fn reopened_meeting_with_full_sources_keeps_them_all() {
+    for (count, size) in [
+        (context::MAX_ATTACHMENTS, 10),
+        (4, context::MAX_TOTAL_CHARS / 4),
+    ] {
+        let d = daemon();
+        let m = ask_meeting(&d, "Full", "2026-01-01 10:00:00", "a", &["a line"], None);
+        for n in 0..count {
+            let user = Attachment::text(format!("user-{n}"), "user.txt".into(), "u".repeat(size));
+            context::add(&mut d.inner.lock().sources, user).unwrap();
+        }
+        for round in ["first", "second"] {
+            save_chat_of(&d, &m);
+            d.reset_session(&mut d.inner.lock());
+            d.session_restore(&m, false)
+                .unwrap_or_else(|e| panic!("{count} sources, {round} opening: {e}"));
+            assert_eq!(snapshots(&d).len(), 1, "{count} sources, {round}");
+            let g = d.inner.lock();
+            assert_eq!(g.resume_meeting.as_deref(), Some(m.as_str()));
+            let own = g.sources.iter().filter(|s| s.id.starts_with("user-"));
+            assert_eq!(own.count(), count, "{round}: every source is kept");
+        }
+    }
+}
+
+/// The events so far: their names, and `meeting` of the last `state` if it came after `name`.
+fn state_after(events: &mut broadcast::Receiver<Value>, name: &str) -> Option<Value> {
+    let all: Vec<Value> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let at = all.iter().rposition(|e| e["event"] == name)?;
+    let state = all[at..].iter().rfind(|e| e["event"] == "state")?;
+    Some(state["meeting"].clone())
+}
+
+#[tokio::test]
+async fn reopened_meeting_is_left_when_its_chat_is_opened() {
+    let d = daemon();
+    let (m, chat) = left_meeting_with_chat(&d, Vec::new());
+    d.session_restore(&m, false).unwrap();
+    let mut events = d.subscribe();
+    d.handle("session.restore", json!({"id": chat}), None)
+        .await
+        .unwrap();
+    assert_eq!(state_after(&mut events, "history"), Some(Value::Null));
+}
+
+#[tokio::test]
+async fn reopened_meeting_is_left_when_the_next_one_fails_to_load() {
+    let d = daemon();
+    let (m, chat) = left_meeting_with_chat(&d, Vec::new());
+    let next = ask_meeting(&d, "Next", "2026-01-02 10:00:00", "b", &["b line"], None);
+    let sql = |sql: &str| {
+        let g = d.inner.lock();
+        g.db.connection().execute_batch(sql).unwrap();
+    };
+    let mut without_state = Vec::new();
+    for (table, id) in [
+        ("meeting_speakers", &next),
+        ("candidates", &next),
+        ("candidate_conversations", &chat),
+    ] {
+        d.session_restore(&m, false).unwrap();
+        let mut events = d.subscribe();
+        sql(&format!("ALTER TABLE {table} RENAME TO away"));
+        let result = d.handle("session.restore", json!({"id": id}), None).await;
+        sql(&format!("ALTER TABLE away RENAME TO {table}"));
+        assert!(result.unwrap_err().contains(table));
+        if state_after(&mut events, "session.reset") != Some(Value::Null) {
+            without_state.push(table);
+        }
+    }
+    assert!(without_state.is_empty(), "no state: {without_state:?}");
+
+    d.session_restore(&m, false).unwrap();
+    let mut events = d.subscribe();
+    d.handle("session.restore", json!({"id": "unknown"}), None)
+        .await
+        .unwrap_err();
+    assert!(drain_names(&mut events).is_empty(), "nothing was left");
+}
+
+#[tokio::test]
+async fn reopened_meeting_snapshot_follows_a_speaker_rename() {
+    let d = daemon();
+    let m = ask_meeting(&d, "Names", "2026-01-01 10:00:00", "a", &["a line"], None);
+    d.session_restore(&m, false).unwrap();
+    for (name, now, before) in [
+        ("Ada", "Ada: ", "Speaker 1: "),
+        ("", "Speaker 1: ", "Ada: "),
+    ] {
+        d.handle("speakers.rename", json!({"key": "0", "name": name}), None)
+            .await
+            .unwrap();
+        let text = &snapshots(&d)[0].1;
+        assert!(text.contains(now) && !text.contains(before), "{text}");
     }
 }
 

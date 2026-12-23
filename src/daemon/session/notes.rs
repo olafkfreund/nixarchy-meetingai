@@ -363,6 +363,7 @@ impl Daemon {
             } else {
                 g.speaker_names.insert(key.to_owned(), name.clone());
             }
+            Self::refresh_restored_source(g, &meeting);
         }
         drop(guard);
         if agent {
