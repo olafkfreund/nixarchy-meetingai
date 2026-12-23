@@ -134,7 +134,7 @@ Revert the merge commit. Nothing is stored in a new form and the protocol is unc
 
 ## Deviations
 
-None yet.
+- Step 2: the harness gives the events to `Client.onEvent` itself, so `fake-daemon.py` needs no new commands. `refreshItems` also ignores a reply for a meeting that is no longer open (review finding F5).
 
 ## Evidence
 
@@ -142,6 +142,8 @@ None yet.
 - 1: `cargo test --lib retranscribe` → 10 passed
 - 1: whole library suite → 981 passed, 0 failed, 5 ignored; clippy and fmt clean
 - O1: `cargo test --lib retranscribe_leaves` → 1 passed (another meeting, a new local-only interview, a chat)
+- 2 red: `smoke.sh` (lines section) on the old `Client.qml` → old and unsaved lines stayed next to the new ones, the quote stayed, and a late page changed the rows
+- 2: `smoke.sh` (lines section) → "lines: correct, bookmark, ask, ... ok"; `lint.sh` → rc 0
 
 ## Review triage
 

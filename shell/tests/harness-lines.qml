@@ -545,6 +545,30 @@ ShellRoot {
                 var cleared = root.find(card, "projectFolderState");
                 // find() skips hidden items: Clear is gone once there is no folder.
                 root.out.folderCleared = !!cleared && cleared.text === "No folder" && !root.find(card, "clearProjectFolder");
+                // #199: transcribed again while open. Old lines go, chat rows and the answer stay.
+                var ids = function() { var r = []; for (var i = 0; i < c.transcript.count; i++) r.push(c.transcript.get(i).who + ":" + c.transcript.get(i).body); return r.join("|"); };
+                var said = function(id, text) { return { event: "transcript.final", who: "system", speaker: "Them", text: text, t0: 1, t1: 2, id: id }; };
+                c.onEvent({ event: "session.reset" });
+                c.state = Object.assign({}, c.state, { meeting: "1" });
+                c.onEvent(said("old-1", "old one"));
+                c.onEvent({ event: "history", rows: [{ who: "question", text: "asked before" }, { who: "answer", text: "answered before" }] });
+                c.onEvent(said("old-2", "old two"));
+                c.onEvent(said(undefined, "never saved"));
+                c.onEvent({ event: "transcript.partial", who: "system", text: "half a" });
+                c.now = Object.assign({}, c.now, { turn: 7, body: "still here" });
+                c.quote = { line: "old-2", label: "old two" };
+                c.onEvent({ event: "transcript.replaced", meeting: "2" });
+                root.out.otherMeetingKept = ids().indexOf("old two") >= 0 && c.quote !== null;
+                c.openLine("not-loaded");   // its reply comes after the replacement
+                c.rebuild();
+                c.onEvent({ event: "transcript.replaced", meeting: "1" });
+                ["new one", "new two", "new three"].forEach(function(t, n) { c.onEvent(said("new-" + n, t)); });
+                root.out.replacedRows = ids();
+                root.out.replacedKeepsNow = c.now.body === "still here" && c.now.changedAfter === true && c.quote === null;
+            } else if (root.phase === 83) {
+                var late = [];
+                for (var li = 0; li < c.transcript.count; li++) late.push(c.transcript.get(li).body);
+                root.out.lateReplyIgnored = late.join("|") === "asked before|answered before|new one|new two|new three" && !c.viewingPast;
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }

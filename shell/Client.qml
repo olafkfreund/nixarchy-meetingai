@@ -81,6 +81,7 @@ Item {
     signal lineRequested(string id)   // Transcript scrolls to the row and flashes it
     property bool viewingPast: false  // the rows are a window around a searched line: live lines are counted, not shown
     property int pastNew: 0
+    property int rowsEpoch: 0         // raised when the rows start over: a transcript reply asked for before that is dropped
     // {meeting, id}: jump once the restore's state event names that meeting (its lines are replayed by then)
     property var pendingJump: null
     readonly property string currentMeeting: String(state.meeting || "")
@@ -206,7 +207,7 @@ Item {
     function openLink(url) { root.opener(String(url)); }
 
     function refreshItems(meeting) {
-        root.send("items.list", { meeting: meeting }, function(r) { if (r.ok) root.setItems(r.data || []); });
+        root.send("items.list", { meeting: meeting }, function(r) { if (r.ok && root.currentMeeting === String(meeting)) root.setItems(r.data || []); });
     }
 
     // Optimistic: the daemon's items.updated refetch settles it.
@@ -284,6 +285,7 @@ Item {
 
     // Everything the daemon's current session owns; also what a lost connection leaves behind.
     function resetSession() {
+        root.rowsEpoch++;
         lines.clear();
         root.quote = null;
         root.viewingPast = false; root.pastNew = 0;
@@ -300,10 +302,11 @@ Item {
     // the next delta says which turn it is. Pages of 500 lines; the cap keeps the newest.
     function rebuild() {
         root.viewingPast = false; root.pastNew = 0;
+        var epoch = root.rowsEpoch;
         var page = function(after, first) {
             root.send("transcript.get", { after_line: after, limit: root.maxLines }, function(r) {
                 var rows = r.ok && r.data ? r.data.lines : undefined;
-                if (!Array.isArray(rows)) return;
+                if (!Array.isArray(rows) || root.rowsEpoch !== epoch) return;
                 if (first) lines.clear();
                 root.addServerRows(rows);
                 if (rows.length >= root.maxLines) page(rows[rows.length - 1].line, false);
@@ -331,10 +334,10 @@ Item {
     // Jump to a line: in the loaded rows, or in a window of 200 rows around it.
     function openLine(id) {
         for (var i = 0; i < lines.count; i++) if (lines.get(i).lineId === id) { root.lineRequested(id); return; }
-        var m = root.currentMeeting;
+        var m = root.currentMeeting, epoch = root.rowsEpoch;
         root.send("transcript.get", { around: id, limit: 200 }, function(r) {
             var rows = r.ok && r.data ? r.data.lines : undefined;
-            if (!Array.isArray(rows) || root.currentMeeting !== m) return;
+            if (!Array.isArray(rows) || root.currentMeeting !== m || root.rowsEpoch !== epoch) return;
             lines.clear();
             root.addServerRows(rows);
             root.viewingPast = true;
@@ -415,6 +418,19 @@ Item {
         case "levels": root.micLevel = Number(ev.mic) || 0; root.systemLevel = Number(ev.system) || 0; root.levels(root.micLevel, root.systemLevel); break;
         case "transcript.partial": root.pushLine(ev, true); break;
         case "transcript.final": root.pushLine(ev, false); break;
+        case "transcript.replaced":   // transcribed again (#199): the new lines follow as transcript.final; questions and answers stay
+            if (String(ev.meeting || "") !== root.currentMeeting) break;
+            root.rowsEpoch++;
+            root.viewingPast = false; root.pastNew = 0;
+            root.quote = null; root.earlierItem = null;
+            if (root.lastAsk && root.lastAsk.line) root.lastAsk = Object.assign({}, root.lastAsk, { line: "" });
+            for (var o = lines.count - 1; o >= 0; o--) {
+                if (["asked", "answer", "notice", "error"].indexOf(lines.get(o).who) < 0) lines.remove(o);
+                else if (lines.get(o).who === "answer") lines.setProperty(o, "changedAfter", true);
+            }
+            if (root.now.body !== "") root.now = Object.assign({}, root.now, { changedAfter: true });
+            root.refreshItems(ev.meeting);
+            break;
         case "transcript.relabel":
             if (String(ev.meeting || "") !== root.currentMeeting) break;
             for (var r = lines.count - 1; r >= 0; r--) {
