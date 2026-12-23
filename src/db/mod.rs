@@ -16,7 +16,7 @@ pub use repos::settings;
 pub use repos::voice;
 pub use schema::seed;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, functions::FunctionFlags, types::ValueRef};
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +38,36 @@ pub(crate) fn ready() {
     STARTED.call_once(|| drop(Connection::open_in_memory()));
 }
 
+/// Lower case for all letters. A capital sigma at the end of a word becomes "ς" and elsewhere
+/// "σ", so a search would miss one of them.
+pub fn lower(text: &str) -> String {
+    let text = text.to_lowercase();
+    if text.contains('ς') {
+        text.replace('ς', "σ")
+    } else {
+        text
+    }
+}
+
+/// SQLite's own `lower` knows only a to z.
+fn register_lower(c: &Connection) -> rusqlite::Result<()> {
+    c.create_scalar_function(
+        "lower",
+        1,
+        // Deterministic: `lower(?1)` is worked out once per query, not for every row.
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            Ok(match ctx.get_raw(0) {
+                ValueRef::Null => None,
+                // Lossy, so one bad row cannot fail a search.
+                value => Some(lower(&String::from_utf8_lossy(value.as_bytes()?))),
+            })
+        },
+    )
+}
+
 pub struct Database {
     connection: Connection,
 }
@@ -56,6 +86,7 @@ impl Database {
     /// Unlock a database `open` already prepared: per-connection pragmas only, no schema work.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let (connection, _) = encryption::open(path.as_ref())?;
+        register_lower(&connection)?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
         Ok(Self { connection })
     }
@@ -78,6 +109,7 @@ impl Database {
     }
 
     fn prepare(connection: Connection) -> Result<Self> {
+        register_lower(&connection)?;
         connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
         connection.execute_batch(schema::SCHEMA)?;
         // One writer at a time: concurrent first opens (daemon, MCP, tests) otherwise both
@@ -711,6 +743,37 @@ mod tests {
             })
             .unwrap();
         assert_eq!(title, "Kept");
+    }
+
+    #[test]
+    fn lower_case_covers_all_letters_on_every_connection() {
+        let dir = std::env::temp_dir().join(format!("nm-lower-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("h.db");
+        let lowered = [
+            Database::in_memory().unwrap(),
+            Database::open(&path).unwrap(),
+            Database::open_existing(&path).unwrap(),
+        ]
+        .map(|db| {
+            db.connection()
+                .query_row("SELECT lower('ÅSE'),lower(NULL)", [], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .unwrap()
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(lowered, [(); 3].map(|()| ("åse".to_owned(), None)));
+    }
+
+    #[test]
+    fn lower_case_reads_text_that_is_not_utf8() {
+        let db = Database::in_memory().unwrap();
+        let text: String = db
+            .connection()
+            .query_row("SELECT lower(CAST(x'C385FF' AS TEXT))", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(text, "å\u{fffd}");
     }
 
     #[test]

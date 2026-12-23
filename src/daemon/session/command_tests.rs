@@ -581,10 +581,6 @@ async fn fallback_server(
     streaming: bool,
     before_reply: impl Fn() + Send + 'static,
 ) -> (String, Arc<AtomicUsize>) {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/test", listener.local_addr().unwrap());
     let body = if streaming {
         format!(
             "data: {}\n\ndata: [DONE]\n\n",
@@ -593,6 +589,19 @@ async fn fallback_server(
     } else {
         json!({"choices":[{"message":{"content":reply}}]}).to_string()
     };
+    body_server(status, body, before_reply).await
+}
+
+/// Answers every request with `body` as it is, and counts them.
+async fn body_server(
+    status: u16,
+    body: String,
+    before_reply: impl Fn() + Send + 'static,
+) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
     let response = format!(
         "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len(),
@@ -746,6 +755,173 @@ async fn fallback_rolling_notes_stop_on_400() {
             .unwrap()
             .is_empty()
     );
+}
+
+const CUT_OFF: &str = "the answer was cut off at the provider's length limit";
+
+/// A chosen provider whose reply stops at the length limit, with a working one after it.
+/// Returns both request counts.
+async fn cut_off_providers(
+    d: &Arc<Daemon>,
+    streaming: bool,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let body = if streaming {
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":"The dishes go"}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"length"}]})
+        )
+    } else {
+        json!({"choices":[{"message":{"content":"The dishes go"},"finish_reason":"length"}]})
+            .to_string()
+    };
+    let (url, first) = body_server(200, body, || {}).await;
+    let primary = local_custom(d, "openai", &url).await;
+    let mut custom = credentials::load(&d.vault, Kind::Chat, &primary)
+        .unwrap()
+        .unwrap();
+    custom.custom.as_mut().unwrap().streaming = streaming;
+    credentials::save(&d.vault, &custom).unwrap();
+    let (url, second) = fallback_server(200, "A whole answer.", true, || {}).await;
+    let mut cloud = credentials::Credential::chat("ollama-cloud", "invented-key");
+    cloud.base_url = url;
+    credentials::save(&d.vault, &cloud).unwrap();
+    d.inner.lock().settings.chat_provider = primary;
+    (first, second)
+}
+
+/// Asks in a named chat and returns the error event and the saved answer.
+async fn cut_off_question(d: &Arc<Daemon>) -> (Value, String) {
+    let chat = seed_finished_chat(&mut d.inner.lock(), "What went into the ceramic kiln?");
+    {
+        let mut g = d.inner.lock();
+        g.named_conversations.push(chat.clone());
+        g.settings.smart_follow_ups = false;
+    }
+    let mut events = d.subscribe();
+    d.handle(
+        "chat.send",
+        json!({"text": "When will the dishes cool?"}),
+        None,
+    )
+    .await
+    .unwrap();
+    let event = wait_for_event(&mut events, "answer.error").await;
+    let g = d.inner.lock();
+    let saved = crate::db::conversations::messages(g.db.connection(), &chat)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .content;
+    (event, saved)
+}
+
+#[tokio::test]
+async fn a_cut_off_answer_keeps_its_text_and_asks_no_other_provider() {
+    for streaming in [false, true] {
+        let d = daemon();
+        let (first, second) = cut_off_providers(&d, streaming).await;
+        let (event, saved) = cut_off_question(&d).await;
+        assert_eq!(
+            saved,
+            format!("The dishes go\n\n[Answer stopped before completion: {CUT_OFF}]")
+        );
+        assert_eq!(
+            event["message"],
+            format!("The answer is incomplete: {CUT_OFF}")
+        );
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(second.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_cut_off_checked_interview_answer_shows_no_partial_text() {
+    let d = daemon();
+    let (_, second) = cut_off_providers(&d, false).await;
+    d.inner.lock().settings.meeting_mode = MeetingMode::Interviewer;
+    let (event, saved) = cut_off_question(&d).await;
+    assert_eq!(
+        saved,
+        format!("No answer could be obtained from the provider ({CUT_OFF}).")
+    );
+    assert_eq!(
+        event["message"],
+        format!("Couldn't get an answer: {CUT_OFF}")
+    );
+    assert_eq!(second.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn cut_off_final_notes_fail_and_keep_the_earlier_ones() {
+    let d = daemon();
+    let meeting = ask_meeting(
+        &d,
+        "Workshop",
+        "2026-01-01 10:00:00",
+        "Earlier notes.",
+        &["The kiln is ready.", "Load the dishes.", "Close the kiln."],
+        None,
+    );
+    let (_, second) = cut_off_providers(&d, false).await;
+    d.finish_meeting_artifacts(&meeting, false, true).await;
+    let notes = d.notes_get(&meeting).unwrap();
+    assert_eq!(notes["status"], "failed");
+    assert_eq!(notes["text"], "Earlier notes.");
+    assert_eq!(notes["error"], CUT_OFF);
+    assert_eq!(second.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_cut_off_notes_piece_waits_before_the_next_try() {
+    let d = daemon();
+    let meeting = fallback_rolling_meeting(&d);
+    let (first, second) = cut_off_providers(&d, false).await;
+    let chunk = async |meeting: &str| {
+        d.spawn_chunk(meeting.to_owned());
+        fallback_rolling_done(&d, meeting).await;
+    };
+    for _ in 0..3 {
+        chunk(&meeting).await;
+    }
+    assert_eq!(first.load(Ordering::Relaxed), 1);
+    assert!(
+        meetings::chunks(d.inner.lock().db.connection(), &meeting)
+            .unwrap()
+            .is_empty()
+    );
+    // The wait is over.
+    d.inner.lock().chunk_wait = Some((meeting.clone(), Instant::now()));
+    chunk(&meeting).await;
+    assert_eq!(first.load(Ordering::Relaxed), 2);
+    // Another meeting is not held up.
+    d.inner.lock().chunk_wait = Some((
+        "another".to_owned(),
+        Instant::now() + Duration::from_secs(300),
+    ));
+    chunk(&meeting).await;
+    assert_eq!(first.load(Ordering::Relaxed), 3);
+    assert_eq!(second.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_cut_off_reply_passes_the_provider_test() {
+    let d = daemon();
+    let (url, _) = body_server(
+        200,
+        json!({"choices":[{"message":{"content":"Yes"},"finish_reason":"length"}]}).to_string(),
+        || {},
+    )
+    .await;
+    let tested = d
+        .handle(
+            "providers.test",
+            json!({"preset":"lm-studio", "endpoint":url}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tested["ok"], true, "{tested}");
 }
 
 #[tokio::test]
@@ -1766,6 +1942,351 @@ async fn an_attached_image_skips_an_agents_turn_and_comes_back_for_the_owner() {
             && sent.contains(r#"image_attached\":true"#),
         "{sent}"
     );
+}
+
+/// A saved custom chat provider that cannot read images, chosen for chat.
+fn cannot_read_pictures(d: &Daemon, id: &str) {
+    let mut c = credentials::load(&d.vault, Kind::Chat, id)
+        .unwrap()
+        .unwrap();
+    c.custom.as_mut().unwrap().supports_images = false;
+    credentials::save(&d.vault, &c).unwrap();
+}
+
+fn picture_attachment(id: &str, text: &str, image: Option<&str>) -> Attachment {
+    Attachment {
+        id: id.into(),
+        name: format!("{id}.png"),
+        text: text.into(),
+        image: image.map(str::to_owned),
+        bytes: Vec::new(),
+        mime: "image/png".into(),
+        truncated: false,
+    }
+}
+
+fn picture_rows(d: &Daemon) -> i64 {
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .query_row("SELECT count(*) FROM meeting_screenshots", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_picture_is_refused_by_a_text_only_provider_and_stays_waiting() {
+    let d = daemon();
+    let stub = HeldStub::new(&d).await;
+    let id = d.inner.lock().settings.chat_provider.clone();
+    cannot_read_pictures(&d, &id);
+    let name = credentials::load(&d.vault, Kind::Chat, &id)
+        .unwrap()
+        .unwrap()
+        .custom
+        .unwrap()
+        .name;
+    assert!(!name.is_empty());
+    {
+        let mut g = d.inner.lock();
+        g.settings.capture_delay_seconds = 0;
+        let meeting = meetings::start(
+            g.db.connection(),
+            "Open",
+            "",
+            "en",
+            None,
+            MeetingMode::General,
+        )
+        .unwrap();
+        g.meeting_id = Some(meeting);
+    }
+    d.handle("chat.send", json!({"text":"zebra one"}), None)
+        .await
+        .unwrap();
+    until("the first request", || stub.seen("zebra one") == 1).await;
+    let turn = d.inner.lock().turn;
+    *d.chat_capture.lock() = Some(Box::new(|| {
+        Ok(CapturedImage {
+            base64: "AA==".into(),
+            mime: "image/png",
+        })
+    }));
+
+    let refused = |d: &Daemon, error: String| {
+        assert!(error.contains("cannot read images"), "{error}");
+        assert!(error.starts_with(&name), "{name}: {error}");
+        let g = d.inner.lock();
+        assert!(g.chat.is_streaming(), "the running answer goes on");
+        assert_eq!(g.turn, turn);
+    };
+    for _ in 0..2 {
+        let ask = json!({"text":"zebra fresh", "screenshot": true});
+        let error = d.handle("chat.send", ask, None).await.unwrap_err();
+        refused(&d, error);
+        assert!(!screenshot_waits(&d), "a fresh one is thrown away");
+    }
+    waiting_screenshot(&d);
+    for _ in 0..2 {
+        let error = d
+            .handle("chat.send", json!({"text":"zebra waiting"}), None)
+            .await
+            .unwrap_err();
+        refused(&d, error);
+        assert!(screenshot_waits(&d));
+    }
+    assert_eq!(stub.requests.lock().len(), 1);
+    assert_eq!(picture_rows(&d), 0);
+
+    let request = image_test_provider(&d, "owner question").await;
+    d.handle("chat.send", json!({"text":"owner question"}), None)
+        .await
+        .unwrap();
+    let sent = sent_request(request).await;
+    assert!(sent.contains("data:image/png;base64,AA=="), "{sent}");
+    assert!(!screenshot_waits(&d));
+    assert_eq!(picture_rows(&d), 1);
+}
+
+#[test]
+fn a_picture_chain_keeps_only_providers_that_read_images() {
+    let ids = |chain: &[&str], chosen: &str| {
+        let chain = chain
+            .iter()
+            .map(|id| ProviderConfig::new(*id, "", ""))
+            .collect();
+        super::chat::picture_chain(chain, chosen)
+            .map(|c| c.into_iter().map(|c| c.id).collect::<Vec<_>>())
+    };
+    let all = ["claude-sub", "agy-sub", "opencode", "codex-sub"];
+    assert_eq!(
+        ids(&all, "claude-sub"),
+        Some(vec!["claude-sub".to_owned(), "codex-sub".to_owned()])
+    );
+    assert_eq!(ids(&["agy-sub", "claude-sub"], "agy-sub"), None);
+    // The chosen one is not usable: a text-only stand-in is just left out.
+    assert_eq!(
+        ids(&["agy-sub", "claude-sub"], "codex-sub"),
+        Some(vec!["claude-sub".to_owned()])
+    );
+    assert_eq!(ids(&["agy-sub", "opencode"], "claude-sub"), None);
+}
+
+#[tokio::test]
+async fn an_attached_picture_is_refused_and_not_kept_as_a_source() {
+    let d = daemon();
+    let request = image_test_provider(&d, "plain question").await;
+    let id = d.inner.lock().settings.chat_provider.clone();
+    cannot_read_pictures(&d, &id);
+    let file = std::env::temp_dir().join(format!("nm-picture-{}.png", uuid::Uuid::new_v4()));
+    image::RgbImage::new(2, 2).save(&file).unwrap();
+    let ask = json!({"text":"what is this", "attachments":[file]});
+    let error = d.handle("chat.send", ask, None).await.unwrap_err();
+    assert!(error.contains("cannot read images"), "{error}");
+    assert!(d.inner.lock().sources.is_empty());
+    d.handle("chat.send", json!({"text":"plain question"}), None)
+        .await
+        .unwrap();
+    assert!(!sent_request(request).await.contains("data:image"));
+    let _ = std::fs::remove_file(file);
+}
+
+#[tokio::test]
+async fn an_earlier_picture_is_left_out_for_a_text_only_provider() {
+    for automatic in [false, true] {
+        let d = daemon();
+        let request = image_test_provider(&d, "plain question").await;
+        let id = d.inner.lock().settings.chat_provider.clone();
+        cannot_read_pictures(&d, &id);
+        d.inner
+            .lock()
+            .sources
+            .push(picture_attachment("earlier-picture", "", Some("AQ==")));
+        if automatic {
+            d.handle("record.start", json!({}), None).await.unwrap();
+            d.inner.lock().settings.live_provider = id;
+            d.begin_send(
+                "plain question".into(),
+                None,
+                true,
+                false,
+                None,
+                None,
+                false,
+                false,
+                None,
+                false,
+                None,
+                None,
+                Vec::new(),
+                false,
+            )
+            .unwrap();
+        } else {
+            d.handle("chat.send", json!({"text":"plain question"}), None)
+                .await
+                .unwrap();
+        }
+        let sent = sent_request(request).await;
+        assert!(
+            !sent.contains("data:image")
+                && !sent.contains("earlier-picture")
+                && !sent.contains("image_attached"),
+            "automatic {automatic}: {sent}"
+        );
+        assert_eq!(d.inner.lock().sources.len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_picture_after_a_profile_switch_leaves_the_chat_alone() {
+    let d = daemon();
+    let stub = HeldStub::new(&d).await;
+    let id = d.inner.lock().settings.chat_provider.clone();
+    cannot_read_pictures(&d, &id);
+    d.handle("chat.send", json!({"text":"zebra one"}), None)
+        .await
+        .unwrap();
+    until("the first request", || stub.seen("zebra one") == 1).await;
+    d.handle("profiles.save", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    d.handle("profiles.select", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    let chat = d.inner.lock().chat.conversation_id().map(str::to_owned);
+    waiting_screenshot(&d);
+    d.handle("chat.send", json!({"text":"zebra picture"}), None)
+        .await
+        .unwrap_err();
+    {
+        let mut g = d.inner.lock();
+        assert!(g.chat.is_streaming());
+        assert_eq!(g.chat.conversation_id().map(str::to_owned), chat);
+        assert_eq!(g.conversation.messages().len(), 1);
+        g.pending_capture = None;
+    }
+    d.handle("chat.send", json!({"text":"zebra two"}), None)
+        .await
+        .unwrap();
+    let g = d.inner.lock();
+    assert_ne!(g.chat.conversation_id().map(str::to_owned), chat);
+    assert_eq!(g.conversation.messages().len(), 1);
+}
+
+#[tokio::test]
+async fn project_excerpts_make_room_for_a_new_picture_or_file() {
+    let d = daemon();
+    let folder = std::env::temp_dir().join(format!("nm-picture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("runbook.md"),
+        "If ERR_QUOKKA_7 appears, restart the relay.\n".repeat(20),
+    )
+    .unwrap();
+    d.handle("profiles.save", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    d.handle("profiles.select", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    d.handle(
+        "profiles.folder",
+        json!({"name": "Work", "path": folder}),
+        None,
+    )
+    .await
+    .unwrap();
+    let ask = "what does ERR_QUOKKA_7 mean";
+    until("the folder scan", || {
+        d.project_block(ask, false, false, &[]).is_some()
+    })
+    .await;
+    let large = picture_attachment(
+        "large",
+        &"x".repeat(crate::core::context::MAX_TOTAL_CHARS - 100),
+        None,
+    );
+    let free = d.project_block(ask, false, false, &[]);
+    let handed = d.project_block(ask, false, false, std::slice::from_ref(&large));
+    assert!(
+        handed.as_ref().map_or(0, String::len) < free.as_ref().map_or(0, String::len),
+        "{handed:?}"
+    );
+    d.inner.lock().sources.push(large.clone());
+    let kept = d.project_block(ask, false, false, &[]);
+    assert_eq!(d.project_block(ask, false, false, &[large]), kept);
+    assert_eq!(kept, handed);
+}
+
+#[tokio::test]
+async fn a_picture_question_whose_capture_fails_is_not_sent() {
+    let d = daemon();
+    let stub = HeldStub::new(&d).await;
+    d.inner.lock().settings.capture_delay_seconds = 0;
+    *d.chat_capture.lock() = Some(Box::new(|| Err("no screen".into())));
+    let mut events = d.subscribe();
+    let ask = json!({"text": "", "screenshot": true});
+    let error = d.handle("chat.send", ask, None).await.unwrap_err();
+    assert_eq!(error, "no screen");
+    let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(seen.iter().all(|e| e["event"] != "error"), "{seen:?}");
+    assert_eq!(d.inner.lock().chat.conversation_id(), None);
+    assert!(stub.requests.lock().is_empty());
+
+    // With its own text the question still goes out, and the error is shown.
+    let ask = json!({"text": "zebra text", "screenshot": true});
+    d.handle("chat.send", ask, None).await.unwrap();
+    until("the request", || stub.seen("zebra text") == 1).await;
+}
+
+#[tokio::test]
+async fn a_picture_question_dropped_by_a_pause_is_not_sent() {
+    let d = daemon();
+    let stub = HeldStub::new(&d).await;
+    d.inner.lock().settings.capture_delay_seconds = 0;
+    let during = Arc::downgrade(&d);
+    *d.chat_capture.lock() = Some(Box::new(move || {
+        during.upgrade().unwrap().inner.lock().pause_gen += 1;
+        Ok(CapturedImage {
+            base64: "AA==".into(),
+            mime: "image/png",
+        })
+    }));
+    let ask = json!({"text": "", "screenshot": true});
+    let error = d.handle("chat.send", ask, None).await.unwrap_err();
+    assert!(
+        error.contains("paused or resumed") && error.contains("dropped"),
+        "{error}"
+    );
+    assert_eq!(d.inner.lock().chat.conversation_id(), None);
+    assert!(stub.requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_picture_question_with_no_picture_left_is_refused() {
+    let d = daemon();
+    let _stub = HeldStub::new(&d).await;
+    let turn = d.begin_send(
+        "Describe what this screenshot shows.".into(),
+        None,
+        false,
+        false,
+        None,
+        None,
+        true,
+        false,
+        None,
+        false,
+        None,
+        None,
+        Vec::new(),
+        true,
+    );
+    assert!(turn.is_err_and(|e| e.contains("screenshot is gone")));
+    assert_eq!(d.inner.lock().chat.conversation_id(), None);
 }
 
 #[tokio::test]
@@ -2837,7 +3358,7 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
         .await
         .unwrap();
     let ask = "what does ERR_QUOKKA_7 mean";
-    assert_eq!(d.project_block(ask, false, false), None, "no folder");
+    assert_eq!(d.project_block(ask, false, false, &[]), None, "no folder");
     d.handle(
         "profiles.folder",
         json!({"name": "Work", "path": folder}),
@@ -2849,11 +3370,11 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
         .unwrap()
         .unwrap()
         .id;
-    // The select (no folder: drop) and the folder (scan) ran in the background, in order.
+    // The select (no folder: no scan) and the folder (scan) ran in the background, in order.
     let started = Instant::now();
     while d.project_scans.lock().get(&id).is_none_or(|s| s.running) {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "scan never finished"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2865,7 +3386,7 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
         MeetingMode::Interviewer,
     ] {
         d.inner.lock().settings.meeting_mode = mode;
-        let block = d.project_block(ask, false, false).expect("block");
+        let block = d.project_block(ask, false, false, &[]).expect("block");
         assert!(block.contains("docs/runbook.md"), "{mode:?}");
         assert_eq!(
             block.contains("never evidence about the candidate"),
@@ -2873,12 +3394,13 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
         );
     }
     assert!(
-        d.project_block("restart the relay", false, true).is_some(),
+        d.project_block("restart the relay", false, true, &[])
+            .is_some(),
         "recipe"
     );
-    assert_eq!(d.project_block(ask, true, false), None, "no context");
+    assert_eq!(d.project_block(ask, true, false, &[]), None, "no context");
     assert_eq!(
-        d.project_block("zzzunmatched", false, false),
+        d.project_block("zzzunmatched", false, false, &[]),
         None,
         "no match"
     );
@@ -2897,7 +3419,7 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
     let started = Instant::now();
     while d.project_scans.lock().get(&id).is_none_or(|s| s.running) {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "scan never finished"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2943,6 +3465,233 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
             .await
             .is_err()
     );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Save a profile with a folder that holds `text`, and wait for its scan and clean-up.
+async fn index_project(d: &Arc<Daemon>, name: &str, text: &str) -> (String, PathBuf) {
+    let folder = std::env::temp_dir().join(format!("nm-proj-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.md"), text).unwrap();
+    d.handle("profiles.save", json!({"name": name}), None)
+        .await
+        .unwrap();
+    d.handle(
+        "profiles.folder",
+        json!({"name": name, "path": folder}),
+        None,
+    )
+    .await
+    .unwrap();
+    let id = profiles::list(d.inner.lock().db.connection())
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap()
+        .id;
+    project_scanned(d, &id).await;
+    d.clean_projects().await.unwrap();
+    assert!(project_on_disk(d, text));
+    (id, folder)
+}
+
+async fn project_scanned(d: &Daemon, id: &str) {
+    let started = Instant::now();
+    while d.project_scans.lock().get(id).is_none_or(|s| s.running) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "scan never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether the index files hold `word`. The `-wal` file first: a checkpoint copies it into
+/// the index file before it empties it.
+fn project_on_disk(d: &Daemon, word: &str) -> bool {
+    ["project-index.sqlite-wal", "project-index.sqlite"]
+        .iter()
+        .any(|name| {
+            std::fs::read(d.db_path.with_file_name(name))
+                .unwrap_or_default()
+                .windows(word.len())
+                .any(|w| w == word.as_bytes())
+        })
+}
+
+async fn project_text_gone(d: &Daemon, word: &str) {
+    let started = Instant::now();
+    while project_on_disk(d, word) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{word} is still in the index files"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn project_hits(d: &Daemon, id: &str, word: &str) -> usize {
+    let index = d.project.as_ref().unwrap();
+    index.search(id, &[word.to_owned()], 1_000).unwrap().len()
+}
+
+#[tokio::test]
+async fn a_deleted_profile_leaves_no_project_folder_text() {
+    let d = daemon();
+    let (_, gone) = index_project(&d, "Gone", "numbat").await;
+    let (kept, folder) = index_project(&d, "Kept", "wallaby").await;
+    d.handle("profiles.delete", json!({"name": "Gone"}), None)
+        .await
+        .unwrap();
+    project_text_gone(&d, "numbat").await;
+    assert_eq!(project_hits(&d, &kept, "wallaby"), 1);
+    std::fs::remove_dir_all(&gone).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_cleared_folder_leaves_no_project_folder_text() {
+    let d = daemon();
+    let (_, cleared) = index_project(&d, "Cleared", "numbat").await;
+    let (kept, folder) = index_project(&d, "Kept", "wallaby").await;
+    d.handle(
+        "profiles.folder",
+        json!({"name": "Cleared", "path": ""}),
+        None,
+    )
+    .await
+    .unwrap();
+    project_text_gone(&d, "numbat").await;
+    assert_eq!(project_hits(&d, &kept, "wallaby"), 1);
+    std::fs::remove_dir_all(&cleared).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_removes_project_folder_text_of_a_profile_deleted_earlier() {
+    let d = daemon();
+    let (gone, gone_folder) = index_project(&d, "Gone", "numbat").await;
+    let (kept, folder) = index_project(&d, "Kept", "wallaby").await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute("DELETE FROM context_profiles WHERE id=?1", [&gone])
+        .unwrap();
+    let again = Daemon::new(Options {
+        db_path: d.db_path.clone(),
+        vault_dir: d.db_path.parent().unwrap().to_owned(),
+        capture: false,
+    })
+    .unwrap();
+    again.clean_projects().await.unwrap();
+    let c = rusqlite::Connection::open(d.db_path.with_file_name("project-index.sqlite")).unwrap();
+    for table in ["files", "chunks", "scans"] {
+        let left: Vec<String> = c
+            .prepare(&format!("SELECT DISTINCT profile FROM {table}"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(left, [kept.as_str()], "{table}");
+    }
+    assert!(!project_on_disk(&d, "numbat"));
+    std::fs::remove_dir_all(&gone_folder).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn project_folder_text_stays_when_the_folder_setting_cannot_be_read() {
+    let d = daemon();
+    let (id, folder) = index_project(&d, "Work", "numbat").await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch("ALTER TABLE context_profiles RENAME COLUMN project_folder TO renamed")
+        .unwrap();
+    d.refresh_project(&id, true);
+    project_scanned(&d, &id).await;
+    d.clean_projects().await.unwrap();
+    assert_eq!(project_hits(&d, &id, "numbat"), 1);
+    assert!(d.project_scans.lock()[&id].error.is_some());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_waiting_scan_of_a_replaced_folder_adds_no_project_folder_text() {
+    let d = daemon();
+    let (id, folder) = index_project(&d, "Work", "numbat").await;
+    std::fs::write(folder.join("b.md"), "wallaby").unwrap();
+    // A clean-up that changes nothing holds the index, so the scan has to wait.
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let index = d.project.clone().unwrap();
+    let holder = std::thread::spawn(move || {
+        index.clean(|| {
+            held.send(()).unwrap();
+            let _ = wait.recv();
+            Err("held".into())
+        })
+    });
+    is_held.recv().unwrap();
+    d.refresh_project(&id, true);
+    // Time for the scan to read the folder setting; if it is late, the test proves less.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute(
+            "UPDATE context_profiles SET project_folder='/nonexistent/two' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+    go.send(()).unwrap();
+    assert!(holder.join().unwrap().is_err());
+    project_scanned(&d, &id).await;
+    assert!(d.project_scans.lock()[&id].error.is_some());
+    assert_eq!(project_hits(&d, &id, "wallaby"), 0);
+    assert!(!project_on_disk(&d, "wallaby"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn agents_read_a_long_line_to_its_end() {
+    let d = daemon();
+    let (id, folder) = index_project(&d, "Work", "numbat").await;
+    let numbers: String = (0..12_000).map(|i| format!("{i} ")).collect();
+    let text = format!("one\ntwo\n{}\nlast\n", &numbers[..50_000]);
+    std::fs::write(folder.join("long.md"), &text).unwrap();
+    d.handle("profiles.select", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    project_scanned(&d, &id).await;
+    for origin in ["agent", "mcp"] {
+        let read = async |args| d.handle("project.read", args, Some(origin)).await.unwrap();
+        // Without `skip`: the first page, and the long line from its first piece.
+        let first = read(json!({"path": "long.md"})).await;
+        assert_eq!(first["text"].as_str().unwrap(), &text[..19_500]);
+        assert_eq!(first["next_line"], 3);
+        let again = read(json!({"path": "long.md", "from_line": 3})).await;
+        assert_eq!(again["text"], first["text"]);
+
+        let mut joined = String::new();
+        let mut args = json!({"path": "long.md"});
+        for page in 1.. {
+            assert!(page <= 10, "{origin}: still at {args}");
+            let part = read(args.clone()).await;
+            joined += part["text"].as_str().unwrap();
+            args["from_line"] = part["next_line"].clone();
+            args["skip"] = part["next_skip"].clone();
+            if part["next_line"].is_null() {
+                assert_eq!(part["next_skip"], Value::Null);
+                break;
+            }
+        }
+        assert!(joined == text, "{origin}: the pages are not the file");
+    }
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -5673,6 +6422,10 @@ fn kept_chunks(d: &Daemon, m: &str) -> Vec<super::super::audio_store::Chunk> {
 
 async fn stop_and_settle(d: &Arc<Daemon>) {
     d.handle("record.stop", json!({}), None).await.unwrap();
+    settle(d).await;
+}
+
+async fn settle(d: &Arc<Daemon>) {
     // 30 s: a stop takes about 3 s unloaded, much longer under a busy CI host.
     for _ in 0..1200 {
         let settled = {
@@ -8609,6 +9362,8 @@ async fn cancel_or_a_new_session_drops_a_send_still_preparing() {
             false,
             None,
             None,
+            Vec::new(),
+            false,
         );
         assert_eq!(turn, Ok(None), "{cmd}");
     }
@@ -9602,6 +10357,45 @@ async fn transcript_search_orders_filters_and_names_speakers() {
 }
 
 #[tokio::test]
+async fn meetings_ask_ignores_lower_case_and_capitals_of_all_letters() {
+    let d = daemon();
+    let ok = ask_meeting(
+        &d,
+        "Weekly",
+        "2026-01-01 10:00:00",
+        "OKNOTES",
+        &["OKLINE Åse takes the task"],
+        None,
+    );
+    let local = ask_meeting(
+        &d,
+        "Private",
+        "2026-02-01 10:00:00",
+        "LOCALNOTES",
+        &["LOCALLINE Åse takes the task"],
+        None,
+    );
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let cand = candidates::create(c, "Avery Example").unwrap();
+        candidates::link_meeting(c, &cand.id, &local).unwrap();
+        candidates::set_local_only(c, &cand.id, true).unwrap();
+    }
+    let request = reply_test_provider(&d, "OKLINE", "From [M1].", Duration::ZERO).await;
+    let r = d
+        .handle("meetings.ask", json!({"question": "Åse?"}), None)
+        .await
+        .unwrap();
+    assert_eq!(r["searched"], 1, "{r}");
+    assert_eq!(r["sources"][0]["meeting"], ok);
+    let body = sent_request(request).await;
+    for marker in ["LOCALNOTES", "LOCALLINE", "Private"] {
+        assert!(!body.contains(marker), "{marker} was sent");
+    }
+}
+
+#[tokio::test]
 async fn agent_transcript_search_and_around_hide_local_only_lines() {
     let d = daemon();
     let (ordinary, hidden, ordinary_line, hidden_line) = {
@@ -9617,7 +10411,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
         let ordinary_line =
             meetings::add_line(c, &ordinary, "me", None, "budget ordinary", 0.0, 1.0).unwrap();
         meetings::add_line(c, &ordinary, "me", None, "budget second", 1.0, 2.0).unwrap();
-        for i in 0..3 {
+        for i in 0..9 {
             meetings::add_line(
                 c,
                 &hidden,
@@ -9639,8 +10433,21 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
         let cand = candidates::create(c, "Ada").unwrap();
         candidates::link_meeting(c, &cand.id, &hidden).unwrap();
         candidates::set_local_only(c, &cand.id, true).unwrap();
+        let unlinked = candidates::create(c, "Blake Example").unwrap();
+        candidates::set_local_only(c, &unlinked.id, true).unwrap();
         (ordinary, hidden, ordinary_line, hidden_line)
     };
+    let hits = d
+        .handle(
+            "transcript.search",
+            json!({"query": "budget", "limit": 2}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["meeting"], hidden);
+    assert_eq!(hits[1]["meeting"], hidden);
     for origin in ["mcp", "agent"] {
         let hits = d
             .handle(
@@ -9650,7 +10457,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
             )
             .await
             .unwrap();
-        assert_eq!(hits.as_array().unwrap().len(), 2);
+        assert_eq!(hits.as_array().unwrap().len(), 2, "{origin}: {hits}");
         assert_eq!(hits[0]["meeting"], ordinary);
         assert_eq!(hits[1]["meeting"], ordinary);
         let err = d
@@ -9661,7 +10468,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
             )
             .await
             .unwrap_err();
-        assert!(err.contains("local-only"), "{origin}: {err}");
+        assert_eq!(err, "This interview is local-only", "{origin}");
         let err = d
             .handle(
                 "transcript.get",
@@ -9716,6 +10523,71 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
             .await
             .unwrap_err()
             .contains("local-only")
+    );
+}
+
+#[tokio::test]
+async fn agent_meeting_list_searches_all_titles_and_counts_no_local_only_interview() {
+    let d = daemon();
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let add = |title: &str, started: &str| {
+            let id = meetings::start(c, title, "", "en", None, Default::default()).unwrap();
+            c.execute(
+                "UPDATE meetings SET started_at=?2 WHERE id=?1",
+                [id.as_str(), started],
+            )
+            .unwrap();
+            id
+        };
+        add("Økonomi review", "2020-01-01 00:00:00");
+        for i in 0..45 {
+            add("Weekly", &format!("2026-01-01 10:{i:02}:00"));
+        }
+        let hidden = add("Økonomi interview", "2026-02-01 10:00:00");
+        let cand = candidates::create(c, "Avery Example").unwrap();
+        candidates::link_meeting(c, &cand.id, &hidden).unwrap();
+        candidates::set_local_only(c, &cand.id, true).unwrap();
+        let unlinked = candidates::create(c, "Blake Example").unwrap();
+        candidates::set_local_only(c, &unlinked.id, true).unwrap();
+        conversations::create(c, "Chat", 1).unwrap();
+    }
+    let titles = |list: &Value, kind: &str| -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == kind)
+            .map(|v| v["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let own = d.handle("session.list", json!({}), None).await.unwrap();
+    let own = titles(&own, "meeting");
+    assert_eq!((own.len(), own[0].as_str()), (40, "Økonomi interview"));
+    let mut seen = Vec::new();
+    for origin in ["mcp", "agent"] {
+        let mut lists = Vec::new();
+        for args in [
+            json!({"query": " økonomi ", "limit": 1}),
+            json!({"limit": 100}),
+            json!({}),
+        ] {
+            lists.push(d.handle("session.list", args, Some(origin)).await.unwrap());
+        }
+        for list in &lists {
+            assert_eq!(titles(list, "chat"), ["Chat"]);
+            assert!(!titles(list, "meeting").contains(&"Økonomi interview".to_owned()));
+        }
+        let counts: Vec<_> = lists.iter().map(|l| titles(l, "meeting").len()).collect();
+        seen.push((origin, titles(&lists[0], "meeting").pop(), counts));
+    }
+    let found = Some("Økonomi review".to_owned());
+    assert_eq!(
+        seen,
+        [
+            ("mcp", found.clone(), vec![1, 46, 40]),
+            ("agent", found, vec![1, 46, 40]),
+        ]
     );
 }
 
@@ -13422,6 +14294,61 @@ async fn a_pause_that_finishes_after_stop_and_start_never_pauses_the_next_record
         assert!(!g.recording.as_ref().unwrap().pause.paused());
     }
     d.handle("record.stop", json!({}), None).await.unwrap();
+}
+
+/// Starts a recording whose sources stay "opening" until the sender is used.
+async fn held_start(
+    d: &Arc<Daemon>,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<Value, String>>,
+) {
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *d.open_hold.lock() = Some(hold);
+    let daemon = d.clone();
+    let start = tokio::spawn(async move { daemon.handle("record.start", json!({}), None).await });
+    while d.inner.lock().recording.is_none() {
+        if start.is_finished() {
+            panic!("the start ended early: {:?}", start.await);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (release, start)
+}
+
+#[tokio::test]
+async fn the_clock_starts_when_the_sources_are_open() {
+    let d = daemon();
+    let mut first = None;
+    for meeting in ["new", "resumed"] {
+        let (release, start) = held_start(&d).await;
+        let released = Instant::now();
+        release.send(()).unwrap();
+        start.await.unwrap().unwrap();
+        let started = d.inner.lock().recording.as_ref().unwrap().started;
+        assert!(
+            started >= released,
+            "{meeting}: the clock started {:?} before the sources were open",
+            released - started
+        );
+        let id = d.inner.lock().meeting_id.clone();
+        assert_eq!(first.get_or_insert(id.clone()), &id, "{meeting}");
+        stop_and_settle(&d).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_the_sources_open_records_no_time() {
+    let d = daemon();
+    for (meeting, before) in [("new", 0.0), ("resumed", 60.0)] {
+        d.inner.lock().last_elapsed = before;
+        let (release, start) = held_start(&d).await;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        release.send(()).unwrap();
+        start.await.unwrap().unwrap();
+        settle(&d).await;
+        assert_eq!(d.inner.lock().last_elapsed, before, "{meeting}");
+    }
 }
 
 #[tokio::test]

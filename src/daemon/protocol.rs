@@ -360,6 +360,14 @@ pub struct TranscriptSearch {
     pub limit: Option<usize>,
 }
 
+/// Only agents' lists read these fields.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SessionList {
+    pub query: Option<String>,
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct SpeakersRename {
@@ -459,6 +467,8 @@ pub struct ProjectRead {
     pub path: String,
     #[serde(default)]
     pub from_line: Option<usize>,
+    #[serde(default)]
+    pub skip: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]

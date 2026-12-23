@@ -143,6 +143,12 @@ pub fn folder(c: &Connection, id: &str) -> db::Result<String> {
     .optional()?
     .unwrap_or_default())
 }
+/// The ids of the profiles that have a project folder.
+pub fn with_folder(c: &Connection) -> db::Result<std::collections::HashSet<String>> {
+    let mut s = c.prepare("SELECT id FROM context_profiles WHERE project_folder<>''")?;
+    Ok(s.query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
 /// Set or (with "") clear the project folder. Stores the canonical path of an existing
 /// directory that is neither the filesystem root nor the home folder itself.
 pub fn set_folder(c: &Connection, id: &str, path: &str) -> Result<String, String> {
