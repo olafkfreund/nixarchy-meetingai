@@ -6422,6 +6422,10 @@ fn kept_chunks(d: &Daemon, m: &str) -> Vec<super::super::audio_store::Chunk> {
 
 async fn stop_and_settle(d: &Arc<Daemon>) {
     d.handle("record.stop", json!({}), None).await.unwrap();
+    settle(d).await;
+}
+
+async fn settle(d: &Arc<Daemon>) {
     // 30 s: a stop takes about 3 s unloaded, much longer under a busy CI host.
     for _ in 0..1200 {
         let settled = {
@@ -14290,6 +14294,58 @@ async fn a_pause_that_finishes_after_stop_and_start_never_pauses_the_next_record
         assert!(!g.recording.as_ref().unwrap().pause.paused());
     }
     d.handle("record.stop", json!({}), None).await.unwrap();
+}
+
+/// Starts a recording whose sources stay "opening" until the sender is used.
+async fn held_start(
+    d: &Arc<Daemon>,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<Value, String>>,
+) {
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *d.open_hold.lock() = Some(hold);
+    let daemon = d.clone();
+    let start = tokio::spawn(async move { daemon.handle("record.start", json!({}), None).await });
+    while d.inner.lock().recording.is_none() {
+        if start.is_finished() {
+            panic!("the start ended early: {:?}", start.await);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (release, start)
+}
+
+#[tokio::test]
+async fn the_clock_starts_when_the_sources_are_open() {
+    let d = daemon();
+    for meeting in ["new", "resumed"] {
+        let (release, start) = held_start(&d).await;
+        let released = Instant::now();
+        release.send(()).unwrap();
+        start.await.unwrap().unwrap();
+        let started = d.inner.lock().recording.as_ref().unwrap().started;
+        assert!(
+            started >= released,
+            "{meeting}: the clock started {:?} before the sources were open",
+            released - started
+        );
+        stop_and_settle(&d).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stop_while_the_sources_open_records_no_time() {
+    let d = daemon();
+    for (meeting, before) in [("new", 0.0), ("resumed", 60.0)] {
+        d.inner.lock().last_elapsed = before;
+        let (release, start) = held_start(&d).await;
+        d.handle("record.stop", json!({}), None).await.unwrap();
+        release.send(()).unwrap();
+        start.await.unwrap().unwrap();
+        settle(&d).await;
+        assert_eq!(d.inner.lock().last_elapsed, before, "{meeting}");
+    }
 }
 
 #[tokio::test]
