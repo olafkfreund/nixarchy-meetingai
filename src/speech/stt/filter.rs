@@ -17,11 +17,10 @@ const SILENCE_PHRASES: &[&str] = &[
 ];
 /// Exact repeats of short lines ("yes", "okay") are dropped within this many seconds.
 const REPEAT_WINDOW: f64 = 10.0;
-/// Longer lines that closely match one already said on the same channel are dropped within
+/// Longer lines that repeat one already said on the same channel are dropped within
 /// this many seconds: whisper, fed its own last words as the prompt, keeps "hearing" them in
 /// quiet audio ("...in that word. Amen." every few seconds).
 const LOOP_WINDOW: f64 = 60.0;
-const LOOP_SIMILARITY: f64 = 0.8;
 const ECHO_WINDOW: f64 = 8.0;
 const ECHO_CONTAINMENT: f64 = 0.6;
 const HOLD_WINDOW: f64 = 3.0;
@@ -205,11 +204,7 @@ impl LineFilter {
         let phrase = collapse(&spoken).to_vec();
         let said = &mut self.said[channel];
         said.retain(|(_, end)| line.start - end <= LOOP_WINDOW);
-        if phrase.len() >= ECHO_MIN_TOKENS
-            && said
-                .iter()
-                .any(|(other, _)| similarity(&phrase, other) >= LOOP_SIMILARITY)
-        {
+        if phrase.len() >= ECHO_MIN_TOKENS && said.iter().any(|(other, _)| phrase == *other) {
             return false;
         }
         self.said[channel].push((phrase, line.end));
@@ -398,6 +393,31 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(f.flush().len(), 1);
+    }
+
+    /// #195: a changed word or order is another sentence, not whisper hearing itself.
+    #[test]
+    fn sentences_that_differ_in_one_word_are_both_kept() {
+        for (a, b) in [
+            (
+                "We ship the new release to customers on Monday",
+                "We ship the new release to customers on Tuesday",
+            ),
+            (
+                "You should send the signed contract to them today",
+                "You should not send the signed contract to them today",
+            ),
+            (
+                "Team one reviews the work of team two",
+                "Team two reviews the work of team one",
+            ),
+        ] {
+            let mut f = LineFilter::default();
+            f.accept(&line(0, a, 0.0, 3.0));
+            assert_eq!(f.flush().len(), 1, "{a}");
+            f.accept(&line(0, b, 15.0, 18.0));
+            assert_eq!(f.flush().len(), 1, "{b}");
+        }
     }
 
     #[test]
