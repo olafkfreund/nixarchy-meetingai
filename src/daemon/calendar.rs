@@ -39,6 +39,11 @@ impl Event {
     pub fn current(&self, now: i64) -> bool {
         self.end > now && self.start <= now + WINDOW_MS
     }
+
+    /// Two empty lists can mean a failed lookup, so they do not count as known.
+    pub fn has_attendees(&self) -> bool {
+        !self.attendees.is_empty() || !self.attendee_emails.is_empty()
+    }
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -341,7 +346,8 @@ pub fn carry(held: Option<&Event>, next: &mut Event) -> bool {
         Some(h)
             if !next.event_id.is_empty()
                 && h.event_id == next.event_id
-                && h.calendar_id == next.calendar_id =>
+                && h.calendar_id == next.calendar_id
+                && h.has_attendees() =>
         {
             next.attendees.clone_from(&h.attendees);
             next.attendee_emails.clone_from(&h.attendee_emails);
@@ -629,6 +635,19 @@ mod tests {
         };
         assert!(!carry(Some(&held), &mut next));
         assert_eq!(next.attendee_emails, ["ann@example.test"]);
+
+        // Two empty lists can be a failed lookup: ask again.
+        let empty = Event {
+            attendees: Vec::new(),
+            attendee_emails: Vec::new(),
+            ..held.clone()
+        };
+        assert!(carry(Some(&empty), &mut next.clone()));
+        let addresses = Event {
+            attendees: Vec::new(),
+            ..held
+        };
+        assert!(!carry(Some(&addresses), &mut next));
     }
 
     use super::*;

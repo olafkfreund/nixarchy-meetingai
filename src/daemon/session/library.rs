@@ -560,6 +560,9 @@ impl Daemon {
         if g.artifacts.contains_key(meeting) {
             return Err("The notes are being written; try again when they are ready.".into());
         }
+        if g.retranscribing.contains(meeting) {
+            return Err(RETRANSCRIBING.into());
+        }
         if g.deleting_meeting.as_deref() == Some(meeting) {
             return Err("This meeting is being deleted.".into());
         }
@@ -853,10 +856,7 @@ impl Daemon {
             let mut interview = false;
             for (_, source) in labels.iter().filter(|(_, s)| s["kind"] == "notes") {
                 let meeting = source["meeting"].as_str().unwrap_or_default();
-                if candidates::for_meeting(c, meeting)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-                {
+                if candidates::is_interview(c, meeting).map_err(|e| e.to_string())? {
                     interview = true;
                     said.extend(candidates::said(c, meeting));
                 }

@@ -665,8 +665,12 @@ impl Daemon {
                 if let Some(extra) = extra {
                     system = format!("{system}\n\n{extra}");
                 }
-                if self.research_tools_enabled(&g, false, false).is_some() {
-                    Self::append_research_tools(&mut system);
+                // As the first provider in the order gets it.
+                if let Some(config) = self.chat_config(&g.settings, self.local_now(&g)) {
+                    system.push_str(cli::research_text(
+                        &config.id,
+                        self.research_tools_enabled(&g, false, false).is_some(),
+                    ));
                 }
                 if Self::guarded(&g) {
                     system.push_str("\n\n");

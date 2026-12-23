@@ -305,6 +305,20 @@ impl Daemon {
             return Err("A line cannot exceed 32,000 characters.".into());
         }
         let mut g = self.inner.lock();
+        let meeting: String =
+            g.db.connection()
+                .query_row(
+                    "SELECT meeting_id FROM meeting_lines WHERE id=?1",
+                    [&args.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or("That line no longer exists.")?;
+        // With a notes job the new lines are stored, so a correction is kept again (#212).
+        if g.retranscribing.contains(&meeting) && !g.artifacts.contains_key(&meeting) {
+            return Err(RETRANSCRIBING.into());
+        }
         let edited = meetings::edit_line(g.db.connection(), &args.id, text)
             .map_err(|e| e.to_string())?
             .ok_or("That line no longer exists.")?;
@@ -337,7 +351,13 @@ impl Daemon {
                 .as_str()
                 .filter(|m| !m.is_empty())
                 .ok_or("Give the meeting.")?;
-            self.agent_write_gate(g, meeting, &raw, &["meeting", "key", "name"], &[])?;
+            self.agent_write_gate(
+                g,
+                meeting,
+                &raw,
+                &["meeting", "key", "name"],
+                &[raw["name"].as_str()],
+            )?;
         }
         let args: protocol::SpeakersRename = parse(raw)?;
         let key = args.key.trim();
@@ -409,10 +429,8 @@ impl Daemon {
         {
             return Err(format!("Agents cannot set {key}."));
         }
-        let interview = (g.meeting_id.as_deref() == Some(meeting) && g.candidate.is_some())
-            || candidates::for_meeting(c, meeting)
-                .map_err(|e| e.to_string())?
-                .is_some();
+        let interview = (g.meeting_id.as_deref() == Some(meeting) && Self::guarded(g))
+            || candidates::is_interview(c, meeting).map_err(|e| e.to_string())?;
         if interview {
             let said = candidates::said(c, meeting);
             if texts
@@ -459,7 +477,7 @@ impl Daemon {
                     meeting,
                     &raw,
                     keys,
-                    &[given("text"), given("owner"), given("due")],
+                    &[given("text"), given("owner"), given("due"), given("filed")],
                 )
             };
             if cmd == "items.update" {

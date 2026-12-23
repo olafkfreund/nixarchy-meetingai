@@ -340,12 +340,21 @@ impl Daemon {
             .map_err(|e| e.to_string())?
         } else {
             #[cfg(test)]
+            {
+                let hold = self.open_hold.lock().take();
+                if let Some(hold) = hold {
+                    let _ = hold.await;
+                }
+            }
+            #[cfg(test)]
             if self.fail_open.load(Ordering::Relaxed) {
                 return Err("task panicked".into());
             }
             (None, Vec::new())
         };
         let (session, events) = opened;
+        // Line times count from here too.
+        let opened_at = Instant::now();
         let mut failure = None;
         for event in events {
             match event {
@@ -445,6 +454,7 @@ impl Daemon {
                     let resumed = g.resume_meeting.as_deref() == Some(id.as_str());
                     // The row is NULL (or 1) while recording: only a settled finish writes 0.
                     if let Some(r) = g.recording.as_mut() {
+                        r.started = opened_at;
                         r.signal |= r.for_call;
                         r.pre = if resumed { resume_pre } else { Some(0) };
                         if r.signal && meetings::raise_signal(g.db.connection(), &id).is_err() {
@@ -1270,6 +1280,8 @@ impl Daemon {
         ]
         .into_iter()
         .flatten()
+        // Being transcribed again: the sweep after that run takes it (#212).
+        .chain(g.retranscribing.iter().map(String::as_str))
         .map(str::to_owned)
         .collect();
         let keep = Duration::from_secs(u64::from(settings.audio_keep_hours) * 3600);

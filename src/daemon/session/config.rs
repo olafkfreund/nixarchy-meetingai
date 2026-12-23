@@ -215,6 +215,19 @@ impl Daemon {
         g.settings.meeting_mode == MeetingMode::Interviewer || g.candidate.is_some()
     }
 
+    /// Like [`Self::guarded`], and also when the open meeting or chat is of an interview. Only
+    /// for what the model writes: consent for screenshots and calls goes by `guarded`.
+    pub(super) fn answers_guarded(g: &Inner) -> bool {
+        let c = g.db.connection();
+        // An error counts as an interview: better a withheld answer than an assessment.
+        Self::guarded(g)
+            || Self::context_meeting(g)
+                .is_some_and(|m| candidates::is_interview(c, m).unwrap_or(true))
+            || g.chat
+                .conversation_id()
+                .is_some_and(|id| candidates::is_interview_chat(c, id).unwrap_or(true))
+    }
+
     /// What the candidate said in the meeting the session is in: the only quotable text.
     pub(super) fn said_now(g: &Inner) -> Vec<String> {
         g.meeting_id

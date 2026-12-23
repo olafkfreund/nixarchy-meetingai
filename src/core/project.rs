@@ -135,6 +135,7 @@ impl Index {
     }
 
     fn connection(&self) -> Result<Connection, String> {
+        crate::db::ready();
         let c = Connection::open(&self.path).map_err(|e| e.to_string())?;
         c.busy_timeout(Duration::from_secs(5))
             .map_err(|e| e.to_string())?;

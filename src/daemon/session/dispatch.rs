@@ -852,19 +852,20 @@ impl Daemon {
             }
             "meetings.export" => {
                 let meeting = parse::<protocol::MeetingArg>(args)?.meeting;
-                let busy = "The notes are being written; try again in a moment.";
-                let kind = self
-                    .inner
-                    .lock()
-                    .artifacts
-                    .get(&meeting)
-                    .map(|job| job.kind);
-                let _serial = match kind {
-                    Some(NotesJobKind::Finalize) => return Err(busy.into()),
-                    // Retry retains the last committed recap throughout provider work.
-                    Some(NotesJobKind::Regenerate) => None,
-                    _ => Some(self.notes.try_lock().map_err(|_| busy.to_owned())?),
+                let busy = {
+                    let g = self.inner.lock();
+                    match g.artifacts.get(&meeting) {
+                        // Retry retains the last committed recap throughout provider work.
+                        Some(job) => job.kind != NotesJobKind::Regenerate,
+                        None => {
+                            g.rolling.contains_key(&meeting)
+                                || g.finishing_meeting.as_deref() == Some(meeting.as_str())
+                        }
+                    }
                 };
+                if busy {
+                    return Err("The notes are being written; try again in a moment.".into());
+                }
                 let path = self.export_meeting(&meeting).await?;
                 Ok(json!({"path": path}))
             }
