@@ -49,6 +49,124 @@ ShellRoot {
         for (var i = 0; i < all.length; i++) if (String(all[i].accName).indexOf(title) >= 0) return all[i];
         return null;
     }
+    // #207: typed text stays through background refreshes and refused saves. One step per phase.
+    function stored(mode, kind, key) { root.lib.client.send("prompts.get", { mode: mode, kind: kind }, function(r) { root.out[key] = r.ok ? String(r.data.text) : ""; }); }
+    function refresh() { root.lib.client.onEvent({ event: "notes.updated", meeting: 3 }); root.lib.client.onEvent({ event: "providers.changed" }); root.lib.client.onEvent({ event: "profiles.indexed" }); }
+    property var lib: null
+    property var card: null
+    function box(name) { return root.find(root.card, name); }
+    function cur() { return root.lib.cur ? root.lib.cur.name : ""; }
+    property var textSteps: [
+        function() { overlay.showLibrary("profiles"); },
+        function() {
+            root.box("aboutText").text = "typed about";
+            root.lib.client.send("profiles.save", { name: "Backend interview", meeting_context: "changed elsewhere" });
+            root.lib.client.send("profiles.select", { name: "Weekly standup" });   // as a restored chat does; the edited one was open by default
+            root.refresh();
+        },
+        function() {
+            root.out.aboutKept = root.box("aboutText").text === "typed about";
+            root.out.briefUpdated = root.box("briefText").text === "changed elsewhere";
+            root.lib.client.send("profiles.select", { name: "Backend interview" });
+            root.box("aboutText").text = "typed about";
+            root.box("profileName").text = "Weekly standup";
+            root.box("profileRename").clicked();
+        },
+        function() {
+            root.out.duplicateRefused = root.lib.error !== "" && root.cur() === "Backend interview" && root.box("aboutText").text === "typed about";
+            root.lib.error = "";
+            root.lib.selName = "Weekly standup";
+        },
+        function() {
+            root.out.otherReplaced = root.box("aboutText").text === "" && root.box("profileName").text === "Weekly standup";
+        },
+        function() {   // a profile that is not the selected one, with unsaved text and an unsaved watch rule
+            root.box("aboutText").text = "standup about";
+            root.lib.watchRules = [{ words: "kafka", pattern: "", severity: "info", message: "", suggestion: "" }];
+            root.box("profileName").text = "Team sync";
+            root.box("profileRename").clicked();
+        },
+        function() {
+            root.out.renameKept = root.cur() === "Team sync" && root.box("aboutText").text === "standup about"
+                && root.lib.watchRules.length === 1 && root.lib.watchRules[0].words === "kafka" && root.lib.watchReady;
+            root.lib.selName = "Backend interview";
+        },
+        function() {
+            root.box("aboutText").text = "bad [refuse]";
+            root.box("profileSave").clicked();
+        },
+        function() { root.lib.load(); },
+        function() {
+            root.out.saveRefused = root.lib.error !== "" && root.box("aboutText").text === "bad [refuse]" && root.lib.client.settings.personal_context !== "bad [refuse]";
+            root.box("aboutText").text = "saved about";
+            root.box("profileSave").clicked();
+            root.box("aboutText").text = "typed on";   // before the answer
+        },
+        function() { root.refresh(); },
+        function() {
+            root.out.errorCleared = root.lib.error === "";
+            root.out.typedOnKept = root.box("aboutText").text === "typed on" && root.lib.client.settings.personal_context === "saved about";
+            overlay.showLibrary("prompts");
+        },
+        function() { root.box("promptText").text = "typed prompt"; root.refresh(); },
+        function() {
+            root.out.promptKept = root.box("promptText").text === "typed prompt";
+            root.lib.client.send("test.prompt_delay", { ms: [900] });
+            root.lib.promptKind = "recap";
+            root.out.switchEmptied = root.box("promptText").text === "" && !root.box("promptText").enabled && !root.box("promptSave").enabled;
+            root.box("promptSave").clicked();   // before the answer
+        },
+        function() {}, function() {},
+        function() {
+            root.out.recapArrived = root.box("promptText").text === "default recap prompt" && root.box("promptText").enabled;
+            root.stored("general", "recap", "recapStored");
+        },
+        function() {
+            root.lib.client.send("test.prompt_delay", { ms: [900, 0] });
+            root.lib.promptKind = "follow_up";
+            root.lib.promptKind = "live_answer";   // its answer comes first
+        },
+        function() {}, function() {},
+        function() {
+            root.out.lateIgnored = root.box("promptText").text === "default live answer prompt";
+            root.box("promptText").text = "my live prompt";
+            root.box("promptSave").clicked();
+        },
+        function() {
+            root.lib.client.send("prompts.set", { mode: "general", kind: "live_answer", text: "changed elsewhere" });
+            root.refresh();
+        },
+        function() {
+            root.out.savedThenUpdated = root.box("promptText").text === "changed elsewhere";
+            root.box("promptText").text = "bad [refuse]";
+            root.box("promptSave").clicked();
+        },
+        function() { root.refresh(); },
+        function() {
+            root.out.promptSaveRefused = root.lib.error !== "" && root.box("promptText").text === "bad [refuse]";
+            root.box("promptReset").clicked();
+        },
+        function() {},
+        function() {
+            root.out.resetReplaced = root.box("promptText").text === "default live answer prompt";
+            root.lib.client.send("test.prompt_delay", { ms: [-1] });
+            root.lib.promptKind = "answer";
+        },
+        function() {},
+        function() {
+            root.out.failedGetNotSavable = !root.box("promptSave").enabled;
+            root.out.failedGetShown = root.lib.error !== "";
+            root.lib.promptKind = "recap";
+        },
+        function() {   // a reset answered after a switch leaves the other prompt's text alone
+            root.lib.client.send("test.prompt_delay", { ms: [0, 900] });
+            root.box("promptReset").clicked();
+            root.lib.promptKind = "follow_up";
+        },
+        function() { root.box("promptText").text = "typed after the switch"; },
+        function() {}, function() {},
+        function() { root.out.resetOtherKept = root.box("promptText").text === "typed after the switch"; }
+    ]
     function stateText(card) { var t = root.find(card, "notesStateText"); return t ? String(t.text) : ""; }
     function whenX(r) { var w = root.find(r, "sessionWhen"); return w ? w.mapToItem(null, 0, 0).x : -1; }
     function whenY(r) { var w = root.find(r, "sessionWhen"); return w ? w.mapToItem(null, 0, 0).y : -1; }
@@ -242,7 +360,10 @@ ShellRoot {
                     root.opened = [];
                     if (pb) pb.clicked();
                     root.out.panelFiledOpened = root.opened.join(",");
-                } else if (root.tail === 9) {
+                } else if (root.tail >= 9 && root.tail - 9 < root.textSteps.length) {
+                    root.lib = lib; root.card = card;
+                    root.textSteps[root.tail - 9]();
+                } else if (root.tail === 9 + root.textSteps.length) {
                     console.log("LIBRARY " + JSON.stringify(root.out));
                     Qt.quit();
                 }

@@ -69,12 +69,13 @@ BarWidget {
     }
 
     function takeNotes() {
-        client.send("record.start", calls.title ? { new: true, title: calls.title } : { new: true }, function(r) {
-            var e = String(r.error || "");
-            if (r.ok) return;
-            if (e.indexOf("consent_required") === 0) root.run("omarchy-shell meetingai show");   // the consent banner is in the overlay
-            else Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", e.replace(/^local_only: /, "")]);
-        });
+        client.send("record.start", calls.title ? { new: true, title: calls.title } : { new: true }, root.started);
+    }
+    function started(r) {
+        if (r.ok) return;
+        var e = String(r.error || "");
+        Quickshell.execDetached(["notify-send", "-a", "nixarchy-meetingai", "nixarchy-meetingai", e.replace(/^(consent_required|local_only|language_unsupported): /, "")]);
+        if (e.indexOf("consent_required: ") === 0) root.run("omarchy-shell meetingai show");   // the consent banner is in the overlay
     }
     Rec { id: rec; background: Commons.Color.bar.background }
     readonly property bool finishing: !client.recording && client.state.finishing === true
@@ -103,7 +104,7 @@ BarWidget {
         else if (cmd === "meetings") root.run("omarchy-shell meetingai meetings");
         else if (cmd === "record.stop") client.send(cmd, { reason: "bar" });
         else if (cmd === "record.pause") client.send(cmd, { on: client.state.paused !== true });
-        else client.send(cmd, {});
+        else client.send(cmd, {}, cmd === "record.start" ? root.started : undefined);
     }
 
     // The menu per state: Start / Stop and Pause only make sense one way round; New only when idle.
