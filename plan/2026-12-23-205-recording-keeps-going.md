@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 205
 spec: spec/2026-12-23-205-recording-keeps-going.md
 tiers:
@@ -9,6 +9,12 @@ tiers:
   4: "standard — one new notice across two files, with a test"
   5: "standard — state and tap order in the daemon, with regression tests"
   6: "light — runs checks and records them"
+coders: # the owner asked for a parallel workflow; each group works in its own worktree
+  1: claude # independent of 2, 3 and 5; same worker as step 4, which shares its files
+  2: claude # independent
+  3: claude # independent; touches another part of system_audio.rs than step 1
+  4: claude # after step 1, same worker
+  5: claude # independent
 reviewers:
   - codex (plan) # agent-team is on and the plan has heavy steps
   - codex (diff) # another provider than the implementer
@@ -27,8 +33,9 @@ dependencies: []
 
 # Plan: a recording keeps going, keeps both sides, and shows its real state
 
-Six bugs make a recording end, lose audio or look active without good reason. All steps
-stay with the manager: they are sequential and share files. Each step starts with a test
+Six bugs make a recording end, lose audio or look active without good reason. Four workers
+run at the same time, each in its own worktree: steps 1 and 4, step 2, step 3, step 5. The
+manager joins their changes, runs step 6 and makes the commits. Each step starts with a test
 that fails on today's code; keep its output for `## Evidence`. Find code by function name,
 line numbers move.
 
