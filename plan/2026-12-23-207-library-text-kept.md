@@ -1,0 +1,143 @@
+---
+status: draft
+issue: 207
+tiers:
+  1: "standard — editor state with regression checks in the Library harness"
+  2: "standard — request order and a save guard, with regression checks"
+  3: "standard — start errors in the bar and a key binding, with checks"
+  4: "light — runs checks and records them"
+reviewers:
+  - codex (plan) # agent-team is on and the plan has standard steps
+  - codex (diff) # another provider than the implementer
+files:
+  - plan/2026-12-23-207-library-text-kept.md
+  - shell/Library.qml
+  - shell/BarWidget.qml
+  - shell/Service.qml
+  - nix/hm-module.nix
+  - flake.nix # the check of the generated key bindings
+  - README.md # only if it describes the start key's command
+  - shell/tests/harness-library.qml
+  - shell/tests/harness-bar.qml
+  - shell/tests/fake-daemon.py
+  - shell/tests/smoke.sh
+dependencies: []
+---
+
+# Plan: the Library keeps typed text, and a refused start is shown
+
+## Why
+
+- **Text disappears.** When meeting notes are ready or a provider changes, the Library loads
+  everything again, also the profile and prompt that are being edited. Unsaved text is
+  replaced. A finished project index does the same to the profile fields.
+- **Text lands in the wrong prompt.** After a switch to another prompt the old text stays in
+  the editor until the new one arrives. Save already uses the new prompt's name.
+- **A refusal is hidden.** Renaming a profile to an existing name selects that other profile
+  at once and drops the daemon's error. A failed profile save is dropped too.
+- **A refused start is hidden.** From the bar menu the error goes into a transcript that is
+  not open. The key calls the command line tool, whose answer nobody sees.
+
+## Proposed outcome
+
+- **O1.** Unsaved text in a profile or prompt stays when the Library refreshes in the background.
+- **O2.** Save never stores one prompt's text under another prompt.
+- **O3.** A refused rename or a failed save shows its error, and the editor stays on the same profile with its text.
+- **O4.** A refused start from the bar menu or the key is shown: the overlay with the consent question, or a notification.
+
+## Design
+
+- The Library remembers what it last loaded into each field and for which profile or prompt.
+  A field whose text differs from that is unsaved. A refresh of the same profile or prompt
+  leaves unsaved fields alone and updates the others.
+- Choosing another profile, mode or prompt still replaces the text, as today.
+- The bar and the key use one way to start a recording, with the error handling that "Take
+  notes" already has. The key goes through the shell, as the pause key does.
+
+Rejected: a question before unsaved text is replaced by the user's own choice (a new feature);
+stopping background refreshes while the Library is open (lists would be stale); a notification
+from the command line tool (scripts use it too).
+
+Accepted limits: the start key no longer works when the shell is not running, like the pause
+key. If another program changes a profile that has unsaved text here, the unsaved text wins
+when it is saved.
+
+Risk: the start key's command changes in the generated bindings, so it works only after the
+owner has switched.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 Unsaved text in a profile or prompt stays when the Library refreshes in the background | harness-library checks of steps 1 and 2 | pre-merge |
+| O2 Save never stores one prompt's text under another prompt | harness-library checks of step 2 | pre-merge |
+| O3 A refused rename or a failed save shows its error, and the editor stays on the same profile with its text | harness-library checks of step 1 | pre-merge |
+| O4 A refused start from the bar menu or the key is shown | harness-bar checks of step 3 and the flake check of the bindings | pre-merge |
+
+## Steps
+
+The manager does all steps in one session: they are small and share files. Every check first
+runs against the old behaviour and must fail there.
+
+1. `shell/Library.qml`, profiles: keep the name, about text and brief that were last loaded.
+   `onCurChanged` for the same profile replaces only fields without unsaved text; for another
+   profile it replaces all. `saveProfile` and the Rename button get a callback: on success
+   take over the saved values (or the new name in `selName`) and reload; on failure set
+   `root.error` and change nothing else. The two context settings are sent only after a
+   successful save. → verify by `smoke.sh` with new checks in `harness-library.qml`: type,
+   send `notes.updated` and `profiles.indexed`, text is still there; an untouched field does
+   update; rename to an existing name; a failed save.
+   Deps: none
+   Traps: `cur` is found by name and falls back to the selected profile, so after a rename
+   `selName` must change before the list arrives. A save during which the user types on must
+   not mark the newer text as saved. The fake daemon accepts every rename and save today: it
+   must refuse a duplicate name, and a save on request of the test.
+   Skills: none
+2. `shell/Library.qml`, prompts: `loadPrompt` remembers the mode and kind it asked for and
+   ignores an answer for another one. For the same prompt it leaves unsaved text alone.
+   A switch empties the editor, and it and Save are disabled until the text has arrived. Save
+   sends the mode and kind of the loaded text, and takes over the saved text on success; on
+   failure it sets `root.error`. "Reset to default" always replaces the text. → verify by
+   `smoke.sh` with new checks: type and send `notes.updated` and `providers.changed`; switch
+   and press Save before a delayed answer; two switches whose answers arrive in reverse; reset.
+   Deps: 1
+   Traps: `onTabChanged` and `load()` also call `loadPrompt`. A failed `prompts.get` must not
+   leave an empty text that can be saved.
+   Skills: none
+3. `shell/BarWidget.qml`, `shell/Service.qml`, `nix/hm-module.nix`: `choose("record.start")`
+   gets the callback of `takeNotes`, shared in one function. `Service.qml` gets an IPC function
+   `record` that sends `record.start` with no arguments and shows an error the same way. The
+   record key runs `omarchy-shell meetingai record`. → verify by `harness-bar.qml` checks (a
+   refused start for consent and one for another reason, from the menu and through the IPC
+   function) and by the flake check of the generated bindings.
+   Deps: none
+   Traps: a plain Start resumes the last meeting: never add `new: true`. The tests replace
+   `notify-send` through `shell/tests/bin`; check that before relying on it. Do not touch the
+   stop, mic and system keys.
+   Skills: none
+4. Final checks and evidence → verify by the commands under Tests, then the Codex diff review.
+   Deps: 1, 2, 3
+   Traps: quickshell only through the scripts in `shell/tests/`; no artificial load on p620.
+   Skills: none
+
+## Post-merge
+
+1. The owner updates the flake, switches and restarts the shell, then presses the start key once.
+
+## Tests
+
+- `nix develop .#shell`: `shell/tests/smoke.sh`, `call-state.sh`, `keys.sh`, `lint.sh`: rc 0.
+- The flake check that covers the key bindings: builds.
+- No Rust file changes, so the Rust suite runs in CI only.
+
+## Rollback
+
+Revert the merge commit and switch. Nothing stored changes.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+## Review triage
