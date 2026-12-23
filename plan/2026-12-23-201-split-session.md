@@ -116,13 +116,19 @@ Revert the merge commit. No data, settings or protocol change.
 
 ## Deviations
 
-None yet.
+- Step 2: the added `pub(super)` made 11 signatures too long for one line, so `cargo fmt` wrapped them (`meetings_ask`, `delete_preview`, `auto_eligible`, `auto_window`, `finish_turn`, `candidate_attach`, `recipes_run`, `stop_locked`, `retranscribe`, `settle_lookup`, `prompts_preview`). The plan asked for byte-for-byte equality apart from the visibility word. Their doc comments and bodies are byte-identical; the signatures differ in wrapping and a trailing comma only.
 
 ## Evidence
 
 - 1: `cargo test --lib -- --list`, sorted, against the baseline of 48e4459 → identical, 1002 tests
 - 1: `text comparison of the six test modules and session.rs` → 7,072 string literals equal; the rest of session.rs equal; four modules round-trip without a difference; five statements in command_tests and routing_tests differ in line wrapping only (long literals that now fit, and one trailing comma)
 - 1: `cargo test --workspace, in parts; cargo clippy --workspace --all-targets -- -D warnings; cargo fmt --all -- --check` → 0 failed, exit 0
+- 2: `text comparison of impl Daemon` → 251 methods, each in the file the plan names; 240 byte-identical apart from visibility, 11 with a wrapped signature (see Deviations)
+- 2: `visibility comparison` → 182 private methods became pub(super), each called from another file; on_call_reading and auto_poll_lock became pub(in crate::daemon); no other change
+- 2: `diff of session.rs outside impl Daemon` → 13 mod lines, and nix_settings and tap in the use list; no other import changed
+- 2: `cargo test --workspace, in parts; cargo clippy --workspace --all-targets -- -D warnings; cargo fmt --all -- --check` → 0 failed, exit 0
+- O1: `wc -l src/daemon/session.rs` → 2709
+- O2: `cargo test --lib -- --list`, sorted, against the baseline of 48e4459 → identical, 1002 tests; all passed or ignored as before
 
 ## Review triage
 
