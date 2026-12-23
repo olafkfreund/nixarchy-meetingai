@@ -6110,6 +6110,31 @@ impl Daemon {
         Ok(json!({}))
     }
 
+    /// Everything on this computer that uses captured audio, with the controls as they are now.
+    fn take_audio(
+        self: &Arc<Self>,
+        samples: &mut [f32],
+        levels: &mut Levels,
+        last_tick: &mut Instant,
+    ) {
+        self.route_audio(samples);
+        self.tap_audio(samples);
+        self.keep_audio(samples);
+        let now = Instant::now();
+        {
+            let mut g = self.inner.lock();
+            g.ring.push_interleaved(samples);
+            self.feed_sound_in(&mut g, samples, now);
+        }
+        if now.duration_since(*last_tick) >= Duration::from_secs(1) {
+            *last_tick = now;
+            self.inactivity_tick(now);
+        }
+        if let Some(v) = levels.feed(samples, now) {
+            self.emit("levels", v);
+        }
+    }
+
     /// Pump capture into the speech stream until stopped, then finish the meeting.
     async fn recording_task(
         self: Arc<Self>,
@@ -6119,6 +6144,9 @@ impl Daemon {
         meeting: String,
     ) {
         let mut live = None;
+        // Capture runs while this connects; what the service is owed waits in `owed` (#195).
+        let mut connecting = None;
+        let mut owed: std::collections::VecDeque<Vec<f32>> = std::collections::VecDeque::new();
         if let (Some(_), Some(config)) = (&session, &speech) {
             let hints = {
                 let g = self.inner.lock();
@@ -6128,13 +6156,9 @@ impl Daemon {
                     hotwords: g.settings.parakeet_hotwords.then(|| hotwords(&terms)),
                 }
             };
-            match LiveTranscriber::connect_config_with(config, hints).await {
-                Ok(l) => live = Some(l),
-                Err(error) => {
-                    self.error(error.to_string());
-                    stop.store(true, Ordering::Relaxed);
-                }
-            }
+            connecting = Some(Box::pin(LiveTranscriber::connect_config_with(
+                config, hints,
+            )));
         }
         let (mut closing, mut done, mut deadline) = (false, false, None);
         let mut system_on = true;
@@ -6149,6 +6173,21 @@ impl Daemon {
         let mut levels = Levels::default();
         let mut last_tick = Instant::now();
         while !done {
+            if let Some(connection) = &mut connecting
+                && let std::task::Poll::Ready(result) =
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(connection.as_mut().poll(cx)))
+                        .await
+            {
+                connecting = None;
+                match result {
+                    Ok(l) => live = Some(l),
+                    Err(error) => {
+                        self.error(error.to_string());
+                        stop.store(true, Ordering::Relaxed);
+                        owed.clear();
+                    }
+                }
+            }
             let mut events = Vec::new();
             let stopping = stop.load(Ordering::Relaxed);
             if stopping && !closing {
@@ -6203,35 +6242,9 @@ impl Daemon {
             for event in events {
                 match event {
                     SessionEvent::Audio(mut samples) => {
-                        self.route_audio(&mut samples);
-                        self.tap_audio(&samples);
-                        self.keep_audio(&samples);
-                        let now = Instant::now();
-                        {
-                            let mut g = self.inner.lock();
-                            g.ring.push_interleaved(&samples);
-                            self.feed_sound_in(&mut g, &samples, now);
-                        }
-                        if now.duration_since(last_tick) >= Duration::from_secs(1) {
-                            last_tick = now;
-                            self.inactivity_tick(now);
-                        }
-                        if let Some(v) = levels.feed(&samples, now) {
-                            self.emit("levels", v);
-                        }
-                        if let Some(l) = &live
-                            && let Err(error) = l.push(&samples).await
-                        {
-                            // A closed stream says why through its own events, drained below.
-                            if !matches!(&error, SttError::Socket(message) if message == transcription::STREAM_ENDED)
-                            {
-                                self.error(error.to_string());
-                                done = true;
-                            }
-                            if let Some(s) = session.take() {
-                                let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
-                            }
-                            break;
+                        self.take_audio(&mut samples, &mut levels, &mut last_tick);
+                        if connecting.is_some() || live.is_some() {
+                            owed.push_back(samples);
                         }
                     }
                     SessionEvent::Transcript(line) => {
@@ -6245,8 +6258,25 @@ impl Daemon {
                     _ => {}
                 }
             }
-            if closing && let Some(l) = &live {
-                l.finish();
+            if let Some(l) = &live {
+                // A few at a time, so a backlog never keeps the microphone waiting.
+                for _ in 0..32 {
+                    let Some(samples) = owed.pop_front() else {
+                        break;
+                    };
+                    if let Err(error) = l.push(&samples).await {
+                        owed.clear();
+                        // A closed stream says why through its own events, drained below.
+                        if !matches!(&error, SttError::Socket(message) if message == transcription::STREAM_ENDED)
+                        {
+                            self.error(error.to_string());
+                            done = true;
+                        }
+                    }
+                }
+                if closing && owed.is_empty() {
+                    l.finish();
+                }
             }
             if let Some(l) = live.as_mut() {
                 loop {
@@ -6261,9 +6291,6 @@ impl Daemon {
                             if !closing {
                                 self.error("The speech stream ended unexpectedly. Recording stopped; start again to reconnect.");
                             }
-                            if let Some(s) = session.take() {
-                                let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
-                            }
                             done = true;
                             break;
                         }
@@ -6271,16 +6298,26 @@ impl Daemon {
                 }
             }
             self.answer_pending_question();
-            if closing && (live.is_none() || deadline.is_some_and(|d| Instant::now() > d)) {
+            if closing
+                && ((live.is_none() && connecting.is_none())
+                    || deadline.is_some_and(|d| Instant::now() > d))
+            {
                 done = true;
             }
             if !done {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
-        // A stream failure ends the loop with capture still open: tear it down the same way.
-        if let Some(s) = session.take() {
-            let _ = Self::teardown_capture(pause_gate.as_ref(), s).await;
+        // A stream failure ends the loop with capture still open: tear it down the same way, and
+        // keep its last audio.
+        if let Some(mut s) = session.take() {
+            Self::close_capture(pause_gate.as_ref()).await;
+            self.sync_pause(&mut s, &mut pause_seen);
+            for event in s.stop() {
+                if let SessionEvent::Audio(mut samples) = event {
+                    self.take_audio(&mut samples, &mut levels, &mut last_tick);
+                }
+            }
         }
         drop(live);
         self.finish_recording(&meeting).await;
@@ -6292,15 +6329,6 @@ impl Daemon {
         if let Some(gate) = gate.cloned() {
             let _ = tokio::task::spawn_blocking(move || gate.close()).await;
         }
-    }
-
-    /// Every capture teardown goes through here: close the gate, then stop the devices.
-    async fn teardown_capture(
-        gate: Option<&Arc<crate::audio::microphone::PauseGate>>,
-        mut session: ListenSession,
-    ) -> Vec<SessionEvent> {
-        Self::close_capture(gate).await;
-        session.stop()
     }
 
     /// Bring the capture session up to the daemon's pause state. The generation, not the flag,
@@ -24918,6 +24946,223 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
             binary, 0,
             "audio was streamed during a pause made while connecting"
         );
+    }
+
+    /// What the fake speech service does once its slow handshake is over.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Peer {
+        Listens,
+        Refuses,
+        HangsUp,
+    }
+
+    /// A recording that keeps its audio while a fake speech service takes `delay` to answer.
+    struct Connecting {
+        d: Arc<Daemon>,
+        meeting: String,
+        stop: Arc<AtomicBool>,
+        queue: Arc<std::sync::Mutex<crate::audio::microphone::SampleQueue>>,
+        task: tokio::task::JoinHandle<()>,
+        peer: tokio::task::JoinHandle<Vec<u32>>,
+    }
+
+    /// The numbers of the fed blocks in one channel, in order; silence between them is skipped.
+    fn block_numbers(samples: impl Iterator<Item = f32>) -> Vec<u32> {
+        let mut numbers: Vec<u32> = samples
+            .map(|s| (s * 1024.0).round() as u32)
+            .filter(|n| *n > 0)
+            .collect();
+        numbers.dedup();
+        numbers
+    }
+
+    impl Connecting {
+        async fn start(delay: Duration, behaviour: Peer) -> Self {
+            use futures_util::StreamExt;
+            use tokio_tungstenite::tungstenite::Message;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                tokio::time::sleep(delay).await;
+                if behaviour == Peer::Refuses {
+                    return Vec::new();
+                }
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let mut heard: Vec<f32> = Vec::new();
+                while let Ok(Some(Ok(m))) =
+                    tokio::time::timeout(Duration::from_secs(10), ws.next()).await
+                {
+                    match m {
+                        Message::Binary(pcm) => heard.extend(
+                            pcm.as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|f| f32::from(i16::from_le_bytes([f[0], f[1]])) / 32767.0),
+                        ),
+                        Message::Text(t) if t.contains("CloseStream") => break,
+                        _ => {}
+                    }
+                    if behaviour == Peer::HangsUp {
+                        break;
+                    }
+                }
+                block_numbers(heard.into_iter())
+            });
+            let d = daemon();
+            d.handle(
+                "settings.set",
+                json!({"key": "keep_audio", "value": true}),
+                None,
+            )
+            .await
+            .unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let gate = crate::audio::microphone::PauseGate::new();
+            let meeting = {
+                let mut g = d.inner.lock();
+                let m = meetings::start(
+                    g.db.connection(),
+                    "t",
+                    "meeting",
+                    "",
+                    None,
+                    MeetingMode::General,
+                )
+                .unwrap();
+                g.meeting_id = Some(m.clone());
+                g.recording = Some(Recording {
+                    started: Instant::now(),
+                    since_ms: now_ms(),
+                    stop: stop.clone(),
+                    speech: None,
+                    local: false,
+                    for_call: false,
+                    call_class: String::new(),
+                    call_identity: None,
+                    kept: false,
+                    handled_since: None,
+                    paused_at: None,
+                    paused: Duration::ZERO,
+                    pause: gate.clone(),
+                    signal: false,
+                    pre: None,
+                });
+                d.open_audio_writer(&mut g, &m);
+                m
+            };
+            let (capture, queue) = crate::speech::session::ListenSession::with_test_mic(None);
+            let mut speech = ProviderConfig::new("deepgram-stt", "test-key", "nova-3");
+            speech.base_url = format!("http://{address}/v1/listen");
+            let task = tokio::spawn(d.clone().recording_task(
+                Some(capture),
+                Some(speech),
+                stop.clone(),
+                meeting.clone(),
+            ));
+            Self {
+                d,
+                meeting,
+                stop,
+                queue,
+                task,
+                peer,
+            }
+        }
+
+        /// Speak the numbered 50 ms blocks in real time, then let the loop take them in.
+        async fn speak(&self, blocks: std::ops::RangeInclusive<u32>) {
+            for n in blocks {
+                self.queue.lock().unwrap().push(&[n as f32 / 1024.0; 800]);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        /// The block numbers in the kept audio and those the speech service heard.
+        async fn end(self) -> (Vec<u32>, Vec<u32>) {
+            tokio::time::timeout(Duration::from_secs(20), self.task)
+                .await
+                .unwrap()
+                .unwrap();
+            let store = self.d.audio.as_ref().unwrap();
+            let kept: Vec<f32> = store
+                .chunks(&self.meeting)
+                .unwrap()
+                .flat_map(|c| c.unwrap().samples)
+                .collect();
+            let kept = block_numbers(kept.as_chunks::<2>().0.iter().map(|f| f[0]));
+            (kept, self.peer.await.unwrap())
+        }
+    }
+
+    /// #195: the microphone's two-second queue overflowed and ended the recording. The test
+    /// queue holds four seconds, so this handshake takes longer than that.
+    #[tokio::test]
+    async fn a_slow_speech_connection_keeps_the_recording_and_all_its_audio() {
+        let c = Connecting::start(Duration::from_millis(5500), Peer::Listens).await;
+        c.speak(1..=125).await;
+        assert!(!c.stop.load(Ordering::Relaxed), "the recording ended");
+        c.stop.store(true, Ordering::Relaxed);
+        let all: Vec<u32> = (1..=125).collect();
+        assert_eq!(c.end().await, (all.clone(), all));
+    }
+
+    #[tokio::test]
+    async fn a_slow_speech_connection_applies_mute_from_the_moment_it_is_set() {
+        let run = |behaviour| async move {
+            let c = Connecting::start(Duration::from_millis(3500), behaviour).await;
+            c.speak(1..=10).await;
+            c.d.inner.lock().mic = false;
+            c.speak(11..=20).await;
+            c.d.inner.lock().mic = true;
+            c.speak(21..=30).await;
+            if behaviour == Peer::Listens {
+                c.stop.store(true, Ordering::Relaxed);
+            }
+            c.end().await
+        };
+        let (accepted, refused) = tokio::join!(run(Peer::Listens), run(Peer::Refuses));
+        let audible: Vec<u32> = (1..=10).chain(21..=30).collect();
+        assert_eq!(accepted, (audible.clone(), audible.clone()));
+        assert_eq!(refused, (audible, Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn a_slow_speech_connection_applies_pause_and_stop_while_it_waits() {
+        let paused = async {
+            let c = Connecting::start(Duration::from_millis(2500), Peer::Listens).await;
+            c.speak(1..=10).await;
+            c.d.handle("record.pause", json!({"on": true}), None)
+                .await
+                .unwrap();
+            c.speak(11..=20).await;
+            c.stop.store(true, Ordering::Relaxed);
+            c.end().await
+        };
+        let stopped = async {
+            let c = Connecting::start(Duration::from_millis(2500), Peer::Listens).await;
+            c.speak(1..=10).await;
+            // The last block is still in the microphone's queue at Stop.
+            c.queue.lock().unwrap().push(&[11.0 / 1024.0; 800]);
+            c.stop.store(true, Ordering::Relaxed);
+            c.end().await
+        };
+        let (paused, stopped) = tokio::join!(paused, stopped);
+        let first: Vec<u32> = (1..=10).collect();
+        assert_eq!(paused, (first.clone(), first));
+        let all: Vec<u32> = (1..=11).collect();
+        assert_eq!(stopped, (all.clone(), all));
+    }
+
+    #[tokio::test]
+    async fn a_slow_speech_connection_that_hangs_up_loses_no_kept_audio() {
+        let c = Connecting::start(Duration::from_millis(2000), Peer::HangsUp).await;
+        c.speak(1..=60).await;
+        let (kept, _) = c.end().await;
+        // Everything up to the hang-up at two seconds, in order.
+        assert!(kept.len() >= 36, "{kept:?}");
+        assert_eq!(kept, (1..=kept.len() as u32).collect::<Vec<_>>());
     }
 
     #[tokio::test]
