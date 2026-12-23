@@ -6665,16 +6665,25 @@ impl Daemon {
         }
     }
 
+    /// Whether the stored `keep_audio` is certainly off: `false`, or never set. An unreadable or
+    /// unknown value keeps no new audio but deletes none either (#195).
+    fn keeping_is_off(g: &Inner) -> bool {
+        store::get(g.db.connection(), "keep_audio").is_ok_and(|v| v.is_none_or(|v| v == "false"))
+    }
+
     /// Delete audio past its keep time, and audio of meetings that no longer exist (#131).
     fn sweep_audio(&self) {
         let Some(store) = &self.audio else {
             return;
         };
-        let g = self.inner.lock();
-        if !g.settings.keep_audio {
-            drop(g);
-            if let Err(e) = store.delete_all() {
-                tracing::warn!(event = "audio_delete_failed", error = %e);
+        let mut g = self.inner.lock();
+        // The cached settings can be the defaults after a read error: never delete by them.
+        let Ok(settings) = Settings::load(&g.db) else {
+            return;
+        };
+        if !settings.keep_audio {
+            if Self::keeping_is_off(&g) {
+                self.drop_all_audio(&mut g);
             }
             return;
         }
@@ -6687,7 +6696,7 @@ impl Daemon {
         .flatten()
         .map(str::to_owned)
         .collect();
-        let keep = Duration::from_secs(u64::from(g.settings.audio_keep_hours) * 3600);
+        let keep = Duration::from_secs(u64::from(settings.audio_keep_hours) * 3600);
         let c = g.db.connection();
         let swept = store.sweep(std::time::SystemTime::now(), keep, &live, |m| {
             match meetings::ended_unix(c, m) {
@@ -8906,6 +8915,9 @@ impl Daemon {
             Value::Null => String::new(),
             other => other.to_string(),
         };
+        if !super::nix_settings::valid(&args.key, &text) {
+            return Err(format!("invalid value for '{}'", args.key));
+        }
         if text.starts_with("custom-") {
             let kind = match args.key.as_str() {
                 "chat_provider" | "live_provider" => Some(Kind::Chat),
@@ -8934,7 +8946,7 @@ impl Daemon {
         }
         let before = resolve_speech(&g.settings);
         Settings::set(&g.db, &args.key, &text).map_err(|e| e.to_string())?;
-        g.settings = Settings::load(&g.db).unwrap_or_default();
+        g.settings = Settings::load(&g.db).map_err(|e| e.to_string())?;
         let after = resolve_speech(&g.settings);
         if (g.recording.is_some() || g.dictation.is_some())
             && (before.id != after.id || before.language != after.language)
@@ -8942,7 +8954,7 @@ impl Daemon {
             self.emit("notice", json!({"text": "Speech engine and language changes apply at the next recording start."}));
         }
         self.auto_stop_disallowed(g); // a mode change can take consent away
-        if !g.settings.keep_audio {
+        if args.key == "keep_audio" && Self::keeping_is_off(g) {
             self.drop_all_audio(g);
         }
         if g.settings.inactivity_stop_minutes == 0 {
@@ -18012,6 +18024,89 @@ cat "$0.json"
         assert!(!d.audio.as_ref().unwrap().has(&m));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_refuse_an_invalid_keep_audio_and_delete_nothing() {
+        let d = daemon();
+        keeping(&d, true).await;
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        for value in [
+            json!("on"),
+            json!("True"),
+            json!("1"),
+            json!(1),
+            json!(""),
+            json!(null),
+        ] {
+            let got = d
+                .handle(
+                    "settings.set",
+                    json!({"key": "keep_audio", "value": value}),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                got.unwrap_err(),
+                "invalid value for 'keep_audio'",
+                "{value}"
+            );
+            assert!(d.audio.as_ref().unwrap().has(&m), "{value}");
+            assert!(d.inner.lock().settings.keep_audio, "{value}");
+        }
+        keeping(&d, false).await;
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_other_than_keep_audio_delete_no_kept_audio() {
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        let scale = |n: u32| json!({"key": "text_scale", "value": n});
+        d.handle("settings.set", scale(120), None).await.unwrap();
+        assert!(d.audio.as_ref().unwrap().has(&m), "keeping is off");
+
+        // The settings cannot be read back after the write.
+        keeping(&d, true).await;
+        d.inner
+            .lock()
+            .db
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER broken AFTER UPDATE ON app_settings WHEN new.key='text_scale'
+                 BEGIN INSERT OR REPLACE INTO app_settings(key,value) VALUES('chat_model', x'00'); END",
+            )
+            .unwrap();
+        assert!(d.handle("settings.set", scale(130), None).await.is_err());
+        assert!(d.audio.as_ref().unwrap().has(&m), "read-back failed");
+        assert!(d.inner.lock().settings.keep_audio);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sweep_deletes_all_audio_only_on_a_certain_off() {
+        let d = daemon();
+        let m = short_meeting(&d).await;
+        put_audio(&d, &m);
+        let sql = |sql: &str| {
+            d.inner.lock().db.connection().execute_batch(sql).unwrap();
+        };
+        // The cached settings are the defaults: keeping is off.
+        for stored in ["on", "true"] {
+            sql(&format!(
+                "INSERT OR REPLACE INTO app_settings(key,value) VALUES('keep_audio','{stored}')"
+            ));
+            d.sweep_audio();
+            assert!(d.audio.as_ref().unwrap().has(&m), "{stored}");
+        }
+        sql("ALTER TABLE app_settings RENAME TO hidden");
+        d.sweep_audio();
+        assert!(d.audio.as_ref().unwrap().has(&m), "unreadable settings");
+        sql("ALTER TABLE hidden RENAME TO app_settings");
+        sql("UPDATE app_settings SET value='false' WHERE key='keep_audio'");
+        d.sweep_audio();
+        assert!(!d.audio.as_ref().unwrap().has(&m));
+    }
+
     /// Interleaved stereo of `seconds`, silent except each (channel, from, to, level) span.
     fn stereo(seconds: f64, spans: &[(usize, f64, f64, f32)]) -> Vec<f32> {
         let rate = f64::from(crate::audio::SAMPLE_RATE);
@@ -19419,7 +19514,7 @@ cat "$0.json"
         for (cmd, args) in [
             ("state.get", json!({})),
             ("settings.get", json!({})),
-            ("settings.set", json!({"key": "text_scale", "value": 1.2})),
+            ("settings.set", json!({"key": "text_scale", "value": 120})),
             ("session.list", json!({})),
             ("series.list", json!({})),
             ("now.get", json!({})),
