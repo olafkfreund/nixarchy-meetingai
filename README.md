@@ -517,7 +517,8 @@ removes it. The row shows how many files are indexed.
   `project.read`). They read only what the index holds.
 - When you delete the profile or clear its folder, the folder's text is
   removed from the index files. What an earlier version left behind is removed
-  when the app starts.
+  when the app starts. After you choose another folder, the old one's text is
+  removed once the new folder has been read.
 
 ### Research tools
 
