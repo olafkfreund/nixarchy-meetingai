@@ -120,7 +120,9 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1: `cargo test --lib -- --list`, sorted, against the baseline of 48e4459 → identical, 1002 tests
+- 1: `text comparison of the six test modules and session.rs` → 7,072 string literals equal; the rest of session.rs equal; four modules round-trip without a difference; five statements in command_tests and routing_tests differ in line wrapping only (long literals that now fit, and one trailing comma)
+- 1: `cargo test --workspace, in parts; cargo clippy --workspace --all-targets -- -D warnings; cargo fmt --all -- --check` → 0 failed, exit 0
 
 ## Review triage
 
