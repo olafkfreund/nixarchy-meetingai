@@ -426,6 +426,11 @@ impl Daemon {
             Some(record) => self.load_meeting(g, id, record),
             None => self.restore_chat(g, id),
         };
+        if loaded.is_err() {
+            // Half a meeting stays unmarked: a local-only interview's text could reach the cloud.
+            self.reset_session_keeping_capture(g, agent);
+            self.emit("session.reset", json!({}));
+        }
         // Also when loading failed: the reset already left the previous session.
         self.emit_state(g);
         loaded.map(|()| json!({"kind": kind}))
