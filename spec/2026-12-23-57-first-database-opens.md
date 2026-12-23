@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 57
 intent: intent/2026-12-23-57-first-database-opens.md
 ---

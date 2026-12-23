@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 57
 spec: spec/2026-12-23-57-first-database-opens.md
 tiers:
