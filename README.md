@@ -369,6 +369,14 @@ only as long as you need it, and make hiring decisions yourself.
   Antigravity, OpenCode, Codex, Ollama Cloud, then Ollama. Live answers skip
   the slower Antigravity and Codex. Notes fall back too. A local Ollama model
   gets up to 5 minutes to load before the next provider is tried.
+  A Claude command that sends nothing for 2 minutes, or a Codex or Antigravity
+  command for 5 minutes, is stopped and counts as failed.
+- **Pictures:** a question with a new picture goes only to providers that can
+  read images. If your chosen provider can't, the question is refused and the
+  picture stays ready to send. Earlier pictures in the chat are left out.
+- **Cut-off answers:** when an answer reaches the provider's length limit, the
+  text stays and the chat says that the answer is incomplete. No other provider
+  is asked.
 - **Proxies and redirects:** a server at `localhost` or a loopback address is
   always contacted directly, also when `HTTP_PROXY` is set. Redirects are not
   followed: if a server moved, enter its final address.
