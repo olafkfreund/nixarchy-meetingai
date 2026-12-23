@@ -13,7 +13,7 @@ use crate::core::{
     domain::Message,
     settings::{MeetingMode, Settings},
 };
-use crate::daemon::session::{RemoteTurn, local_notes_provider};
+use crate::daemon::session::RemoteTurn;
 use crate::db::{
     Database,
     items::{self, ItemRecord, NewItem, Scope},
@@ -590,7 +590,7 @@ pub(crate) async fn attempt_chain(
     loop {
         let remote = authorize(config)?;
         let result = engine::stream_chat(
-            meeting_client(local_notes_provider(config)),
+            &engine::client_for(config),
             config,
             history,
             context,
@@ -628,38 +628,6 @@ pub(crate) async fn attempt_chain(
             }
         }
     }
-}
-
-/// Keep redirects from replaying a meeting prompt beyond the authorized request.
-pub(crate) fn meeting_client(loopback: bool) -> &'static reqwest::Client {
-    use std::sync::OnceLock;
-
-    static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
-    static REMOTE: OnceLock<reqwest::Client> = OnceLock::new();
-    (if loopback { &LOCAL } else { &REMOTE })
-        .get_or_init(|| build_meeting_client(loopback, 180, 30))
-}
-
-pub(crate) fn meeting_loading_client() -> &'static reqwest::Client {
-    static LOCAL: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    LOCAL.get_or_init(|| build_meeting_client(true, 600, 300))
-}
-
-fn build_meeting_client(loopback: bool, timeout: u64, read_timeout: u64) -> reqwest::Client {
-    crate::core::install_tls_provider();
-    let builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(timeout))
-        .read_timeout(Duration::from_secs(read_timeout))
-        .redirect(reqwest::redirect::Policy::none());
-    let builder = if loopback {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    builder
-        .build()
-        .expect("meeting HTTP client settings are valid")
 }
 
 /// Run blocking database work off the async runtime.

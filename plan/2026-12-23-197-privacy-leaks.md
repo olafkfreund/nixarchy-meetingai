@@ -164,11 +164,13 @@ Revert the merge. There is no schema change. Files left out of a project index c
 
 ## Deviations
 
-None yet.
+- Step 1: the unit tests at `engine.rs:848` and `session.rs:15110` use a small `client_for(config)` helper, as the app's callers do.
 
 ## Evidence
 
-None yet.
+- 1 red: `cargo test --lib prox redirect` → 6 failed: through the proxy variables, question generation, ask, the model list, OpenCode and speech did not reach the loopback server directly (0 of 2, 0 of 1, 0 of 1 and 0 of 3 requests), and a redirected question and speech request were sent on
+- 1: `cargo test --lib prox redirect` → 8 passed; the whole library suite (970), the integration tests and clippy pass
+- O4: `cargo test --lib prox redirect` → 8 passed
 
 ## Review triage
 

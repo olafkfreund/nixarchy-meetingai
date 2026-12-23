@@ -227,7 +227,7 @@ async fn connect() -> Result<(String, String, Active), ChatError> {
 /// `provider/model` ids from the server's configured providers.
 pub async fn models() -> Result<Vec<String>, String> {
     let (base, password, _active) = connect().await.map_err(|e| e.to_string())?;
-    let response = super::engine::http_client()
+    let response = super::engine::http_client(&base)
         .get(format!("{base}/config/providers"))
         .basic_auth("opencode", Some(&password))
         .timeout(Duration::from_secs(20))
@@ -381,7 +381,7 @@ async fn turn<F: Future<Output = ()>>(
         return Ok(String::new());
     }
     let mut cancellation = (*cancel).clone();
-    let client = super::engine::loading_http_client();
+    let client = super::engine::loading_http_client(base);
     let http = |e: reqwest::Error| ChatError::Cli(e.without_url().to_string());
     let get = |path: &str| {
         client
@@ -663,6 +663,32 @@ mod tests {
 
     fn sse(events: &[Value]) -> String {
         events.iter().map(|e| format!("data: {e}\n\n")).collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "run by the_local_server_is_never_reached_through_the_proxy"]
+    async fn proxy_child() {
+        let server = crate::core::network::test_support::Counter::new(500, "");
+        let (_tx, rx) = watch::channel(false);
+        let answer = turn(
+            &server.url,
+            "pw",
+            ("openai", "gpt-a"),
+            "be brief",
+            "hi",
+            Arc::new(rx),
+            Duration::from_secs(5),
+            |_| std::future::ready(()),
+        )
+        .await;
+        assert!(answer.is_err());
+        assert_eq!(server.hits(), 1);
+    }
+
+    #[test]
+    fn the_local_server_is_never_reached_through_the_proxy() {
+        let child = "ai::chat::opencode::tests::proxy_child";
+        assert_eq!(crate::core::network::test_support::behind_proxy(child), 0);
     }
 
     #[tokio::test]

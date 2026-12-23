@@ -281,10 +281,11 @@ async fn get_page(
 }
 
 async fn fetch(config: &ProviderConfig) -> Result<Vec<String>, String> {
-    let base = Url::parse(&models_endpoint(config)?)
-        .map_err(|_| format!("The model catalogue URL is invalid.{KEEP}"))?;
+    let endpoint = models_endpoint(config)?;
+    let base =
+        Url::parse(&endpoint).map_err(|_| format!("The model catalogue URL is invalid.{KEEP}"))?;
     let headers = auth_headers(config)?;
-    let client = crate::ai::engine::http_client();
+    let client = crate::ai::engine::http_client(&endpoint);
     let mut ids = BTreeSet::new();
     let mut requested = HashSet::new();
     let mut cursor: Option<PageCursor> = None;
@@ -340,7 +341,7 @@ async fn completion_only(
     };
     let origin = tags.trim_end_matches("/api/tags").to_owned();
     let cache = SHOWN.get_or_init(Default::default);
-    let client = crate::ai::engine::http_client();
+    let client = crate::ai::engine::http_client(&origin);
     let check = |model: String| {
         let (client, origin) = (client.clone(), origin.clone());
         async move {
@@ -513,6 +514,21 @@ mod tests {
         config.custom = Some(crate::ai::catalog::custom::CustomProvider::default());
         config.base_url = url;
         config
+    }
+
+    #[tokio::test]
+    #[ignore = "run by local_model_lists_never_use_the_proxy"]
+    async fn proxy_child() {
+        let server = crate::core::network::test_support::Counter::new(500, "");
+        let url = format!("{}/v1/chat/completions", server.url);
+        assert!(super::fetch(&gateway(url)).await.is_err());
+        assert_eq!(server.hits(), 1);
+    }
+
+    #[test]
+    fn local_model_lists_never_use_the_proxy() {
+        let child = "ai::catalog::models::tests::proxy_child";
+        assert_eq!(crate::core::network::test_support::behind_proxy(child), 0);
     }
 
     fn temp_db_path(tag: &str) -> (PathBuf, PathBuf) {

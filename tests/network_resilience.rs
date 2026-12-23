@@ -122,7 +122,7 @@ async fn many_requests_are_in_flight_together_on_few_workers() {
                 let mut config = ProviderConfig::new("ollama", "", "stub");
                 config.base_url = url;
                 stream_chat(
-                    &http_client(),
+                    &http_client("http://127.0.0.1"),
                     &config,
                     &ask("hi"),
                     &TurnContext::default(),
@@ -160,7 +160,7 @@ async fn stop_ends_a_call_stuck_on_an_error_body() {
     let (stop, cancel) = watch::channel(false);
     let call = tokio::spawn(async move {
         stream_chat(
-            &http_client(),
+            &http_client("http://127.0.0.1"),
             &config,
             &ask("hi"),
             &TurnContext::default(),
@@ -195,7 +195,7 @@ async fn stop_ends_a_call_blocked_on_a_slow_consumer() {
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
     let call = tokio::spawn(async move {
         stream_chat_bounded(
-            &http_client(),
+            &http_client("http://127.0.0.1"),
             &config,
             &ask("hi"),
             &TurnContext::default(),
@@ -257,7 +257,7 @@ async fn failures_never_leak_the_key_and_a_cut_stream_is_not_success() {
         config.api_key = KEY.into();
         let (_keep, cancel) = watch::channel(false);
         let message = stream_chat(
-            &http_client(),
+            &http_client("http://127.0.0.1"),
             &config,
             &ask("hi"),
             &TurnContext::default(),
@@ -282,7 +282,7 @@ async fn a_body_that_goes_quiet_times_out() {
     })
     .await;
     // Building a client directly needs the TLS provider the app's own client installs.
-    let _ = http_client();
+    let _ = http_client("http://127.0.0.1");
     let client = reqwest::Client::builder()
         .read_timeout(Duration::from_millis(250))
         .build()

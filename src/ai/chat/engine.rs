@@ -59,13 +59,18 @@ pub struct TurnContext {
     pub research: Option<Vec<(String, String)>>,
 }
 
-pub fn loading_http_client() -> reqwest::Client {
-    crate::core::network::loading_chat_client()
+pub(crate) fn loading_http_client(url: &str) -> reqwest::Client {
+    crate::core::network::loading_chat_client(url)
 }
 
-/// Returns the shared HTTP client configured for standard chat turns.
-pub fn http_client() -> reqwest::Client {
-    crate::core::network::chat_client()
+/// The shared HTTP client for a standard chat turn at `url`.
+pub fn http_client(url: &str) -> reqwest::Client {
+    crate::core::network::chat_client(url)
+}
+
+/// The client for `config`'s own endpoint. Command-line providers have none and use no client.
+pub(crate) fn client_for(config: &ProviderConfig) -> reqwest::Client {
+    http_client(&config.endpoint().unwrap_or_default())
 }
 
 /// Anthropic's native API takes `x-api-key`; everything else takes a bearer token.
@@ -633,7 +638,7 @@ mod tests {
 
     #[test]
     fn moves_on_request() {
-        let error = http_client().get("not a URL").build().unwrap_err();
+        let error = http_client("").get("not a URL").build().unwrap_err();
         assert!(moves_on(&ChatError::Request(error)));
     }
 
@@ -845,7 +850,7 @@ mod tests {
         config.custom = Some(Default::default());
         config.base_url = "http://127.0.0.1:1/v1/chat/completions".into();
         let res = stream_chat(
-            &http_client(),
+            &client_for(&config),
             &config,
             &[Message::user("ping")],
             &TurnContext::default(),

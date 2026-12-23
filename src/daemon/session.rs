@@ -1384,25 +1384,13 @@ fn plan_chain(
 /// an ollama cloud model. An empty `base_url` means the provider's default, which is loopback.
 fn stays_local(config: &ProviderConfig) -> bool {
     let loopback = (config.base_url.is_empty() && config.id != "openai-compatible-stt")
-        || loopback_url(&config.base_url);
+        || crate::core::network::loopback_url(&config.base_url);
     let model = config.model.to_lowercase();
     // Ollama runs hosted models through a loopback server: `gpt-oss:120b-cloud`, `glm-4.7:cloud`.
     loopback
         && config.id != "ollama-cloud"
         && !model.ends_with("-cloud")
         && !model.ends_with(":cloud")
-}
-
-fn loopback_url(url: &str) -> bool {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .is_some_and(|h| {
-            h.eq_ignore_ascii_case("localhost")
-                || h.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
 }
 
 /// Whether any provider in a chat chain, fallbacks included, sends text off this machine.
@@ -1417,7 +1405,7 @@ fn speech_leaves(config: &ProviderConfig) -> bool {
         .custom
         .as_ref()
         .filter(|c| c.streaming)
-        .is_none_or(|c| loopback_url(&c.stream_url));
+        .is_none_or(|c| crate::core::network::loopback_url(&c.stream_url));
     !(local_speech(&config.id) && stays_local(config) && stream_local)
 }
 
@@ -4628,11 +4616,11 @@ impl Daemon {
                     g.loading = loopback_ollama(config);
                 }
                 let client = if loopback_ollama(config) {
-                    recap::meeting_loading_client()
+                    engine::loading_http_client(&config.endpoint().unwrap_or_default())
                 } else {
-                    recap::meeting_client(local_notes_provider(config))
+                    engine::client_for(config)
                 };
-                engine::stream_chat_bounded(client, config, history, context, cancel, |delta| {
+                engine::stream_chat_bounded(&client, config, history, context, cancel, |delta| {
                     let checkpoint = last.lock().elapsed() >= Duration::from_millis(150);
                     if checkpoint {
                         *last.lock() = Instant::now();
@@ -8920,7 +8908,7 @@ impl Daemon {
         context: &TurnContext,
     ) -> Result<String, String> {
         let (cancel, rx) = tokio::sync::watch::channel(false);
-        let client = engine::http_client();
+        let client = engine::client_for(config);
         let call = engine::stream_chat(&client, config, history, context, Arc::new(rx), |_| {});
         tokio::pin!(call);
         tokio::select! {
@@ -9587,7 +9575,7 @@ impl Daemon {
                     let mut config = config;
                     config.custom.as_mut().unwrap().streaming = false;
                     engine::stream_chat(
-                        &engine::http_client(),
+                        &engine::client_for(&config),
                         &config,
                         &[Message::user("Reply briefly.")],
                         &TurnContext::default(),
@@ -10118,7 +10106,7 @@ impl Daemon {
         let reply = tokio::time::timeout(
             Duration::from_secs(120),
             engine::stream_chat(
-                &engine::http_client(),
+                &engine::client_for(&config),
                 &config,
                 &[Message::user(prompt)],
                 &context,
@@ -14530,6 +14518,62 @@ mod command_tests {
         assert_eq!(speech.language, "nb");
     }
 
+    /// Ask across meetings and question generation, once each, at a custom provider at `url`.
+    async fn ask_and_questions_at(url: &str) -> (String, String) {
+        let d = daemon();
+        let id = local_custom(&d, "openai", &format!("{url}/v1/chat/completions")).await;
+        let (config, candidate) = {
+            let mut g = d.inner.lock();
+            g.settings.chat_provider = id;
+            let c = g.db.connection();
+            let candidate = candidates::create(c, "Workshop Guest").unwrap().id;
+            candidates::add_document(
+                c,
+                &candidate,
+                "cv",
+                "cv.txt",
+                "Fired kilns.",
+                None,
+                "text/plain",
+            )
+            .unwrap();
+            (d.chat_config(&g.settings, false).unwrap(), candidate)
+        };
+        let history = [Message::user("Which kiln?")];
+        let asked = Daemon::ask_once(&config, &history, &TurnContext::default())
+            .await
+            .unwrap_err();
+        let questions = d.questions_generate(&candidate).await.unwrap_err();
+        (asked, questions)
+    }
+
+    #[tokio::test]
+    #[ignore = "run by local_questions_never_use_the_proxy"]
+    async fn proxy_child() {
+        let server = crate::core::network::test_support::Counter::new(500, "");
+        ask_and_questions_at(&server.url).await;
+        assert_eq!(server.hits(), 2);
+    }
+
+    #[test]
+    fn local_questions_never_use_the_proxy() {
+        let child = "daemon::session::command_tests::proxy_child";
+        assert_eq!(crate::core::network::test_support::behind_proxy(child), 0);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_does_not_pass_a_question_on() {
+        use crate::core::network::test_support::Counter;
+        let other = Counter::new(200, "");
+        let first = Counter::new(307, &format!("Location: {}/x\r\n", other.url));
+        let (asked, questions) = ask_and_questions_at(&first.url).await;
+        assert!(
+            asked.contains("307") && questions.contains("307"),
+            "{asked} / {questions}"
+        );
+        assert_eq!((first.hits(), other.hits()), (2, 0));
+    }
+
     #[tokio::test]
     async fn dictation_rechecks_local_only_before_sending() {
         let d = daemon();
@@ -15107,7 +15151,7 @@ mod command_tests {
         c.base_url = url;
         c.custom.as_mut().unwrap().streaming = false;
         engine::stream_chat(
-            &engine::http_client(),
+            &engine::client_for(&c.to_config()),
             &c.to_config(),
             &[Message::user("hi")],
             &TurnContext::default(),
