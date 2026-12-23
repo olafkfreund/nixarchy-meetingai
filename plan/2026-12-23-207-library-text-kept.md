@@ -43,7 +43,7 @@ dependencies: []
 - **O1.** Unsaved text in a profile or prompt stays when the Library refreshes in the background.
 - **O2.** Save never stores one prompt's text under another prompt.
 - **O3.** A refused rename or a failed save shows its error, and the editor stays on the same profile with its text.
-- **O4.** A refused start from the bar menu or the key is shown: the overlay with the consent question, or a notification.
+- **O4.** A refused start from the bar menu or the key gives a notification with the reason; when consent is missing, the overlay opens too.
 
 ## Design
 
@@ -51,8 +51,10 @@ dependencies: []
   A field whose text differs from that is unsaved. A refresh of the same profile or prompt
   leaves unsaved fields alone and updates the others.
 - Choosing another profile, mode or prompt still replaces the text, as today.
-- The bar and the key use one way to start a recording, with the error handling that "Take
-  notes" already has. The key goes through the shell, as the pause key does.
+- The bar menu and the key show a refused start as a notification. When consent is missing
+  the overlay opens too, because recording is allowed from there. The overlay alone does not
+  say why: its consent question belongs to its own connection. The key goes through the shell,
+  as the pause key does.
 
 Rejected: a question before unsaved text is replaced by the user's own choice (a new feature);
 stopping background refreshes while the Library is open (lists would be stale); a notification
@@ -72,7 +74,7 @@ owner has switched.
 | O1 Unsaved text in a profile or prompt stays when the Library refreshes in the background | harness-library checks of steps 1 and 2 | pre-merge |
 | O2 Save never stores one prompt's text under another prompt | harness-library checks of step 2 | pre-merge |
 | O3 A refused rename or a failed save shows its error, and the editor stays on the same profile with its text | harness-library checks of step 1 | pre-merge |
-| O4 A refused start from the bar menu or the key is shown | harness-bar checks of step 3 and the flake check of the bindings | pre-merge |
+| O4 A refused start from the bar menu or the key gives a notification with the reason, and opens the overlay when consent is missing | harness-bar checks of step 3 and the flake check of the bindings | pre-merge |
 
 ## Steps
 
@@ -82,11 +84,13 @@ runs against the old behaviour and must fail there.
 1. `shell/Library.qml`, profiles: keep the name, about text and brief that were last loaded.
    `onCurChanged` for the same profile replaces only fields without unsaved text; for another
    profile it replaces all. `saveProfile` and the Rename button get a callback: on success
-   take over the saved values (or the new name in `selName`) and reload; on failure set
+   take over the saved values and reload; after a rename also move the remembered profile name
+   and `watchLoadedFor` to the new name, so unsaved text and watch rules stay; on failure set
    `root.error` and change nothing else. The two context settings are sent only after a
    successful save. → verify by `smoke.sh` with new checks in `harness-library.qml`: type,
    send `notes.updated` and `profiles.indexed`, text is still there; an untouched field does
-   update; rename to an existing name; a failed save.
+   update; rename to an existing name; a
+   successful rename with unsaved text and an unsaved watch rule; a failed save.
    Deps: none
    Traps: `cur` is found by name and falls back to the selected profile, so after a rename
    `selName` must change before the list arrives. A save during which the user types on must
@@ -104,15 +108,18 @@ runs against the old behaviour and must fail there.
    Traps: `onTabChanged` and `load()` also call `loadPrompt`. A failed `prompts.get` must not
    leave an empty text that can be saved.
    Skills: none
-3. `shell/BarWidget.qml`, `shell/Service.qml`, `nix/hm-module.nix`: `choose("record.start")`
-   gets the callback of `takeNotes`, shared in one function. `Service.qml` gets an IPC function
-   `record` that sends `record.start` with no arguments and shows an error the same way. The
-   record key runs `omarchy-shell meetingai record`. → verify by `harness-bar.qml` checks (a
-   refused start for consent and one for another reason, from the menu and through the IPC
-   function) and by the flake check of the generated bindings.
+3. `shell/BarWidget.qml`, `shell/Service.qml`, `nix/hm-module.nix`, `flake.nix`:
+   `choose("record.start")` gets a callback that shows the reason with `notify-send`, without
+   the `consent_required: ` or `local_only: ` prefix, and opens the overlay when consent is
+   missing. "Take notes" uses the same callback. `Service.qml` gets an IPC function `record`
+   that sends `record.start` without arguments and does the same through its own `notifyError`
+   and `summon`. The record key runs `omarchy-shell meetingai record`, and the flake check
+   `hm-binds` covers it. → verify by `harness-bar.qml` checks (refused for consent and for
+   another reason, from the menu and through the service) and by building `hm-binds`.
    Deps: none
-   Traps: a plain Start resumes the last meeting: never add `new: true`. The tests replace
-   `notify-send` through `shell/tests/bin`; check that before relying on it. Do not touch the
+   Traps: a plain Start resumes the last meeting: never add `new: true`. `smoke.sh`
+   replaces `notify-send` with a script that logs each call. `hm-binds` expects `pause` last in
+   its list. Do not touch the
    stop, mic and system keys.
    Skills: none
 4. Final checks and evidence → verify by the commands under Tests, then the Codex diff review.
@@ -141,3 +148,5 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: not obtained (quota_exhausted: the codex subscription is out of quota; try later or use another backend)
