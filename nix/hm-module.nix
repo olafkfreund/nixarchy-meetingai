@@ -120,7 +120,7 @@ let
     ];
     record = [
       "Meeting AI: start recording"
-      "${bin} ctl record.start"
+      "omarchy-shell meetingai record"
     ];
     stop = [
       "Meeting AI: stop recording"

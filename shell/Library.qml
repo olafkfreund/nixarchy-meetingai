@@ -130,13 +130,18 @@ Item {
     property string watchError: ""
     property string watchSaved: ""
     property bool watchReady: false   // the current profile's rules arrived: until then nothing can be edited or saved under its name
+    property var loadedProfile: ({ name: "", about: "", brief: "" })   // as last loaded or saved: a field that differs is unsaved
     onCurChanged: {
-        aboutText.text = cur ? String(cur.personal_context || "") : "";
-        briefText.text = cur ? String(cur.meeting_context || "") : "";
-        nameField.text = cur ? cur.name : "";
-        var n = cur ? cur.name : "";
+        var n = cur ? cur.name : "", old = root.loadedProfile, other = n !== old.name;
+        var next = { name: n, about: cur ? String(cur.personal_context || "") : "", brief: cur ? String(cur.meeting_context || "") : "" };
+        root.loadedProfile = next;   // before the fields, so that text set here does not count as typed
+        if (other || aboutText.text === old.about) aboutText.text = next.about;
+        if (other || briefText.text === old.brief) briefText.text = next.brief;
+        if (other) nameField.text = n;
         if (n !== root.watchLoadedFor) { root.watchLoadedFor = n; root.loadWatchRules(n); }
     }
+    // Typing pins the profile: one that is open only because it is selected would change with the selection.
+    function pinProfile(typed) { if (typed && root.cur) root.selName = root.cur.name; }
     function loadWatchRules(name) {
         root.watchError = "";
         root.watchSaved = "";
@@ -208,9 +213,27 @@ Item {
     }
     function saveProfile() {
         if (!cur) return;
-        var a = aboutText.text, b = briefText.text;
-        root.client.send("profiles.save", { name: cur.name, personal_context: a, meeting_context: b }, root.reload);
-        if (cur.selected) { root.client.setSetting("personal_context", a); root.client.setSetting("meeting_context", b); }
+        var name = cur.name, a = aboutText.text, b = briefText.text;
+        root.error = "";
+        root.client.send("profiles.save", { name: name, personal_context: a, meeting_context: b }, function(r) {
+            if (!r.ok) { root.error = String(r.error); return; }
+            if (root.loadedProfile.name === name) root.loadedProfile = { name: name, about: a, brief: b };
+            if (root.cur && root.cur.name === name && root.cur.selected) { root.client.setSetting("personal_context", a); root.client.setSetting("meeting_context", b); }
+            root.reload();
+        });
+    }
+    function renameProfile(o, n) {
+        root.error = "";
+        root.client.send("profiles.rename", { name: o, new_name: n }, function(r) {
+            if (!r.ok) { root.error = String(r.error); return; }
+            var shown = root.cur && root.cur.name === o;
+            if (root.loadedProfile.name === o) root.loadedProfile.name = n;
+            if (root.watchLoadedFor === o) root.watchLoadedFor = n;
+            // the list still has the old name: change it here, or cur falls back to another profile
+            root.profiles.forEach(function(p) { if (p.name === o) p.name = n; });
+            if (shown) root.selName = n;
+            root.reload();
+        });
     }
     property string promptKind: "answer"
     signal confirmRequested(string message, string label, var yes, var options)
@@ -673,9 +696,34 @@ Item {
         root.client.send("settings.search", { query: root.query }, function(r) { if (r.ok) root.found = (r.data || []).filter(function(f) { return String(f.key).indexOf("overlay_") !== 0 && String(f.key).indexOf("compact_") !== 0 && f.key !== "voice_check_paused"; }); });
     }
 
-    function loadPrompt() {
-        root.client.send("prompts.get", { mode: root.promptMode, kind: root.promptKind }, function(r) {
-            promptText.text = r.ok ? String((r.data && r.data.text !== undefined) ? r.data.text : r.data) : "";
+    property var promptLoaded: null   // {mode, kind, text} of the text in the editor; null until it arrived
+    function loadPrompt(replace) {
+        var mode = root.promptMode, kind = root.promptKind, old = root.promptLoaded;
+        if (old && (old.mode !== mode || old.kind !== kind)) { root.promptLoaded = null; promptText.text = ""; }
+        root.client.send("prompts.get", { mode: mode, kind: kind }, function(r) {
+            if (mode !== root.promptMode || kind !== root.promptKind) return;
+            if (!r.ok) { if (root.tab === "prompts") root.error = String(r.error); return; }
+            var t = String((r.data && r.data.text !== undefined) ? r.data.text : r.data);
+            if (replace || !root.promptLoaded || promptText.text === root.promptLoaded.text) promptText.text = t;
+            root.promptLoaded = { mode: mode, kind: kind, text: t };
+        });
+    }
+    function savePrompt() {
+        var at = root.promptLoaded, text = promptText.text;
+        if (!at) return;
+        root.error = "";
+        root.client.send("prompts.set", { mode: at.mode, kind: at.kind, text: text }, function(r) {
+            if (!r.ok) { root.error = String(r.error); return; }
+            var now = root.promptLoaded;
+            if (now && now.mode === at.mode && now.kind === at.kind) root.promptLoaded = { mode: at.mode, kind: at.kind, text: text };
+        });
+    }
+    function resetPrompt() {
+        var mode = root.promptMode, kind = root.promptKind;
+        root.error = "";
+        root.client.send("prompts.reset", { mode: mode, kind: kind }, function(r) {
+            if (!r.ok) { root.error = String(r.error); return; }
+            if (mode === root.promptMode && kind === root.promptKind) root.loadPrompt(true);
         });
     }
 
@@ -1761,18 +1809,18 @@ Item {
                     RowLayout {
                         width: parent.width
                         spacing: root.theme.gap
-                        Input { id: nameField; objectName: "profileName"; accessibleName: "Profile name"; ts: root.theme.ts; Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter }
-                        IconButton { ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Rename"; enabled: root.cur !== null && nameField.text.trim() !== "" && nameField.text !== root.cur.name; opacity: enabled ? 1 : 0.5
-                            onClicked: { var n = nameField.text.trim(), o = root.cur.name; root.selName = n; root.client.send("profiles.rename", { name: o, new_name: n }, root.reload); } }
+                        Input { id: nameField; objectName: "profileName"; onTextChanged: root.pinProfile(text !== root.loadedProfile.name); accessibleName: "Profile name"; ts: root.theme.ts; Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter }
+                        IconButton { ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Rename"; objectName: "profileRename"; enabled: root.cur !== null && nameField.text.trim() !== "" && nameField.text !== root.cur.name; opacity: enabled ? 1 : 0.5
+                            onClicked: root.renameProfile(root.cur.name, nameField.text.trim()) }
                         IconButton { objectName: "deleteProfile"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Delete"; onClicked: { var p = root.cur; root.confirmRequested("Delete the profile \"" + p.name + "\"? Its about-me, meeting brief and " + (p.documents || []).length + " attached document(s) are removed.", "Delete", function() { root.client.send("profiles.delete", { name: p.name }, root.reload); root.selName = ""; }, null); } }
                     }
                     UiText { textFormat: Text.PlainText; text: "About me"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body }
                     Hint { text: "Your role and experience; used in every answer." }
-                    Field { id: aboutText; Accessible.name: "About me"; width: parent.width; height: Math.round(Style.space(64) * root.theme.ts) }
+                    Field { id: aboutText; objectName: "aboutText"; onTextChanged: root.pinProfile(text !== root.loadedProfile.about); Accessible.name: "About me"; width: parent.width; height: Math.round(Style.space(64) * root.theme.ts) }
                     UiText { textFormat: Text.PlainText; text: "Meeting brief"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body }
                     Hint { text: "What this meeting is about (role, company, agenda)." }
-                    Field { id: briefText; Accessible.name: "Meeting brief"; width: parent.width; height: Math.round(Style.space(64) * root.theme.ts) }
-                    IconButton { ts: root.theme.ts; text: "Save"; onClicked: root.saveProfile() }
+                    Field { id: briefText; objectName: "briefText"; onTextChanged: root.pinProfile(text !== root.loadedProfile.brief); Accessible.name: "Meeting brief"; width: parent.width; height: Math.round(Style.space(64) * root.theme.ts) }
+                    IconButton { ts: root.theme.ts; text: "Save"; objectName: "profileSave"; onClicked: root.saveProfile() }
                     UiText { textFormat: Text.PlainText; text: "Documents"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body; topPadding: Style.spacing.xs }
                     Hint { text: "CV, job description, runbooks (PDF, text, markdown). Newest first in the prompt." }
                     Repeater {
@@ -2027,6 +2075,8 @@ Item {
                 width: parent.width; height: parent.height - y - promptBtns.height - parent.spacing
                 TextArea {
                     id: promptText
+                    objectName: "promptText"
+                    enabled: root.promptLoaded !== null
                     Accessible.name: "Prompt text"
                     wrapMode: TextEdit.Wrap
                     color: Commons.Color.popups.text
@@ -2044,9 +2094,9 @@ Item {
                 visible: !root.recipesView
                 width: parent.width
                 spacing: Style.spacing.xs
-                IconButton { ts: root.theme.ts; text: "Save"; onClicked: root.client.send("prompts.set", { mode: root.promptMode, kind: root.promptKind, text: promptText.text }) }
+                IconButton { ts: root.theme.ts; text: "Save"; objectName: "promptSave"; enabled: root.promptLoaded !== null; opacity: enabled ? 1 : 0.5; onClicked: root.savePrompt() }
                 IconButton { objectName: "promptShowPreview"; ts: root.theme.ts; text: "Show prompt"; visible: (root.promptKind === "live_answer" || root.promptKind === "recap") && root.promptMode === String(root.client.settings.meeting_mode || "general"); tooltipText: "The full prompt as the current meeting mode sends it"; onClicked: root.showPromptRequested(root.promptKind === "recap" ? "recap" : "live", null) }
-                IconButton { ts: root.theme.ts; text: "Reset to default"; onClicked: root.client.send("prompts.reset", { mode: root.promptMode, kind: root.promptKind }, function() { root.loadPrompt(); }) }
+                IconButton { ts: root.theme.ts; text: "Reset to default"; objectName: "promptReset"; onClicked: root.resetPrompt() }
             }
         }
 
