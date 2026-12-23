@@ -805,13 +805,17 @@ impl Daemon {
         }
         // Not when another meeting started while the events were fetched.
         let open = g.recording.is_none() && g.resume_meeting.as_deref() == Some(meeting);
-        let asked = open.then(|| Self::last_message(g, meeting)).flatten();
+        let asked = if open {
+            Self::last_message(g, meeting)
+        } else {
+            Ok(None)
+        };
         match meetings::split_at(g.db.connection(), meeting, &parts) {
             Ok(ids) => {
                 tracing::info!(event = "split", parts = ids.len() + 1);
                 if open
                     && let Some(last) = ids.last()
-                    && let Err(error) = self.follow_split(g, last, asked.as_deref())
+                    && let Err(error) = asked.and_then(|asked| self.follow_split(g, last, asked))
                 {
                     tracing::warn!(%error, "could not open the last part of a split meeting");
                     self.reset_session(g);
@@ -836,24 +840,33 @@ impl Daemon {
         }
     }
 
-    /// The newest message of the open chat, when that chat belongs to `meeting`.
-    fn last_message(g: &Inner, meeting: &str) -> Option<String> {
+    /// `None` when the open chat does not belong to `meeting`, else its newest message, if any:
+    /// an earlier split can have moved them all.
+    fn last_message(g: &Inner, meeting: &str) -> Result<Option<Option<String>>, String> {
+        let Some(chat) = g.chat.conversation_id() else {
+            return Ok(None);
+        };
         g.db.connection()
             .query_row(
-                "SELECT m.id FROM messages m
-                 JOIN meeting_conversations mc ON mc.conversation_id=m.conversation_id
-                 WHERE m.conversation_id=?1 AND mc.meeting_id=?2
-                 ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1",
-                [g.chat.conversation_id()?, meeting],
+                "SELECT (SELECT id FROM messages WHERE conversation_id=?1
+                         ORDER BY timestamp DESC, rowid DESC LIMIT 1)
+                 FROM meeting_conversations WHERE conversation_id=?1 AND meeting_id=?2",
+                [chat, meeting],
                 |r| r.get(0),
             )
-            .ok()
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     /// Move the open session to the last part of its split meeting (#203): lines, clock, series,
-    /// meeting snapshot, and the chat, which `split_at` moved when `asked`, its newest message,
-    /// belongs to that part. A running answer, attached sources and a waiting screenshot stay.
-    fn follow_split(&self, g: &mut Inner, last: &str, asked: Option<&str>) -> Result<(), String> {
+    /// meeting snapshot, and the chat, which `split_at` moved when its newest message, in
+    /// `asked`, belongs to that part. A running answer, attached sources and a waiting screenshot stay.
+    fn follow_split(
+        &self,
+        g: &mut Inner,
+        last: &str,
+        asked: Option<Option<String>>,
+    ) -> Result<(), String> {
         let c = g.db.connection();
         let duration = meetings::get(c, last)
             .map_err(|e| e.to_string())?
@@ -871,7 +884,7 @@ impl Daemon {
                         "SELECT m.conversation_id FROM messages m
                      JOIN meeting_conversations mc ON mc.conversation_id=m.conversation_id
                      WHERE m.id=?1 AND mc.meeting_id=?2",
-                        [asked, last],
+                        rusqlite::params![asked, last],
                         |r| r.get(0),
                     )
                     .optional()

@@ -15633,19 +15633,27 @@ async fn reopened_meeting_with_a_grown_snapshot_opens_twice() {
     let m = ask_meeting(&d, "Big", "2026-01-01 10:00:00", "a", &["a line"], None);
     d.session_restore(&m, false).unwrap();
     let used = snapshots(&d)[0].1.chars().count();
-    let user = Attachment::text(
-        "user".into(),
-        "user.txt".into(),
-        "u".repeat(context::MAX_TOTAL_CHARS - used),
-    );
-    context::add(&mut d.inner.lock().sources, user).unwrap();
+    // One source holds at most 16,000 characters, so several fill the shared limit.
+    let mut left = context::MAX_TOTAL_CHARS - used;
+    let mut own = 0;
+    while left > 0 {
+        let size = left.min(15_000);
+        let user = Attachment::text(format!("user-{own}"), "user.txt".into(), "u".repeat(size));
+        context::add(&mut d.inner.lock().sources, user).unwrap();
+        (left, own) = (left - size, own + 1);
+    }
     save_chat_of(&d, &m);
     d.reset_session(&mut d.inner.lock());
     set_notes(&d, &m, &"grown ".repeat(300));
     for round in ["first", "second"] {
         d.session_restore(&m, false).expect(round);
         assert!(snapshots(&d)[0].1.contains("grown"), "{round}");
-        assert!(d.inner.lock().sources.iter().any(|s| s.id == "user"));
+        {
+            let g = d.inner.lock();
+            assert_eq!(g.sources.len(), own + 1, "{round}: every source is kept");
+            let total: usize = g.sources.iter().map(|s| s.text.chars().count()).sum();
+            assert!(total > context::MAX_TOTAL_CHARS, "{round}: only {total}");
+        }
         save_chat_of(&d, &m);
         d.reset_session(&mut d.inner.lock());
     }
@@ -15768,12 +15776,14 @@ async fn split_play_continues_the_last_parts_clock() {
         )
         .unwrap();
     assert!(near.contains(&shot), "screenshot at {shot}");
+    // As if a minute had been recorded since Play.
+    d.inner.lock().recording.as_mut().unwrap().started -= Duration::from_secs(60);
     d.finish_recording(&last).await;
     let duration = meetings::get(d.inner.lock().db.connection(), &last)
         .unwrap()
         .unwrap()
         .duration_seconds;
-    assert!((1800..1830).contains(&duration), "{duration} s");
+    assert!((1860..1890).contains(&duration), "{duration} s");
 }
 
 #[tokio::test]
@@ -16146,4 +16156,58 @@ async fn split_leaves_a_session_the_user_moved_to_alone() {
     assert!(g.chat.is_streaming());
     assert_eq!(g.resume_meeting, None);
     assert!(g.transcript.is_empty());
+}
+
+#[tokio::test]
+async fn split_next_question_is_sent_with_the_last_part_only() {
+    for asked_before in [true, false] {
+        let d = daemon();
+        let m = call_to_split(
+            &d,
+            |m| {
+                if asked_before {
+                    let (turn, _) = ask_in(&d, m, "early question");
+                    d.finish_turn(turn, Ok(()), false);
+                }
+            },
+            |_| {},
+        )
+        .await;
+        d.finish_recording(&m).await;
+        let last = last_part(&d);
+        let request = image_test_provider(&d, "what now").await;
+        d.handle("chat.send", json!({"text": "what now"}), None)
+            .await
+            .unwrap();
+        let sent = sent_request(request).await;
+        assert!(sent.contains("second part words"), "{asked_before}");
+        assert!(!sent.contains("first part words"), "{asked_before}");
+        assert!(!sent.contains("early question"), "{asked_before}");
+        let chat = open_chat(&d).0.unwrap();
+        assert_eq!(chat_meetings(&d, &chat), [last], "{asked_before}");
+    }
+}
+
+#[tokio::test]
+async fn split_leaves_a_chat_that_an_earlier_split_emptied() {
+    let d = daemon();
+    let m = call_to_split(
+        &d,
+        |_| {},
+        |m| {
+            let (turn, chat) = ask_in(&d, m, "moved away");
+            d.finish_turn(turn, Ok(()), false);
+            d.inner
+                .lock()
+                .db
+                .connection()
+                .execute("DELETE FROM messages WHERE conversation_id=?1", [&chat])
+                .unwrap();
+        },
+    )
+    .await;
+    let before = open_chat(&d).0;
+    assert!(before.is_some());
+    d.finish_recording(&m).await;
+    assert_eq!(open_chat(&d).0, None);
 }

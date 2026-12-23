@@ -572,7 +572,7 @@ ShellRoot {
                 // A split moves the open session to its last part (#203): state first, then its lines.
                 c.onEvent({ event: "state", meeting: "part-2" });
                 c.onEvent({ event: "transcript.replaced", meeting: "part-2" });
-                c.onEvent(said("part-1", "last part"));
+                c.onEvent({ event: "transcript.final", who: "system", speaker: "", speaker_key: "", text: "last part", t0: 1, t1: 2, id: "part-1", edited: false, bookmarked: false });
                 var part = [];
                 for (var pi = 0; pi < c.transcript.count; pi++) part.push(c.transcript.get(pi).body);
                 root.out.splitShowsLastPart = part.join("|") === "asked before|answered before|last part";
