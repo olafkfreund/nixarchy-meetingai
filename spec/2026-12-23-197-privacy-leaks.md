@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 197
 intent: intent/2026-12-23-197-privacy-leaks.md
 ---
@@ -7,6 +7,9 @@ intent: intent/2026-12-23-197-privacy-leaks.md
 # Spec: text and audio go only where the user expects
 
 Line numbers are for `7079f90`; `session.rs` is `src/daemon/session.rs`.
+
+**Revised on 2026-12-23** after Codex reviewed the plan: S1, S4, S5 and S7 changed. S1 and
+S7 now state a limit that the first version did not mention.
 
 ## Design
 
@@ -17,6 +20,11 @@ Line numbers are for `7079f90`; `session.rs` is `src/daemon/session.rs`.
 - `spawn_follow_ups` (`:4748`) passes it to `system_prompt` in place of the fixed
   `false`, and leaves the meeting notes out when it is set.
 - The live transcript stays in both requests: the answer itself includes it today.
+- A question about a quoted transcript line gets the meeting notes today even with "No
+  context" (`:4509`). It now gets the quoted line and the transcript, without the notes.
+- **Limit: the conversation so far is still sent**, with the question and with the
+  follow-ups. An earlier answer that quoted the profile or the notes is part of it. "No
+  context" means that nothing is added to the conversation; a new chat starts clean.
 
 ### S2. Dictation checks where the audio goes (O2)
 
@@ -58,13 +66,18 @@ Line numbers are for `7079f90`; `session.rs` is `src/daemon/session.rs`.
 - The time limits of each caller stay, except for S3.
 - Live speech over a websocket needs no change: that library uses no proxy and its
   async client follows no redirect.
-- A redirect becomes a provider error with its HTTP status, as chat does today.
+- A redirect is a failed request. Chat and speech report its HTTP status. OpenCode's model
+  list reports an unreadable answer, and the check of a single Ollama model keeps the
+  model, as each does today for other failures.
+- "This machine" means `localhost` and loopback addresses, as in `loopback_url`. The
+  machine's own name or network address does not count.
 
 ### S5. Model text cannot load images (O5)
 
 - One function in `Client.qml`, next to `stripCites`, puts an invisible zero-width
   space between `!` and `[`, and after a `<` that could start a tag. An image then
-  shows as `!` and a link, and HTML shows as plain text.
+  shows as `!` and a link, and HTML shows as plain text. `<https://...>` and `<http://...>`
+  are left alone: they are links, never tags.
 - It does not look for code blocks. A rule that skips code could be fooled by
   mismatched backticks, and in code the space is invisible.
 - It runs before `themedLinks` (`Overlay.qml:32`), so the app's own link colours stay.
@@ -89,8 +102,13 @@ Line numbers are for `7079f90`; `session.rs` is `src/daemon/session.rs`.
   stay `false`, as today.
 - `parents(true)` alone is not enough: with `require_git(false)` the `ignore` crate
   does not notice the repository root and would also apply `~/.gitignore`.
-- `.ignore` files above the folder then count as well, also above the repository root.
-  That can only leave files out.
+- `.ignore` files above the folder then count as well, also above the repository root. They
+  win over `.gitignore`, as they do inside the folder today, so a `!name` rule in one can
+  bring a file back. Someone has to write that rule on purpose.
+- **Limit: a folder the user chose is indexed even if the repository ignores that folder
+  itself**, for example a private `notes/` folder. Choosing it is the clearer wish, and
+  refusing would leave its index empty without a reason the user can see. Rules that name
+  files or folders inside it still count.
 
 ### S8. Two settings are checked (O8)
 
@@ -124,8 +142,7 @@ Line numbers are for `7079f90`; `session.rs` is `src/daemon/session.rs`.
   final address.
 - **S4:** a server on this machine that was deliberately reached through a proxy is now
   contacted directly.
-- **S5:** links written as `<https://...>` lose their brackets' meaning; the shell test
-  shows whether they stay clickable. A font without the zero-width space would show a
+- **S5:** a link that a model writes as HTML shows as text. A font without the zero-width space would show a
   box, so a screenshot is checked.
 - **S6, S7:** some files that are found today are no longer found. A repository that
   ignores `*` can leave the index empty; the profile shows 0 files.
@@ -134,8 +151,9 @@ Line numbers are for `7079f90`; `session.rs` is `src/daemon/session.rs`.
 
 Each test is written first and must fail on today's code. O4 and O5 come first.
 
-- O1: a session test asks with `no_context` and reads the follow-up request at a stub
-  provider: no profile text, document or notes. A normal question still has them.
+- O1: a session test asks with `no_context` and reads the question and the follow-up
+  request at a stub provider: no profile text, document or notes, also when a line is quoted.
+  A normal question still has them.
 - O2: a session test starts dictation with a remote OpenAI-compatible engine, turns
   local-only on and stops: refused, and the stub gets no request. A loopback one works.
 - O3: a stub Ollama that stays silent past a shortened first-byte limit still produces
@@ -146,11 +164,13 @@ Each test is written first and must fail on today's code. O4 and O5 come first.
 - O5: a headless shell test shows notes, an answer and a recap with images written
   inline, by reference, as HTML and behind mismatched backticks, all pointing at a local
   HTTP stub: no request arrives. Before the fix it must arrive, or the leak is not real
-  and S5 goes back to the owner. A link still opens, and a screenshot is checked.
+  and S5 goes back to the owner. Links written as
+  `[text](address)` and `<https://...>` keep their address, and a screenshot is checked.
 - O6: `secrets/prod.yaml` and `credentials/aws.json` are not indexed, and rows indexed
   earlier are gone after a scan.
 - O7: a subfolder of a repository leaves out what the repository's `.gitignore` names,
-  and earlier rows go. A `.gitignore` above the repository root has no effect.
+  and earlier rows go. A `.gitignore` above the repository root has no effect,
+  and a chosen folder that is itself ignored is still indexed.
 - O8: `settings.set` refuses `on`, `1` and `True` for both keys, and the stored value
   stays.
 

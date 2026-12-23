@@ -53,18 +53,18 @@ Eight fixes from a code review. Line numbers are for `7079f90`; `session.rs` is
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 After "No context", the follow-up request has no profile, documents or notes | step 3 tests | pre-merge |
+| O1 After "No context", no profile, documents or notes are added to the question or the follow-up request | step 3 tests | pre-merge |
 | O2 With local-only on, dictation audio goes only to an engine on this machine | step 4 tests | pre-merge |
 | O3 A local Ollama model that starts slowly still writes notes, recap and title, with no other provider | step 2 tests | pre-merge |
 | O4 No proxy for a server on this machine, and no redirect passes the content on | step 1 tests | pre-merge |
 | O5 Notes, answers and recaps never load a network image; links still work | step 5 shell test | pre-merge |
 | O6 Files in secret-named folders are not indexed, and earlier rows go | step 6 tests | pre-merge |
-| O7 Files the repository ignores are not indexed, and earlier rows go | step 6 tests | pre-merge |
+| O7 Files the repository ignores inside the project folder are not indexed, and earlier rows go | step 6 tests | pre-merge |
 | O8 Both settings accept only `true` or `false` | step 7 test | pre-merge |
 
 ## Rules for every step
 
-- Write the test first, run it on the old code, and note the failure as `- <n> red:` in Evidence.
+- Write the test first, run it on the old code, and note the failure as `- <n> red:` in Evidence. Step 8 is text and has none.
 - A check counts only when its output shows that the named tests ran (not "0 passed").
 - `<test>` below means `RUST_TEST_THREADS=8 nix develop --command cargo test --lib <name>`.
 - Before each commit: the whole library suite and clippy. Run the test binary in parts
@@ -78,18 +78,18 @@ Eight fixes from a code review. Line numbers are for `7079f90`; `session.rs` is
    - `network.rs`: move `loopback_url` here from `session.rs`. Build every client here, with `redirect(Policy::none())`. A loopback address gets a client with `no_proxy()`; any other keeps the proxy variables. Keep each client in a `OnceLock`, one per (loopback, limits) pair: chat 180/30 s, loading 600/300 s, speech 120/30 s.
    - `chat_client`, `loading_chat_client` and `speech_client` take the address. `engine::http_client` (`engine.rs:67`) and `loading_http_client` (`:62`) pass it on.
    - Remove `meeting_client`, `meeting_loading_client` and `build_meeting_client` (`recap.rs:633-663`). For chat the address is `config.endpoint()`; a provider without one (a command-line provider) uses no HTTP, so any client will do.
-   - Callers: `recap.rs:593`, `session.rs:4631`, `:8923`, `:9590`, `:10121`, `models.rs:287` and `:343`, `opencode.rs:230` and `:384`, `transcription.rs:227`, `:344`, `:508`, and the two files in `tests/`.
-   - Test helper for the proxy: the test starts its own binary again for one ignored test, with `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set to a stub and `NO_PROXY` removed, because the clients are built once per process.
-   → verify by `<test> proxy` and `<test> redirect`. With the proxy set, a notes request, a question, an ask, a model list, an OpenCode call and each of the three speech requests reach a loopback stub and the proxy sees none; a plain `http://` remote address does reach the proxy. A 307 to a second stub fails with the status and the second stub sees nothing, for chat and for speech.
+   - Callers: `recap.rs:593`, `session.rs:4631`, `:8923`, `:9590`, `:10121`, `models.rs:287` and `:343`, `opencode.rs:230` and `:384`, `transcription.rs:227`, `:344`, `:508`, the two files in `tests/`, and the unit tests at `network.rs:113`, `engine.rs:636` and `:848` and `session.rs:15110`.
+   - Test helper for the proxy: the test starts its own binary again for one ignored test, with `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set to a stub and every lowercase form and `NO_PROXY` removed, because the clients are built once per process.
+   → verify by `<test> proxy` and `<test> redirect`. With the proxy set, a notes request, a question, an ask, a model list, an OpenCode call and each of the three speech requests reach a loopback stub and the proxy sees none; a plain `http://` remote address does reach the proxy. A 307 to a second stub sends nothing to the second stub, for every caller; chat and speech report the status. OpenCode's model list may report an unreadable answer, and the Ollama model check (`models.rs:350`) keeps the model, as today.
    Deps: none
-   Traps: write the proxy test before the change, as it also shows whether the leak is real. `ollama` with a `:cloud` model is contacted at a loopback address, but `local_notes_provider` must still call it remote. Do not touch that function.
+   Traps: write the proxy test before the change, as it also shows whether the leak is real. Notes and chat are protected already, so the red must come from question generation, asking, speech or OpenCode. The chain filter at `session.rs:3653` keeps using `local_notes_provider`. `ollama` with a `:cloud` model is contacted at a loopback address, but `local_notes_provider` must still call it remote. Do not touch that function.
    Skills: none
 
 2. **Notes, recaps and titles wait for a loading local model (O3).**
    - `attempt_chain` (`recap.rs:579`): use the loading client when `loopback_ollama(config)` (`session.rs`, make it `pub(crate)`), as `run_chain` does (`session.rs:4630`).
    - One helper `chain_limit(base, chain)`: `base`, plus 300 s when any provider in the chain is `loopback_ollama`. Use it in `ask` (`recap.rs:562`, base 120) and `request_title` (`titling.rs:104`, base 20). Follow-ups stay at 25 s (`session.rs:4804`).
    - `ask_once` (`:8923`) and `questions_generate` (`:10121`) use the same client choice and keep their overall limits.
-   → verify by `<test> slow_local_model`: an Ollama stub that stays silent for 31 s still gives notes and a title, and the second provider in the chain gets no request. `<test> chain_limit`: a table with and without Ollama, and with an Ollama cloud model (no extra time).
+   → verify by `<test> slow_local_model`: an Ollama stub that stays silent for 31 s still gives notes, a saved recap and a title, and the second provider in the chain gets no request. `<test> chain_limit`: a table with and without Ollama, and with an Ollama cloud model (no extra time).
    Deps: 1
    Traps: the test really waits 31 s; no test seam for the limits. Notes run one at a time under `self.notes`; nothing new may hold `inner` while waiting.
    Skills: none
@@ -97,25 +97,26 @@ Eight fixes from a code review. Line numbers are for `7079f90`; `session.rs` is
 3. **"No context" also covers the follow-ups (O1).**
    - `session.rs:696`: add `turn_no_context: bool` next to `turn_from_agent`, `false` at `:2054`, set in `begin_send` at `:4453`.
    - `spawn_follow_ups` (`:4748`): pass it to `system_prompt`, and use empty notes in place of `cite_window` when it is set. The transcript stays.
-   → verify by `<test> follow_ups`: after a question with `no_context`, the follow-up request at the stub has no profile text, document or meeting notes; after a normal question it has all three; a normal question after a "No context" one has them again.
+   - `begin_send` (`:4509`): with `no_context` and a quoted line, drop the notes and the sources labelled `N` that `cite_window` returns; keep the quoted line as `[1]`.
+   → verify by `<test> follow_ups` and `<test> no_context`: a "No context" question about a quoted line sends the line but no notes; after a question with `no_context`, the follow-up request at the stub has no profile text, document or meeting notes; after a normal question it has all three; a normal question after a "No context" one has them again.
    Deps: none
-   Traps: the test must go through `begin_send`, not call `spawn_follow_ups` alone. Automatic answers get no follow-ups.
+   Traps: the test must go through `begin_send`, not call `spawn_follow_ups` alone. Automatic answers get no follow-ups. The conversation so far is still sent, by decision in the spec: seed the private text in the profile, document and notes, not in an earlier answer.
    Skills: none
 
 4. **Dictation checks where the audio goes (O2).**
    - `dictate_stop` (`session.rs:8067`): refuse when local-only is on and `speech_leaves(&dictation.speech)`. New text: "Local-only is on and your speech engine is not on this machine, so the dictation was not sent."
    - Test at `:14534`: expect the new text.
-   → verify by `<test> dictation`: a remote OpenAI-compatible engine, a remote custom engine and a custom engine with a remote `stream_url` are refused and their stub gets no request; a loopback engine and Parakeet pass the check.
+   → verify by `<test> dictation`: a remote OpenAI-compatible engine and a remote custom engine are refused with exactly the new text. A custom engine whose batch address is a loopback stub and whose `stream_url` is remote is refused and the stub counts 0 requests (1 on the old code). A loopback engine is sent its audio: the stub counts 1.
    Deps: none
-   Traps: the "remote" stub needs an address that is not loopback by `loopback_url` but is never contacted, such as `http://speech.invalid`.
+   Traps: use `https://speech.invalid` for remote addresses: plain `http` is allowed only for loopback (`providers.rs:78`). Keep the stricter check at the start of dictation (`session.rs:3860`).
    Skills: none
 
 5. **Model text cannot load images (O5).**
-   - `Client.qml`, next to `stripCites` (`:355`): `function safeMarkdown(text)` returns the text with U+200B put between `!` and `[`, and after a `<` that is followed by a letter, `/`, `!` or `?`.
+   - `Client.qml`, next to `stripCites` (`:355`): `function safeMarkdown(text)` returns the text with U+200B put between `!` and `[`, and after a `<` that is followed by a letter, `/`, `!` or `?`, unless `http://` or `https://` follows.
    - Use it before `themedLinks` or `capHeadings` in `Library.qml:859` and `:1475`, `ItemsPanel.qml:94`, `NowCard.qml:111` and `Transcript.qml:313`.
    - `lint.sh`: fail when an element with `Text.MarkdownText` does not call `safeMarkdown`.
-   - `harness-images.qml` with a `fake-daemon.py --images <port>` mode, started from `smoke.sh`: show notes, a Library answer, the last-time recap, the current answer and an expanded earlier answer. Each holds an inline image, one with a title, a reference image, an `<img>` tag and one behind mismatched backticks, with a different path per view. A local HTTP stub logs the paths. A bare `Text` in the harness loads `/control`.
-   → verify by `bash shell/tests/smoke.sh` and `bash shell/tests/lint.sh` in `nix develop .#shell`: the log holds `/control` and nothing else, and a link in each view that has links still activates. On the old code the log also holds the views' paths. Look at a screenshot: no box where the invisible character is.
+   - `harness-images.qml` with a `fake-daemon.py --images <port>` mode, started from `smoke.sh`: show notes, a Library answer, the last-time recap, the current answer and an expanded earlier answer. Each holds an inline image, one with a title, a reference image, an `<img>` tag and one behind mismatched backticks, with a different path per view. A local HTTP stub logs the paths. A bare `Text` in the harness, with `textFormat: Text.MarkdownText` set, loads `/control`. The harness also reports that each view showed its text, and the address of the link under each `[text](address)` and `<https://...>`.
+   → verify by `bash shell/tests/smoke.sh` and `bash shell/tests/lint.sh` in `nix develop .#shell`: the log holds `/control` and nothing else, every view showed its text, and both link forms keep their exact address after `themedLinks`. On the old code the log also holds the views' paths. Look at a screenshot: no box where the invisible character is.
    Deps: none
    Traps: run it first. If `/control` arrives but no view's path does on the old code, the leak is not real: stop and ask the owner. Start quickshell only through `headless.sh`. The notes editor and the stored notes must not contain the character.
    Skills: none
@@ -123,21 +124,21 @@ Eight fixes from a code review. Line numbers are for `7079f90`; `session.rs` is
 6. **Secret folders and the repository's ignore files (O6, O7).**
    - `project.rs:215` `filter_entry`: a folder below the root is refused when it is in `SKIP_DIRS` or `is_secret(&name)`.
    - `project.rs:212-213`: `let in_repo = folder.ancestors().any(|p| p.join(".git").exists());`, then `.parents(in_repo)` and `.require_git(in_repo)`.
-   → verify by `<test> project`: `secrets/prod.yaml` and `credentials/aws.json` are not indexed; a project folder that is itself called `secrets` still is; a subfolder of a repository leaves out what the repository's `.gitignore` names; a `.gitignore` with `*` above the repository root changes nothing; outside a repository, one above the folder changes nothing and one inside still works. Rows indexed before are gone after a scan, for both rules.
+   → verify by `<test> project`: `secrets/prod.yaml` and `credentials/aws.json` are not indexed; a project folder that is itself called `secrets` still is; a subfolder of a repository leaves out what the repository's `.gitignore` names; a `.gitignore` with `*` above the repository root changes nothing; outside a repository, one above the folder changes nothing and one inside still works; a chosen folder that the repository ignores is still indexed, by decision in the spec, but a rule naming a file in it still counts. Rows indexed before are gone after a scan, for both rules.
    Deps: none
-   Traps: with `require_git(false)` the `ignore` crate does not see the repository root and goes on to `~/.gitignore`. `.git` can be a file (a worktree), so use `exists`. Tests run in a temporary folder that must not itself be in a repository. A relative or linked project folder must still find its repository: check how `set_folder` stores the path.
+   Traps: with `require_git(false)` the `ignore` crate does not see the repository root and goes on to `~/.gitignore`. `.git` can be a file (a worktree), so use `exists`. Tests run in a temporary folder that must not itself be in a repository. Stored folders are already absolute and resolved (`profiles.rs:148`).
    Skills: none
 
 7. **Two settings are checked (O8).**
    - `nix_settings.rs:47`: add `export_meetings` and `voice_commands` to the true-or-false list, and to its table test.
-   → verify by `<test> settings`: `on`, `1`, `True` and empty are refused for both and the stored value stays; `true` and `false` pass.
+   → verify by `<test> settings`: the table test, and a test in `session.rs` that stores a value, sends `on`, `1`, `True` and empty through `settings.set`, and reads the stored value back unchanged, for both keys.
    Deps: none
    Traps: turning `voice_commands` on also needs an enrolled voice (`session.rs:9275`); test its refusals with invalid text only.
    Skills: none
 
 8. **README (O3, O4, O6, O7).**
    - `README.md:496`: folders with secret-looking names, and `.gitignore` files up to the repository root, are left out.
-   - `README.md:884`: servers on this machine never use the proxy; a server that redirects needs its final address in the settings.
+   - `README.md:884`: servers at `localhost` or a loopback address never use the proxy; a server that redirects needs its final address in the settings.
    - Where local models are described: notes wait up to 5 minutes for a model that is loading before another provider is tried; Local-only prevents the fallback.
    → verify by reading it against the code.
    Deps: 1, 2, 6
@@ -171,4 +172,11 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex r1: 7 findings
+- codex r1 F1 [blocker] O7: a chosen folder that the repository ignores is still indexed, and a parent `.ignore` can bring a file back => fixed (spec/2026-12-23-197-privacy-leaks.md)
+- codex r1 F2 [blocker] O1: earlier answers are still in the history, and a quoted line brings the notes back => fixed (spec/2026-12-23-197-privacy-leaks.md)
+- codex r1 F3 O5: the link test can pass while links written in another form break => fixed (plan/2026-12-23-197-privacy-leaks.md)
+- codex r1 F4 O4: not every caller reports the status of a redirect, and lowercase proxy variables were not cleared => fixed (plan/2026-12-23-197-privacy-leaks.md)
+- codex r1 F5 O2: the test address could not show that nothing was sent => fixed (plan/2026-12-23-197-privacy-leaks.md)
+- codex r1 F6 unit-test callers, the saved recap and the stored setting were missing from the checks => fixed (plan/2026-12-23-197-privacy-leaks.md)
+- codex r1 F7 the post-merge step should name a NixOS rebuild => rejected: the app is installed by its Home Manager module
