@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 218
 intent: intent/2026-12-23-218-agent-keeps-interviewer-mode.md
 ---
