@@ -850,6 +850,17 @@ pub fn split_at(
                 "INSERT INTO meeting_conversations(meeting_id,conversation_id) VALUES(?1,?2)",
                 params![id, conv],
             )?;
+            // So does the privacy of an interview it also belongs to: the same two ways as
+            // `candidates::for_conversation` (#203).
+            tx.execute(
+                "INSERT OR IGNORE INTO candidate_conversations(candidate_id,conversation_id)
+                 SELECT c.id,?2 FROM candidates c
+                 WHERE c.meeting_id IN
+                         (SELECT meeting_id FROM meeting_conversations WHERE conversation_id=?1)
+                    OR c.id IN
+                         (SELECT candidate_id FROM candidate_conversations WHERE conversation_id=?1)",
+                params![old, conv],
+            )?;
             // The chat's saved profile, sources and language go with it.
             tx.execute(
                 "INSERT INTO conversation_state(conversation_id,context_json)

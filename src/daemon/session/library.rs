@@ -3,7 +3,7 @@
 use super::*;
 
 /// The snapshot of a reopened meeting among the chat's sources.
-fn is_snapshot(source: &Attachment) -> bool {
+pub(super) fn is_snapshot(source: &Attachment) -> bool {
     source.id.starts_with("restored-meeting:")
 }
 
@@ -496,7 +496,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn restored_source(
+    pub(super) fn restored_source(
         c: &rusqlite::Connection,
         id: &str,
         names: &BTreeMap<String, String>,

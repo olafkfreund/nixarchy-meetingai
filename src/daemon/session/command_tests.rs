@@ -15650,3 +15650,500 @@ async fn reopened_meeting_with_a_grown_snapshot_opens_twice() {
         d.reset_session(&mut d.inner.lock());
     }
 }
+
+/// A question in the open session, saved with `m` as `begin_send` does. Still streaming.
+fn ask_in(d: &Daemon, m: &str, question: &str) -> (u64, String) {
+    let turn = answering(d, question);
+    let g = d.inner.lock();
+    let chat = g.chat.conversation_id().unwrap().to_owned();
+    let context = sessions::SavedContext::default();
+    sessions::save(g.db.connection(), &chat, Some(m), &context).unwrap();
+    (turn, chat)
+}
+
+/// Move every message so far to well before now, so a boundary marked next comes after them.
+fn age_messages(d: &Daemon) {
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute("UPDATE messages SET timestamp=timestamp-60000", [])
+        .unwrap();
+}
+
+/// A 90 minute call with a boundary at 60 minutes, one spoken line on each side, not stopped yet.
+/// `before` runs just before the boundary, `after` just after it.
+async fn call_to_split(
+    d: &Arc<Daemon>,
+    before: impl FnOnce(&str),
+    after: impl FnOnce(&str),
+) -> String {
+    let m = owned_call(d, 3500.0).await;
+    d.handle_live_event(spoken("first part words", 10.0, true));
+    before(&m);
+    age_messages(d);
+    assert!(mark_at(d, &m, "e2", 3600.0));
+    d.handle_live_event(spoken("second part words", 20.0, true));
+    after(&m);
+    d.inner.lock().meeting_offset = 5400.0;
+    m
+}
+
+fn last_part(d: &Daemon) -> String {
+    d.inner.lock().resume_meeting.clone().unwrap()
+}
+
+fn chat_meetings(d: &Daemon, chat: &str) -> Vec<String> {
+    let g = d.inner.lock();
+    let mut s =
+        g.db.connection()
+            .prepare("SELECT meeting_id FROM meeting_conversations WHERE conversation_id=?1")
+            .unwrap();
+    s.query_map([chat], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The open chat's id, and the questions saved in it.
+fn open_chat(d: &Daemon) -> (Option<String>, Vec<String>) {
+    let g = d.inner.lock();
+    let Some(chat) = g.chat.conversation_id().map(str::to_owned) else {
+        return (None, Vec::new());
+    };
+    let asked = conversations::recent_messages(g.db.connection(), &chat, 50)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content)
+        .collect();
+    (Some(chat), asked)
+}
+
+#[tokio::test]
+async fn split_play_continues_the_last_parts_clock() {
+    let d = daemon();
+    let m = call_to_split(&d, |_| {}, |_| {}).await;
+    d.finish_recording(&m).await;
+    let last = last_part(&d);
+    assert_ne!(last, m);
+    d.inner.lock().artifacts.clear();
+    d.handle("record.start", json!({}), None).await.unwrap();
+    assert_eq!(d.inner.lock().meeting_id.as_deref(), Some(last.as_str()));
+    d.handle_live_event(spoken("after play", 1.0, true));
+    d.typed_note_add(serde_json::from_value(json!({"text": "typed"})).unwrap())
+        .unwrap();
+    let near = 1800.0..1830.0;
+    let (line, note): (f64, f64) = d
+        .inner
+        .lock()
+        .db
+        .connection()
+        .query_row(
+            "SELECT (SELECT start_time FROM meeting_lines WHERE text='after play'),
+                    (SELECT t FROM meeting_typed_notes WHERE meeting_id=?1)",
+            [&last],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(near.contains(&line), "line at {line}");
+    assert!(near.contains(&note), "note at {note}");
+    let _request = image_test_provider(&d, "look at this").await;
+    d.inner.lock().pending_capture = Some(CapturedImage {
+        base64: "AA==".into(),
+        mime: "image/png",
+    });
+    d.handle("chat.send", json!({"text": "look at this"}), None)
+        .await
+        .unwrap();
+    let shot: f64 = d
+        .inner
+        .lock()
+        .db
+        .connection()
+        .query_row(
+            "SELECT taken_at FROM meeting_screenshots WHERE meeting_id=?1",
+            [&last],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(near.contains(&shot), "screenshot at {shot}");
+    d.finish_recording(&last).await;
+    let duration = meetings::get(d.inner.lock().db.connection(), &last)
+        .unwrap()
+        .unwrap()
+        .duration_seconds;
+    assert!((1800..1830).contains(&duration), "{duration} s");
+}
+
+#[tokio::test]
+async fn split_open_session_shows_only_the_last_part() {
+    let d = daemon();
+    let m = call_to_split(&d, |_| {}, |_| {}).await;
+    {
+        let mut g = d.inner.lock();
+        g.sources.push(Attachment::text(
+            format!("restored-meeting:{m}"),
+            "First".into(),
+            "first part snapshot".into(),
+        ));
+        g.sources.push(Attachment::text(
+            "user".into(),
+            "user.txt".into(),
+            "kept".into(),
+        ));
+        g.pending_capture = Some(CapturedImage {
+            base64: "AA==".into(),
+            mime: "image/png",
+        });
+    }
+    let mut events = d.subscribe();
+    d.finish_recording(&m).await;
+    let last = last_part(&d);
+    {
+        let g = d.inner.lock();
+        let said = Daemon::plain_transcript(&g);
+        assert!(said.contains("second part words"), "{said}");
+        assert!(!said.contains("first part words"), "{said}");
+        assert_eq!(
+            g.sources.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            [format!("restored-meeting:{last}"), "user".to_owned()]
+        );
+        assert!(!g.sources[0].text.contains("first part"));
+        assert!(g.pending_capture.is_some(), "the screenshot still waits");
+    }
+    let mut named = false;
+    let mut replaced = false;
+    let mut lines = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event["event"].as_str().unwrap() {
+            "state" => named |= event["meeting"] == last.as_str(),
+            "transcript.replaced" => {
+                assert!(named, "the shell must know the new meeting first");
+                assert_eq!(event["meeting"], last.as_str());
+                replaced = true;
+            }
+            "transcript.final" if replaced => {
+                lines.push(event["text"].as_str().unwrap().to_owned());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(lines, ["after e2", "second part words"]);
+}
+
+#[tokio::test]
+async fn split_moves_the_open_chat_with_its_messages() {
+    let d = daemon();
+    let m = call_to_split(
+        &d,
+        |m| {
+            // Another chat of the same meeting, also used in both parts.
+            let (turn, other) = ask_in(&d, m, "other early");
+            d.finish_turn(turn, Ok(()), false);
+            d.inner.lock().chat.reset();
+            let (turn, _) = ask_in(&d, m, "early");
+            d.finish_turn(turn, Ok(()), false);
+            conversations::append_message(
+                d.inner.lock().db.connection(),
+                &other,
+                "user",
+                "other late",
+                now_ms() + 120_000,
+            )
+            .unwrap();
+        },
+        |m| {
+            let (turn, _) = ask_in(&d, m, "late");
+            d.on_delta(turn, "late answer", true);
+            d.finish_turn(turn, Ok(()), false);
+        },
+    )
+    .await;
+    let before = open_chat(&d).0.unwrap();
+    d.finish_recording(&m).await;
+    let last = last_part(&d);
+    let (chat, asked) = open_chat(&d);
+    let chat = chat.unwrap();
+    assert_ne!(chat, before);
+    assert_eq!(asked, ["late"]);
+    assert_eq!(chat_meetings(&d, &chat), std::slice::from_ref(&last));
+    let memory: Vec<String> = d
+        .inner
+        .lock()
+        .conversation
+        .messages()
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert_eq!(memory, ["late", "late answer"]);
+    // The next question goes to the last part only.
+    ask_in(&d, &last, "next");
+    assert_eq!(
+        open_chat(&d),
+        (Some(chat), vec!["late".into(), "next".into()])
+    );
+    assert_eq!(chat_meetings(&d, &before), [m]);
+}
+
+#[tokio::test]
+async fn split_starts_a_new_chat_when_nothing_was_asked_in_the_last_part() {
+    let d = daemon();
+    let m = call_to_split(
+        &d,
+        |m| {
+            let (turn, _) = ask_in(&d, m, "early");
+            d.finish_turn(turn, Ok(()), false);
+        },
+        |_| {},
+    )
+    .await;
+    let before = open_chat(&d).0.unwrap();
+    d.finish_recording(&m).await;
+    assert_eq!(open_chat(&d).0, None);
+    assert!(d.inner.lock().conversation.messages().is_empty());
+    let (_, chat) = ask_in(&d, &last_part(&d), "next");
+    assert_ne!(chat, before);
+    assert_eq!(open_chat(&d).1, ["next"]);
+}
+
+#[tokio::test]
+async fn split_keeps_an_answer_to_a_late_question_running() {
+    let d = daemon();
+    let turn = std::cell::Cell::new(0);
+    let m = call_to_split(
+        &d,
+        |_| {},
+        |m| {
+            turn.set(ask_in(&d, m, "late").0);
+            d.on_delta(turn.get(), "half ", true);
+        },
+    )
+    .await;
+    d.finish_recording(&m).await;
+    let last = last_part(&d);
+    assert!(d.inner.lock().chat.is_streaming());
+    d.on_delta(turn.get(), "done", false);
+    d.finish_turn(turn.get(), Ok(()), false);
+    let chat = open_chat(&d).0.unwrap();
+    assert_eq!(chat_meetings(&d, &chat), [last]);
+    let g = d.inner.lock();
+    let saved = conversations::recent_messages(g.db.connection(), &chat, 9).unwrap();
+    assert_eq!(saved.last().unwrap().content, "half done");
+    let memory: Vec<&str> = g
+        .conversation
+        .messages()
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(memory, ["late", "half done"]);
+}
+
+#[tokio::test]
+async fn split_ends_an_answer_to_an_early_question_in_the_first_part() {
+    let d = daemon();
+    let turn = std::cell::Cell::new(0);
+    let m = call_to_split(
+        &d,
+        |m| {
+            turn.set(ask_in(&d, m, "early").0);
+            d.on_delta(turn.get(), "half ", true);
+            d.on_delta(turn.get(), "unsaved", false);
+        },
+        |_| {},
+    )
+    .await;
+    let before = open_chat(&d).0.unwrap();
+    let mut events = d.subscribe();
+    d.finish_recording(&m).await;
+    assert_eq!(open_chat(&d).0, None);
+    assert_eq!(
+        wait_for_event(&mut events, "answer.done").await["turn"],
+        turn.get()
+    );
+    d.on_delta(turn.get(), "late", true);
+    let g = d.inner.lock();
+    let saved = conversations::recent_messages(g.db.connection(), &before, 9).unwrap();
+    assert_eq!(saved.last().unwrap().content, "half unsaved");
+}
+
+#[tokio::test]
+async fn split_never_drafts_an_email_to_the_first_parts_people() {
+    for finished in [true, false] {
+        let d = daemon();
+        let turn = std::cell::Cell::new(0);
+        let m = call_to_split(
+            &d,
+            |_| {},
+            |m| {
+                turn.set(ask_in(&d, m, "follow up").0);
+                d.inner.lock().recipe_turn =
+                    Some((turn.get(), "follow_up_email".into(), m.to_owned()));
+                d.on_delta(turn.get(), "Dear all", true);
+                if finished {
+                    d.finish_turn(turn.get(), Ok(()), false);
+                    assert!(d.inner.lock().draft_answer.is_some());
+                }
+            },
+        )
+        .await;
+        d.finish_recording(&m).await;
+        d.finish_turn(turn.get(), Ok(()), false);
+        assert!(
+            d.inner.lock().draft_answer.is_none(),
+            "finished: {finished}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn split_keeps_a_local_only_chat_local() {
+    let d = daemon();
+    let (_, _, second) = fallback_providers(&d, 429, "remote answer", || {}).await;
+    let m = call_to_split(
+        &d,
+        |_| {},
+        |m| {
+            let (turn, chat) = ask_in(&d, m, "late");
+            d.finish_turn(turn, Ok(()), false);
+            let g = d.inner.lock();
+            let c = g.db.connection();
+            let private = candidates::create(c, "Invented Person").unwrap();
+            c.execute(
+                "UPDATE candidates SET local_only=1 WHERE id=?1",
+                [&private.id],
+            )
+            .unwrap();
+            candidates::link_conversation(c, &private.id, &chat).unwrap();
+        },
+    )
+    .await;
+    d.finish_recording(&m).await;
+    let last = last_part(&d);
+    for round in ["after the split", "after a reopen"] {
+        let mut events = d.subscribe();
+        let sent = d.handle("chat.send", json!({"text": round}), None).await;
+        if sent.is_ok() {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if event["event"] == "answer.done" || event["event"] == "answer.error" {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect(round);
+        }
+        assert_eq!(second.load(Ordering::Relaxed), 0, "{round}: went remote");
+        d.inner.lock().artifacts.clear();
+        d.session_restore(&last, false).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn split_resets_a_session_it_cannot_move() {
+    let d = daemon();
+    let m = call_to_split(&d, |_| {}, |_| {}).await;
+    // A name that is not text cannot be read back.
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute(
+            "INSERT INTO meeting_speakers(meeting_id,speaker_key,name) VALUES(?1,'3',x'ff')",
+            [&m],
+        )
+        .unwrap();
+    let mut events = d.subscribe();
+    d.finish_recording(&m).await;
+    assert_eq!(meeting_count(&d), 2);
+    {
+        let g = d.inner.lock();
+        assert_eq!(g.resume_meeting, None);
+        assert!(g.transcript.is_empty());
+        assert_eq!(g.artifacts.len(), 2, "both parts still get notes");
+    }
+    wait_for_event(&mut events, "session.reset").await;
+}
+
+#[tokio::test]
+async fn split_part_is_not_named_by_an_event_declined_since() {
+    let mut d = daemon();
+    let gog = raw_gog(&mut d);
+    // Only a team meeting has a series.
+    let m = call_to_split(&d, |_| {}, |_| {}).await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute(
+            "UPDATE meetings SET mode=?2 WHERE id=?1",
+            [&m, MeetingMode::TeamMeeting.as_str()],
+        )
+        .unwrap();
+    std::fs::write(
+        format!("{}.raw.e2", gog.display()),
+        json!({"summary": "Design review", "attendees": [
+            {"email": "me@example.test", "self": true, "responseStatus": "declined"},
+            {"displayName": "Kiran Rao", "email": "a@example.test"}]})
+        .to_string(),
+    )
+    .unwrap();
+    d.finish_recording(&m).await;
+    let last = last_part(&d);
+    let g = d.inner.lock();
+    let c = g.db.connection();
+    let (title, series, recurrence): (String, Option<String>, Option<String>) = c
+        .query_row(
+            "SELECT title, series_id, recurrence FROM meetings WHERE id=?1",
+            [&last],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(title.starts_with("Session · "), "{title}");
+    assert!(meetings::attendees(c, &last).unwrap().is_empty());
+    assert_eq!((series, recurrence.as_deref()), (None, Some("")));
+}
+
+#[tokio::test]
+async fn split_leaves_a_session_the_user_moved_to_alone() {
+    let mut d = daemon();
+    // The event lookup holds the split up until the user has pressed New.
+    let gog = raw_gog(&mut d);
+    let m = call_to_split(&d, |_| {}, |_| {}).await;
+    let gate = gog.with_extension("gate");
+    std::fs::write(
+        &gog,
+        format!(
+            "#!/bin/sh\ntouch '{0}.asked'\nn=0\nwhile [ ! -e '{0}' ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done\nexit 1\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    let finish = tokio::spawn({
+        let (d, m) = (d.clone(), m.clone());
+        async move { d.finish_recording(&m).await }
+    });
+    let asked = PathBuf::from(format!("{}.asked", gate.display()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !asked.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    d.reset_session(&mut d.inner.lock());
+    let (_, chat) = {
+        let turn = answering(&d, "new session");
+        (turn, open_chat(&d).0)
+    };
+    std::fs::write(&gate, "").unwrap();
+    finish.await.unwrap();
+    assert_eq!(meeting_count(&d), 2, "still split");
+    assert_eq!(open_chat(&d).0, chat);
+    let g = d.inner.lock();
+    assert!(g.chat.is_streaming());
+    assert_eq!(g.resume_meeting, None);
+    assert!(g.transcript.is_empty());
+}

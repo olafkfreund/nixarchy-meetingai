@@ -392,7 +392,7 @@ want.update({
 })
 # #130: the pre-meeting brief, from its notification, in every mode, its variants and what clears it.
 want.update({
-    "briefSeries": True, "briefInterviewer": True, "briefTeam": True, "briefClosed": True, "lateReplyIgnored": True,
+    "briefSeries": True, "briefInterviewer": True, "briefTeam": True, "briefClosed": True, "lateReplyIgnored": True, "splitShowsLastPart": True,
     "briefOneOff": True, "briefNoHistory": True, "briefStale": True, "recordingClosesBrief": True, "noBriefWhileRecording": True,
     "summonedBrief": ['{"view":"brief","key":"k1"}'],
 })

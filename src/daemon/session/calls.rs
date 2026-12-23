@@ -741,6 +741,12 @@ impl Daemon {
         let mut named = Vec::new();
         for b in &list {
             let raw = calendar::fetch_raw(&self.gog_program, &b.calendar_id, &b.event_id).await;
+            // Declined since the boundary was marked: it names nothing (#203).
+            let declined = raw
+                .as_deref()
+                .and_then(|r| serde_json::from_str::<Value>(r).ok())
+                .is_some_and(|v| calendar::declined(&v));
+            let raw = raw.filter(|_| !declined);
             let title = raw
                 .as_deref()
                 .and_then(|r| serde_json::from_str::<Value>(r).ok())
@@ -751,7 +757,7 @@ impl Daemon {
                 })
                 .filter(|t| !t.is_empty());
             let recurrence = team.then(|| {
-                if b.ambiguous {
+                if b.ambiguous || declined {
                     String::new()
                 } else {
                     b.recurring_id.clone()
@@ -767,13 +773,14 @@ impl Daemon {
                         .as_deref()
                         .map(calendar::attendee_emails)
                         .unwrap_or_default(),
-                    recurrence: recurrence.filter(|r| !r.is_empty() || b.ambiguous),
+                    recurrence: recurrence.filter(|r| !r.is_empty() || b.ambiguous || declined),
                     series_id: None,
                 },
             ));
         }
         let _serial = self.notes.lock().await;
-        let mut g = self.inner.lock();
+        let mut guard = self.inner.lock();
+        let g = &mut *guard;
         let c = g.db.connection();
         // Keep as one may have removed one while the events were fetched.
         let now = meetings::boundaries(c, meeting).unwrap_or_default();
@@ -796,23 +803,30 @@ impl Daemon {
         if parts.is_empty() {
             return Vec::new();
         }
-        match meetings::split_at(c, meeting, &parts) {
+        // Not when another meeting started while the events were fetched.
+        let open = g.recording.is_none() && g.resume_meeting.as_deref() == Some(meeting);
+        let asked = open.then(|| Self::last_message(g, meeting)).flatten();
+        match meetings::split_at(g.db.connection(), meeting, &parts) {
             Ok(ids) => {
                 tracing::info!(event = "split", parts = ids.len() + 1);
-                // Not when another meeting started while the events were fetched.
-                if g.recording.is_none() && g.resume_meeting.as_deref() == Some(meeting) {
-                    g.resume_meeting = ids.last().cloned();
+                if open
+                    && let Some(last) = ids.last()
+                    && let Err(error) = self.follow_split(g, last, asked.as_deref())
+                {
+                    tracing::warn!(%error, "could not open the last part of a split meeting");
+                    self.reset_session(g);
+                    self.emit("session.reset", json!({}));
                 }
                 // Registered under the same lock, so no record.start reopens a part first.
                 let jobs = ids
                     .iter()
                     .zip(flags)
                     .filter_map(|(id, from_event)| {
-                        self.register_notes(&mut g, id, NotesJobKind::Finalize)
+                        self.register_notes(g, id, NotesJobKind::Finalize)
                             .map(|job| (job, from_event))
                     })
                     .collect();
-                self.emit_state(&g);
+                self.emit_state(g);
                 jobs
             }
             Err(error) => {
@@ -820,6 +834,79 @@ impl Daemon {
                 Vec::new()
             }
         }
+    }
+
+    /// The newest message of the open chat, when that chat belongs to `meeting`.
+    fn last_message(g: &Inner, meeting: &str) -> Option<String> {
+        g.db.connection()
+            .query_row(
+                "SELECT m.id FROM messages m
+                 JOIN meeting_conversations mc ON mc.conversation_id=m.conversation_id
+                 WHERE m.conversation_id=?1 AND mc.meeting_id=?2
+                 ORDER BY m.timestamp DESC, m.rowid DESC LIMIT 1",
+                [g.chat.conversation_id()?, meeting],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    /// Move the open session to the last part of its split meeting (#203): lines, clock, series,
+    /// meeting snapshot, and the chat, which `split_at` moved when `asked`, its newest message,
+    /// belongs to that part. A running answer, attached sources and a waiting screenshot stay.
+    fn follow_split(&self, g: &mut Inner, last: &str, asked: Option<&str>) -> Result<(), String> {
+        let c = g.db.connection();
+        let duration = meetings::get(c, last)
+            .map_err(|e| e.to_string())?
+            .ok_or("This session no longer exists.")?
+            .duration_seconds;
+        g.series = items::meeting_series(c, last).map_err(|e| e.to_string())?;
+        g.resume_meeting = Some(last.to_owned());
+        // Both hold the first part's id, and with it that part's people.
+        g.draft_answer = None;
+        g.recipe_turn = None;
+        if let Some(asked) = asked {
+            let moved: Option<String> =
+                g.db.connection()
+                    .query_row(
+                        "SELECT m.conversation_id FROM messages m
+                     JOIN meeting_conversations mc ON mc.conversation_id=m.conversation_id
+                     WHERE m.id=?1 AND mc.meeting_id=?2",
+                        [asked, last],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+            if let Some(chat) = moved {
+                let said = conversations::recent_messages(g.db.connection(), &chat, 200)
+                    .map_err(|e| e.to_string())?;
+                g.chat.move_to(&chat);
+                g.conversation.clear();
+                for m in said {
+                    // The running answer is added when it ends.
+                    if m.content.trim().is_empty() || g.chat.reply_row() == Some(m.id.as_str()) {
+                        continue;
+                    }
+                    g.conversation.push(match m.role.as_str() {
+                        "user" => Message::user(m.content),
+                        _ => Message::assistant(m.content),
+                    });
+                }
+            } else {
+                if g.chat.is_streaming() {
+                    self.interrupt(g);
+                }
+                Self::reset_chat(g);
+            }
+        }
+        // The shell takes the new lines only for the meeting it shows.
+        self.emit_state(g);
+        self.emit("transcript.replaced", json!({"meeting": last}));
+        self.load_lines(g, last, duration)?;
+        if g.sources.iter().any(super::library::is_snapshot) {
+            let source = Self::restored_source(g.db.connection(), last, &g.speaker_names)?;
+            Self::replace_restored_source(g, source);
+        }
+        Ok(())
     }
 
     /// A call or calendar event was seen while recording: set the sticky flag and store it.
