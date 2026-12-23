@@ -8915,7 +8915,10 @@ impl Daemon {
             Value::Null => String::new(),
             other => other.to_string(),
         };
-        if !super::nix_settings::valid(&args.key, &text) {
+        // Numbers are clamped into range instead, except the one that decides when audio is deleted.
+        let clamped =
+            NUMERIC_SETTINGS.contains(&args.key.as_str()) && args.key != "audio_keep_hours";
+        if !clamped && !super::nix_settings::valid(&args.key, &text) {
             return Err(format!("invalid value for '{}'", args.key));
         }
         if text.starts_with("custom-") {
@@ -18064,6 +18067,10 @@ cat "$0.json"
         put_audio(&d, &m);
         let scale = |n: u32| json!({"key": "text_scale", "value": n});
         d.handle("settings.set", scale(120), None).await.unwrap();
+        // An emptied field arrives as 0, which would be clamped to one hour.
+        let hours = json!({"key": "audio_keep_hours", "value": 0});
+        assert!(d.handle("settings.set", hours, None).await.is_err());
+        assert_eq!(d.inner.lock().settings.audio_keep_hours, 24);
         assert!(d.audio.as_ref().unwrap().has(&m), "keeping is off");
 
         // The settings cannot be read back after the write.
@@ -19253,7 +19260,7 @@ cat "$0.json"
         let err = call("record.start", json!({})).await.unwrap_err();
         assert!(err.starts_with("consent_required: "), "{err}");
         // A team meeting with a candidate gets no series and no team extraction.
-        set_mode("team").await.unwrap();
+        set_mode("team_meeting").await.unwrap();
         let series = call("series.create", json!({"name": "Weekly"}))
             .await
             .unwrap()["id"]
