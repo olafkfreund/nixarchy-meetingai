@@ -525,6 +525,16 @@ mod tests {
         assert_eq!(server.hits(), 1);
     }
 
+    #[tokio::test]
+    async fn a_model_list_does_not_follow_a_redirect() {
+        use crate::core::network::test_support::Counter;
+        let other = Counter::new(200, "");
+        let first = Counter::new(307, &format!("Location: {}/x\r\n", other.url));
+        let url = format!("{}/v1/chat/completions", first.url);
+        assert!(super::fetch(&gateway(url)).await.is_err());
+        assert_eq!((first.hits(), other.hits()), (1, 0));
+    }
+
     #[test]
     fn local_model_lists_never_use_the_proxy() {
         let child = "ai::catalog::models::tests::proxy_child";

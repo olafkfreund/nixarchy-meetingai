@@ -13568,6 +13568,26 @@ mod command_tests {
     }
 
     #[tokio::test]
+    async fn slow_local_model_still_writes_the_rolling_notes() {
+        let d = daemon();
+        let meeting = fallback_rolling_meeting(&d);
+        let (first, second) = slow_local_model(&d).await;
+        d.spawn_chunk(meeting.clone());
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while d.inner.lock().rolling.contains_key(&meeting) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(second.load(Ordering::Relaxed), 0, "text left the machine");
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        let g = d.inner.lock();
+        let chunks = meetings::chunks(g.db.connection(), &meeting).unwrap();
+        assert_eq!(chunks[0].body, "Ceramic Kiln Schedule");
+    }
+
+    #[tokio::test]
     async fn slow_local_model_still_writes_the_recap() {
         // Regenerating skips the title, so the recap request is the one that waits.
         let (_, recap) = finish_on_slow_model(NotesJobKind::Regenerate).await;
@@ -14719,8 +14739,8 @@ mod command_tests {
         assert_eq!(speech.language, "nb");
     }
 
-    /// Ask across meetings and question generation, once each, at a custom provider at `url`.
-    async fn ask_and_questions_at(url: &str) -> (String, String) {
+    /// Notes, ask across meetings and question generation, once each, at a custom provider at `url`.
+    async fn notes_ask_and_questions_at(url: &str) -> [String; 3] {
         let d = daemon();
         let id = local_custom(&d, "openai", &format!("{url}/v1/chat/completions")).await;
         let (config, candidate) = {
@@ -14741,38 +14761,46 @@ mod command_tests {
             (d.chat_config(&g.settings, false).unwrap(), candidate)
         };
         let history = [Message::user("Which kiln?")];
+        // Notes, recaps, titles and follow-ups all go through attempt_chain.
+        let notes = recap::attempt_chain(
+            (&config, &[]),
+            &|_| Ok(None),
+            &history,
+            &TurnContext::default(),
+        )
+        .await
+        .err()
+        .unwrap();
         let asked = Daemon::ask_once(&config, &history, &TurnContext::default())
             .await
             .unwrap_err();
         let questions = d.questions_generate(&candidate).await.unwrap_err();
-        (asked, questions)
+        [notes, asked, questions]
     }
 
     #[tokio::test]
-    #[ignore = "run by local_questions_never_use_the_proxy"]
+    #[ignore = "run by local_notes_and_questions_never_use_the_proxy"]
     async fn proxy_child() {
         let server = crate::core::network::test_support::Counter::new(500, "");
-        ask_and_questions_at(&server.url).await;
-        assert_eq!(server.hits(), 2);
+        notes_ask_and_questions_at(&server.url).await;
+        assert_eq!(server.hits(), 3);
     }
 
     #[test]
-    fn local_questions_never_use_the_proxy() {
+    fn local_notes_and_questions_never_use_the_proxy() {
         let child = "daemon::session::command_tests::proxy_child";
         assert_eq!(crate::core::network::test_support::behind_proxy(child), 0);
     }
 
     #[tokio::test]
-    async fn a_redirect_does_not_pass_a_question_on() {
+    async fn a_redirect_does_not_pass_notes_or_questions_on() {
         use crate::core::network::test_support::Counter;
         let other = Counter::new(200, "");
         let first = Counter::new(307, &format!("Location: {}/x\r\n", other.url));
-        let (asked, questions) = ask_and_questions_at(&first.url).await;
-        assert!(
-            asked.contains("307") && questions.contains("307"),
-            "{asked} / {questions}"
-        );
-        assert_eq!((first.hits(), other.hits()), (2, 0));
+        for error in notes_ask_and_questions_at(&first.url).await {
+            assert!(error.contains("307"), "{error}");
+        }
+        assert_eq!((first.hits(), other.hits()), (3, 0));
     }
 
     #[tokio::test]

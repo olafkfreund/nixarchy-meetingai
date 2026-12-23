@@ -500,9 +500,12 @@ removes it. The row shows how many files are indexed.
   `*.pfx`, `*.kdbx`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.npmrc`,
   `.pypirc`, files and folders with `credential` or `secret` in the name,
   anything under `.ssh`, `.gnupg` or `.aws`), what `.gitignore` and `.ignore`
-  exclude (in a repository, also those above the project folder, up to the
-  repository root), hidden files, binary files, and `.git`, `target`, `node_modules`, `dist`,
+  exclude, hidden files, binary files, and `.git`, `target`, `node_modules`, `dist`,
   `build`, `.venv` and `__pycache__`.
+- In a repository, `.gitignore` files above the project folder count too, up
+  to the repository root. `.ignore` files count from every folder above, and a
+  `!name` rule in one brings back a file that `.gitignore` excludes. A folder
+  you choose is indexed even if the repository ignores that folder itself.
 - In every mode, the best-matching excerpts are added to live answers,
   Ask, recipes and the notes, and the answer cites files as `[path]`.
   **The excerpts are sent to the AI provider you chose**, so keep a secret

@@ -665,13 +665,11 @@ mod tests {
         events.iter().map(|e| format!("data: {e}\n\n")).collect()
     }
 
-    #[tokio::test]
-    #[ignore = "run by the_local_server_is_never_reached_through_the_proxy"]
-    async fn proxy_child() {
-        let server = crate::core::network::test_support::Counter::new(500, "");
+    /// Try one turn at a server that only answers with errors.
+    async fn failing_turn(base: &str) {
         let (_tx, rx) = watch::channel(false);
         let answer = turn(
-            &server.url,
+            base,
             "pw",
             ("openai", "gpt-a"),
             "be brief",
@@ -682,7 +680,23 @@ mod tests {
         )
         .await;
         assert!(answer.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "run by the_local_server_is_never_reached_through_the_proxy"]
+    async fn proxy_child() {
+        let server = crate::core::network::test_support::Counter::new(500, "");
+        failing_turn(&server.url).await;
         assert_eq!(server.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_does_not_follow_a_redirect() {
+        use crate::core::network::test_support::Counter;
+        let other = Counter::new(200, "");
+        let first = Counter::new(307, &format!("Location: {}/x\r\n", other.url));
+        failing_turn(&first.url).await;
+        assert_eq!((first.hits(), other.hits()), (1, 0));
     }
 
     #[test]

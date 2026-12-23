@@ -14,7 +14,9 @@ ShellRoot {
         var u = root.base + "/" + view + "/";
         return "VIEW-" + view + " [plain](https://example.com/" + view + ") and <https://example.com/auto-" + view + ">\n\n"
             + "![a](" + u + "inline) ![b](" + u + "titled \"t\") ![c][ref]\n\n[ref]: " + u + "reference\n\n"
-            + "<img src=\"" + u + "html\">\n\nText <img src='" + u + "inline-html'> and \\`![d](" + u + "backtick)\\`\n";
+            + "<img src=\"" + u + "html\">\n\nText <img src='" + u + "inline-html'> and \\`![d](" + u + "backtick)\\`\n\n"
+            // the folded answer and capHeadings strip ** and `: what is left must not be an image
+            + "!**[e](" + u + "bold)** !`[f](" + u + "code)`\n\n## !**[g](" + u + "heading)\n";
     }
     function walk(it, test, depth) {
         if (!it || (depth || 0) > 60) return null;

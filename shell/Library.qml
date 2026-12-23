@@ -1474,7 +1474,7 @@ Item {
                             width: parent.width
                             textFormat: Text.MarkdownText
                             wrapMode: Text.Wrap
-                            text: root.capHeadings(root.client.safeMarkdown(root.notes))
+                            text: root.client.safeMarkdown(root.capHeadings(root.notes))
                             color: Commons.Color.popups.text
                             font.pixelSize: root.theme.body
                         }

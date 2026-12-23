@@ -168,21 +168,23 @@ Revert the merge. There is no schema change. Files left out of a project index c
 - Step 2: `client_for` also picks the longer limit, so chat, notes, asking and question generation share one choice.
 - Steps 2, 3, 4 and 7 are one commit: their tests share `session.rs`. The test stub there now sends `Connection: close`; without it a follow-up sent right after an answer could reuse the closed connection.
 - Step 5: the harness puts the text into the real views itself, so `fake-daemon.py` needs no new mode. In `Transcript.qml` the folded text is cleaned too: on Show it is drawn as Markdown for a moment and loaded images. On the old code the first screen froze while its images failed to load, so the Library views were checked on their own there.
+- Step 5: `safeMarkdown` runs after `capHeadings` and after the folded text is stripped, not before: removing `**` or a backtick could join `!` and `[` again.
 - Step 8: the proxy text is under the providers, not at line 884, which is generated from the Nix module.
 
 ## Evidence
 
-- 1 red: `cargo test --lib prox redirect` → 6 failed: through the proxy variables, question generation, ask, the model list, OpenCode and speech did not reach the loopback server directly (0 of 2, 0 of 1, 0 of 1 and 0 of 3 requests), and a redirected question and speech request were sent on
-- 1: `cargo test --lib prox redirect` → 8 passed; the whole library suite (970), the integration tests and clippy pass
+- 1 red: `cargo test --lib -- prox redirect` → 6 failed: through the proxy variables, question generation, ask, the model list, OpenCode and speech did not reach the loopback server directly (0 of 2, 0 of 1, 0 of 1 and 0 of 3 requests), and a redirected question and speech request were sent on
+- 1: `cargo test --lib -- prox redirect` → 10 passed; the whole library suite (970), the integration tests and clippy pass
 - 2 red: `cargo test --lib slow_local_model` → 2 failed: the recap went to the second provider ("text left the machine") and the title was not written
-- 2: `cargo test --lib slow_local_model chain_limit` → 3 passed, after a real wait of 31 s
+- 2: `cargo test --lib -- slow_local_model chain_limit` → 4 passed, after a real wait of 31 s
 - 3 red: `cargo test --lib no_context_` → 2 failed: "PRIVATE-ROLE was sent" in the follow-up request, "PRIVATE-NOTES was sent" with a quoted line
-- 3: `cargo test --lib no_context_ follow_ups` → 8 passed, 12 times in a row
+- 3: `cargo test --lib -- no_context_ follow_ups` → 8 passed, 12 times in a row
 - 4 red: `cargo test --lib dictation` → 2 failed: with local-only on, the audio was sent on to a remote engine
 - 4: `cargo test --lib dictation` → 3 passed
 - 5 red: `harness-images.qml on the old shell code` → the stub was asked for /now, /recap, /ask and /notes images (inline, titled, reference, behind backticks), and the first screen froze
 - 5: `bash shell/tests/smoke.sh` → exit 0, "images: five views load nothing and keep their links", and the control image was requested; screenshots show no stray character
 - 5: `bash shell/tests/lint.sh` → exit 0; with the old ItemsPanel, NowCard and Transcript it fails and names them
+- 5 red: `harness-images.qml with formatting between "!" and "["` → images loaded from the notes heading and the folded answer; fixed by calling safeMarkdown last
 - 6 red: `cargo test --lib core::project` → 3 failed: secret folders and files that the repository ignores were indexed
 - 6: `cargo test --lib core::project` → all passed
 - 7 red: `cargo test --lib on_off_settings` → 1 failed: `on` was accepted
@@ -190,8 +192,8 @@ Revert the merge. There is no schema change. Files left out of a project index c
 - 8: README.md
 - O1: `cargo test --lib no_context_` → 3 passed
 - O2: `cargo test --lib dictation` → 3 passed
-- O3: `cargo test --lib slow_local_model` → 2 passed
-- O4: `cargo test --lib prox redirect` → 8 passed
+- O3: `cargo test --lib slow_local_model` → 3 passed (recap, title, rolling notes), none sent to the second provider
+- O4: `cargo test --lib -- prox redirect` → 10 passed
 - O5: `bash shell/tests/smoke.sh` → exit 0, "images: five views load nothing and keep their links"
 - O6: `cargo test --lib secret_folders` → 1 passed
 - O7: `cargo test --lib repository` → 2 passed
@@ -207,3 +209,9 @@ Revert the merge. There is no schema change. Files left out of a project index c
 - codex r1 F5 O2: the test address could not show that nothing was sent => fixed (plan/2026-12-23-197-privacy-leaks.md)
 - codex r1 F6 unit-test callers, the saved recap and the stored setting were missing from the checks => fixed (plan/2026-12-23-197-privacy-leaks.md)
 - codex r1 F7 the post-merge step should name a NixOS rebuild => rejected: the app is installed by its Home Manager module
+- codex-diff r1: 5 findings
+- codex-diff r1 F1 [blocker] removing formatting after safeMarkdown can create an image again => fixed (shell/Transcript.qml)
+- codex-diff r1 F2 the README does not say that a parent `.ignore` above the repository counts and can bring a file back => fixed (README.md)
+- codex-diff r1 F3 no redirect test for notes, the model list and OpenCode, and no proxy test for notes => fixed (src/daemon/session.rs)
+- codex-diff r1 F4 no slow-model test for the rolling notes => fixed (src/daemon/session.rs)
+- codex-diff r1 F5 recorded test commands with two filters do not run as written => fixed (plan/2026-12-23-197-privacy-leaks.md)

@@ -362,6 +362,7 @@ Item {
 
     // Markdown and HTML images are loaded from the network as soon as they are drawn (#197). An invisible U+200B after
     // "!" and "<" breaks both, in code as well, where a rule that skips code could be fooled. <https://...> is a link and stays.
+    // Call it after anything that removes formatting: "!**[a](b)**" becomes an image once the ** is gone.
     function safeMarkdown(text) {
         return String(text).replace(/!(?=\[)/g, "!\u200b").replace(/<(?=[a-z\/!?])(?!https?:\/\/)/gi, "<\u200b");
     }
