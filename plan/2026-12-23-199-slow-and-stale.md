@@ -181,3 +181,14 @@ Codex (gpt-6.2-astra) reviewed the first draft (`8ddf570`): NOT READY. "Fixed" h
 - codex r1 F8 the overlay's provider status and a cancelled typed question are not covered => fixed (step 4)
 - codex r1 F9 other commands lose the order of what they read => fixed (step 4, first part runs in order)
 - codex r1 F10 some tests hang or pass on the old code, and one harness is never run => fixed (rules, steps 3 and 4)
+
+Codex (gpt-6.2-astra) reviewed the diff up to `d3ce99f`: NOT READY. Each finding was checked against the code; F1 to F4 were reproduced by a failing test first.
+
+- codex-diff r1: 7 findings
+- codex-diff r1 F1 [blocker] a region request can be answered with a whole-screen capture => fixed (74aead9)
+- codex-diff r1 F2 requests that share a picker do not get that picker's result => fixed (74aead9)
+- codex-diff r1 F3 a cancelled file import holds later questions => fixed (74aead9)
+- codex-diff r1 F4 the model list opens its database on the connection's reader => fixed (74aead9)
+- codex-diff r1 F5 the cancel test does not prove that no request reaches the provider => rejected: that cannot be promised once the question has started; the plan's Deviations now say what is guaranteed and tested
+- codex-diff r1 F6 the attachment test depends on timing => fixed (74aead9)
+- codex-diff r1 F7 a recipe edited right after it was started is not tested => fixed (74aead9)
