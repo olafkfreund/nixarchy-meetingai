@@ -679,6 +679,37 @@ async fn kill_capture_fixture(child: &mut Child) {
 }
 
 #[tokio::test]
+async fn a_start_cleans_the_project_index() {
+    let root = Path::new("/tmp").join(format!("nm-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let data = root.join("data/nixarchy-meetingai");
+    std::fs::create_dir_all(&data).unwrap();
+    drop(Vault::open(&data).unwrap());
+    let daemon_bin = std::env::var_os("MEETINGAI_TEST_DAEMON")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_nixarchy-meetingai").into());
+    let mut daemon = recovery_command(&daemon_bin, &root, "run").spawn().unwrap();
+    recovery_client(&mut daemon, &cli::socket_path_in(&root.join("run"))).await;
+    let index = data.join("project-index.sqlite");
+    let mark = || -> i64 {
+        rusqlite::Connection::open(&index)
+            .and_then(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))
+            .unwrap_or(0)
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while mark() != 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the index was never marked clean");
+    daemon.kill().await.unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
 async fn interrupted_capture_recovers_saved_history() {
     let root = Path::new("/tmp").join(format!("nm-{}", uuid::Uuid::new_v4().simple()));
     std::fs::DirBuilder::new()

@@ -33,6 +33,11 @@ const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 const MAX_ANSWER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const TURN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long each clean-up request may take.
+#[cfg(not(test))]
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct Server {
     child: Child,
@@ -324,6 +329,37 @@ fn step(event: &Value, sid: &str, text_parts: &mut HashSet<String>) -> Step {
     }
 }
 
+/// Cancels and deletes its session in the background when the turn ends, also when it is dropped.
+struct Cleanup {
+    client: reqwest::Client,
+    base: String,
+    password: String,
+    sid: String,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        // Without a runtime the daemon is exiting, and `shutdown` stops the whole server.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let session = format!("{}/session/{}", self.base, self.sid);
+        let requests = [
+            self.client.post(format!("{session}/abort")),
+            self.client.delete(session),
+        ]
+        .map(|r| {
+            r.basic_auth("opencode", Some(&self.password))
+                .timeout(CLEANUP_TIMEOUT)
+        });
+        runtime.spawn(async move {
+            for request in requests {
+                let _ = request.send().await;
+            }
+        });
+    }
+}
+
 /// Stream one turn through the OpenCode server named by `config.model` (`provider/model`).
 pub async fn stream<F: Future<Output = ()>>(
     config: &ProviderConfig,
@@ -408,7 +444,13 @@ async fn turn<F: Future<Output = ()>>(
         .as_str()
         .ok_or_else(|| ChatError::Cli("OpenCode created no session".into()))?
         .to_owned();
-    let result = async {
+    let _cleanup = Cleanup {
+        client: client.clone(),
+        base: base.to_owned(),
+        password: password.to_owned(),
+        sid: sid.clone(),
+    };
+    async {
         // Subscribe before asking so no event is missed.
         let events = get("/event")
             .send()
@@ -487,15 +529,7 @@ async fn turn<F: Future<Output = ()>>(
             }
         }
     }
-    .await;
-    // Best effort: stop a still-running turn and drop the session.
-    let _ = post(&format!("/session/{sid}/abort")).send().await;
-    let _ = client
-        .delete(format!("{base}/session/{sid}"))
-        .basic_auth("opencode", Some(password))
-        .send()
-        .await;
-    result
+    .await
 }
 
 #[cfg(test)]
@@ -594,16 +628,27 @@ mod tests {
 
     /// A tiny OpenCode: records requests, answers the four endpoints the client uses.
     async fn fake_server(events: String) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        fake_server_with(vec![events], false).await
+    }
+
+    /// The same for several sessions (s1, s2, ...), each with its own events. `mute_abort` leaves
+    /// every cancel without a reply.
+    async fn fake_server_with(
+        events: Vec<String>,
+        mute_abort: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
+        let (sessions, streams) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
                 let (events, log) = (events.clone(), log.clone());
+                let (sessions, streams) = (sessions.clone(), streams.clone());
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -636,11 +681,16 @@ mod tests {
                     log.lock().unwrap().push(text.clone());
                     let first = text.lines().next().unwrap_or_default().to_owned();
                     let (status, content_type, body) = if first.starts_with("POST /session ") {
-                        ("200 OK", "application/json", r#"{"id":"s1"}"#.to_owned())
+                        let n = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                        ("200 OK", "application/json", format!(r#"{{"id":"s{n}"}}"#))
                     } else if first.starts_with("GET /event") {
-                        ("200 OK", "text/event-stream", events)
+                        let n = streams.fetch_add(1, Ordering::SeqCst);
+                        ("200 OK", "text/event-stream", events[n].clone())
                     } else if first.contains("prompt_async") {
                         ("204 No Content", "text/plain", String::new())
+                    } else if mute_abort && first.contains("/abort") {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        return;
                     } else {
                         ("200 OK", "application/json", "true".to_owned())
                     };
@@ -663,6 +713,89 @@ mod tests {
 
     fn sse(events: &[Value]) -> String {
         events.iter().map(|e| format!("data: {e}\n\n")).collect()
+    }
+
+    /// The events of a whole answer, "Hello world", in session `sid`.
+    fn hello(sid: &str) -> String {
+        let delta = |d: &str| json!({"type": "message.part.delta", "properties": {"sessionID": sid, "partID": "t", "field": "text", "delta": d}});
+        sse(&[
+            json!({"type": "message.part.updated", "properties": {"sessionID": sid, "part": {"id": "t", "type": "text"}}}),
+            delta("Hello "),
+            delta("world"),
+            json!({"type": "session.idle", "properties": {"sessionID": sid}}),
+        ])
+    }
+
+    /// How many requests started with `line`.
+    fn count(seen: &std::sync::Mutex<Vec<String>>, line: &str) -> usize {
+        let log = seen.lock().unwrap();
+        log.iter().filter(|r| r.starts_with(line)).count()
+    }
+
+    async fn wait_for(seen: &std::sync::Mutex<Vec<String>>, line: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count(seen, line) == 0 {
+            assert!(Instant::now() < deadline, "no `{line}` arrived");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// One plain turn with a long limit.
+    async fn plain_turn(base: &str) -> Result<String, ChatError> {
+        let (_tx, rx) = watch::channel(false);
+        turn(
+            base,
+            "pw",
+            ("openai", "gpt-a"),
+            "",
+            "hi",
+            Arc::new(rx),
+            Duration::from_secs(30),
+            |_| std::future::ready(()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_dropped_answer_is_cleaned_up_beside_the_next_one() {
+        let (base, seen) = fake_server_with(vec!["STALL".into(), hello("s2")], true).await;
+        // The select drops the first answer once its question was sent.
+        tokio::select! {
+            ended = plain_turn(&base) => panic!("the answer ended by itself: {ended:?}"),
+            () = wait_for(&seen, "POST /session/s1/prompt_async ") => {}
+        }
+        assert_eq!(plain_turn(&base).await.unwrap(), "Hello world");
+        // This test has one thread, so the clean-up of s2 cannot have run yet.
+        let early = ["POST /session/s2/abort ", "DELETE /session/s2 "].map(|l| count(&seen, l));
+        wait_for(&seen, "DELETE /session/s1 ").await;
+        assert_eq!(early, [0, 0]);
+        wait_for(&seen, "DELETE /session/s2 ").await;
+        for sid in ["s1", "s2"] {
+            assert_eq!(count(&seen, &format!("POST /session/{sid}/abort ")), 1);
+            assert_eq!(count(&seen, &format!("DELETE /session/{sid} ")), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_answer_does_not_wait_for_the_clean_up() {
+        let (base, seen) = fake_server_with(vec![hello("s1")], true).await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), plain_turn(&base))
+            .await
+            .expect("the answer waited for the clean-up");
+        assert_eq!(answer.unwrap(), "Hello world");
+        assert_eq!(count(&seen, "POST /session/s1/abort "), 0);
+        wait_for(&seen, "DELETE /session/s1 ").await;
+        assert_eq!(count(&seen, "POST /session/s1/abort "), 1);
+    }
+
+    #[test]
+    fn a_clean_up_without_a_runtime_does_not_panic() {
+        drop(Cleanup {
+            client: crate::ai::chat::engine::loading_http_client("http://127.0.0.1:9"),
+            base: "http://127.0.0.1:9".into(),
+            password: "pw".into(),
+            sid: "s1".into(),
+        });
     }
 
     /// Try one turn at a server that only answers with errors.
@@ -737,6 +870,7 @@ mod tests {
         .unwrap();
         assert_eq!(answer, "Hello world");
         assert_eq!(deltas, ["Hello ", "world"]);
+        wait_for(&seen, "DELETE /session/s1 ").await;
         let log = seen.lock().unwrap().join("\n---\n");
         assert!(log.contains(r#""action":"deny""#), "{log}");
         assert!(log.contains(r#""providerID":"openai""#) && log.contains(r#""system":"be brief""#));
