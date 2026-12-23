@@ -53,8 +53,18 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The branch holds the issues that are merged before it (#57, #212, #213, #214, #216, #218, #226).
 
 ## Evidence
 
+- 1: fef370a
+- 1 red: `smoke.sh, without the change` → "FAIL (lines): refusalKeepsAnswering: want True, got False"
+- 1: `lint.sh` → exit 0
+- 1: `the lines part of smoke.sh alone, with its headless setup` → passed
+- 1: `smoke.sh, three full runs` → no complete run here: each stopped in another part with a short time limit (stale, locked, images) at a load of 30 to several hundred from other work on the machine. None of these parts uses the changed line, and stale passed in the later runs. The complete run is the `shell` check in CI
+- O1: `the lines part of smoke.sh` → passed
+
 ## Review triage
+
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- claude-diff r1: 0 findings
