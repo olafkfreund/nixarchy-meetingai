@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 201
 tiers:
   1: "standard — mechanical move, but far over 40 lines; checked by the test list, the suite and a text comparison"
