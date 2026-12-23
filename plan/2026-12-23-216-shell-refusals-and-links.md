@@ -317,7 +317,8 @@ Revert the merge commit. Nothing stored changes.
 
 ## Deviations
 
-- The branch holds #208 and #209 before they are on `main`, so that all are tested together.
+- The branch holds #208, #209, #211, #57, #213, #212 and #214, which are merged before it, so that
+  all are tested together.
 - One commit per group (steps 1 and 2, 3 and 4, 5 to 7). A rollback of one step therefore reverts its
   neighbours too.
 - Step 1: the test client moves to a meeting that has items first; five new phases in the lines
@@ -349,6 +350,8 @@ Revert the merge commit. Nothing stored changes.
 - 8: a8851a8
 - 8: `nix build hm-service-options and docs-match` → both build
 - 8: `smoke.sh, call-state.sh, keys.sh and live-shots.sh show-prompt at 100 and 150 percent, on a8851a8` → all exit 0
+- 8: `lint.sh, smoke.sh, call-state.sh, keys.sh, live-shots.sh at 100 percent and both nix builds on c88cb6a, with #57 and #211 to #214` → all exit 0; the shell and nix files are the same in bb7e738
+- 8: `the full Rust suite on ae5e082, the same Rust code as bb7e738` → library 1134 passed, 0 failed, 6 ignored; every other part exit 0
 - O1: `smoke.sh (images); lint.sh` → passed
 - O2: `smoke.sh (lines, delete-export)` → passed
 - O3: `smoke.sh (lines)` → passed
