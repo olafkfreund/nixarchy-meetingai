@@ -110,7 +110,16 @@ fn linked(e: &Value) -> bool {
     LINKS.iter().any(|l| text.contains(l))
 }
 
-/// Start time and recurrence of each linked event, the same events `pick` considers.
+/// The user's own attendee entry says they declined the event.
+pub fn declined(e: &Value) -> bool {
+    e["attendees"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|p| p["self"] == true && p["responseStatus"] == "declined")
+    })
+}
+
+/// Start time and recurrence of each linked event. A declined one has no recurrence: it names no
+/// series, but still makes one that starts with it ambiguous (#203).
 /// `None` when the output is not an event list, so a bad answer is never taken for "no events".
 pub fn starts(json: &str) -> Option<Vec<(i64, String)>> {
     let root: Value = serde_json::from_str(json).ok()?;
@@ -125,6 +134,7 @@ pub fn starts(json: &str) -> Option<Vec<(i64, String)>> {
                 moment(&e["start"])?,
                 e["recurringEventId"]
                     .as_str()
+                    .filter(|_| !declined(e))
                     .unwrap_or_default()
                     .to_owned(),
             ))
@@ -186,10 +196,7 @@ fn event_of(e: &Value) -> Option<Event> {
             .as_str()
             .unwrap_or_default()
             .to_string(),
-        declined: e["attendees"].as_array().is_some_and(|a| {
-            a.iter()
-                .any(|p| p["self"] == true && p["responseStatus"] == "declined")
-        }),
+        declined: declined(e),
         ..Default::default()
     })
 }
@@ -237,7 +244,7 @@ pub fn next_linked(json: &str, now: i64) -> Option<Option<Event>> {
     let Some(mut next) = linked_all
         .iter()
         .filter_map(|e| event_of(e))
-        .filter(|e| e.start > now && e.current(now))
+        .filter(|e| !e.declined && e.start > now && e.current(now))
         .min_by_key(|e| e.start)
     else {
         return Some(None);
@@ -270,7 +277,7 @@ pub fn pick(json: &str, now: i64) -> Option<Event> {
         .iter()
         .filter(|e| linked(e))
         .filter_map(event_of)
-        .filter(|e| e.current(now))
+        .filter(|e| !e.declined && e.current(now))
         .collect();
     let next = all.iter().filter(|e| e.start > now).min_by_key(|e| e.start);
     let cur = all
@@ -694,6 +701,38 @@ mod tests {
         // Lunch has no link, the all-day Zoom event is not timed.
         assert!(pick(FIXTURE, parse_time("2026-10-27T11:45:00+01:00").unwrap()).is_none());
         assert!(pick("not json", now).is_none());
+    }
+
+    #[test]
+    fn declined_events_are_not_picked_and_give_no_series() {
+        let f = |m: i64| format_time(m * 60_000).replace('Z', "+00:00");
+        let ev = |id: &str, a: i64, b: i64, answer: &str| {
+            json!({"id": id, "summary": format!("Event {id}"), "hangoutLink": "https://meet.google.com/x",
+                   "recurringEventId": format!("series-{id}"),
+                   "attendees": [{"email": "a@example.org", "self": true, "responseStatus": answer}],
+                   "start": {"dateTime": f(a)}, "end": {"dateTime": f(b)}})
+        };
+        let m = 60_000;
+        let alone = json!([ev("no", 0, 30, "declined")]).to_string();
+        assert_eq!(pick(&alone, 5 * m), None);
+        assert_eq!(pick(&alone, -5 * m), None);
+        assert_eq!(next_linked(&alone, -5 * m), Some(None));
+        assert_eq!(infer(&starts(&alone).unwrap(), 0), None);
+
+        // It starts later than the accepted one, so `pick` used to prefer it.
+        let both = json!([ev("yes", 0, 30, "accepted"), ev("no", 2, 30, "declined")]).to_string();
+        let picked = pick(&both, 5 * m).unwrap();
+        assert_eq!((picked.event_id.as_str(), picked.ambiguous), ("yes", true));
+        assert_eq!(infer(&starts(&both).unwrap(), 0), None, "still ambiguous");
+
+        let next = json!([ev("no", 5, 30, "declined"), ev("yes", 6, 30, "accepted")]).to_string();
+        let brief = next_linked(&next, 0).unwrap().unwrap();
+        assert_eq!((brief.event_id.as_str(), brief.ambiguous), ("yes", true));
+        let one = json!([ev("yes", 0, 30, "accepted")]).to_string();
+        assert_eq!(
+            infer(&starts(&one).unwrap(), 0).as_deref(),
+            Some("series-yes")
+        );
     }
 
     #[test]

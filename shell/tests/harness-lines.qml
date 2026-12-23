@@ -569,6 +569,14 @@ ShellRoot {
                 var late = [];
                 for (var li = 0; li < c.transcript.count; li++) late.push(c.transcript.get(li).body);
                 root.out.lateReplyIgnored = late.join("|") === "asked before|answered before|new one|new two|new three" && !c.viewingPast;
+                // A split moves the open session to its last part (#203): state first, then its lines.
+                c.onEvent({ event: "state", meeting: "part-2" });
+                c.onEvent({ event: "transcript.replaced", meeting: "part-2" });
+                c.onEvent({ event: "transcript.final", who: "system", speaker: "", speaker_key: "", text: "last part", t0: 1, t1: 2, id: "part-1", edited: false, bookmarked: false });
+                var part = [];
+                for (var pi = 0; pi < c.transcript.count; pi++) part.push(c.transcript.get(pi).body);
+                root.out.splitShowsLastPart = part.join("|") === "asked before|answered before|last part";
+                c.onEvent({ event: "state", meeting: "1" });
                 c.ask("cancel me");
                 c.send("test.status_race", {});
                 overlay.showLibrary("providers");

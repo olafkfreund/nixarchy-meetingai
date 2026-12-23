@@ -850,6 +850,17 @@ pub fn split_at(
                 "INSERT INTO meeting_conversations(meeting_id,conversation_id) VALUES(?1,?2)",
                 params![id, conv],
             )?;
+            // So does the privacy of an interview it also belongs to: the same two ways as
+            // `candidates::for_conversation` (#203).
+            tx.execute(
+                "INSERT OR IGNORE INTO candidate_conversations(candidate_id,conversation_id)
+                 SELECT c.id,?2 FROM candidates c
+                 WHERE c.meeting_id IN
+                         (SELECT meeting_id FROM meeting_conversations WHERE conversation_id=?1)
+                    OR c.id IN
+                         (SELECT candidate_id FROM candidate_conversations WHERE conversation_id=?1)",
+                params![old, conv],
+            )?;
             // The chat's saved profile, sources and language go with it.
             tx.execute(
                 "INSERT INTO conversation_state(conversation_id,context_json)
@@ -1212,6 +1223,18 @@ pub fn speaker_names(c: &Connection, meeting_id: &str) -> Result<BTreeMap<String
     Ok(s.query_map([meeting_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?)
 }
+/// The first speaker number the meeting has not used, in its lines or in a saved name: a split
+/// copies every name to each part, also of speakers that part never hears (#203).
+pub fn next_speaker(c: &Connection, meeting_id: &str) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT COALESCE(MAX(n)+1,0) FROM (
+           SELECT speaker AS n FROM meeting_lines WHERE meeting_id=?1
+           UNION ALL SELECT CAST(speaker_key AS INTEGER) FROM meeting_speakers
+             WHERE meeting_id=?1 AND speaker_key GLOB '[0-9]*')",
+        [meeting_id],
+        |r| r.get(0),
+    )?)
+}
 pub fn format_duration(seconds: i64) -> String {
     let s = seconds.max(0);
     format!("{:02}:{:02}", s / 60, s % 60)
@@ -1331,6 +1354,28 @@ mod tests {
         } else {
             c.query_row(sql, [], |r| r.get(0)).unwrap()
         }
+    }
+
+    #[test]
+    fn next_speaker_counts_lines_and_saved_names() {
+        let database = Database::in_memory().unwrap();
+        let c = database.connection();
+        let m = start(c, "Call", "", "en", None, Default::default()).unwrap();
+        assert_eq!(next_speaker(c, &m).unwrap(), 0);
+        let name = |key: &str| {
+            c.execute(
+                "INSERT INTO meeting_speakers(meeting_id,speaker_key,name) VALUES(?1,?2,'Ines')",
+                params![m, key],
+            )
+            .unwrap()
+        };
+        name("them");
+        assert_eq!(next_speaker(c, &m).unwrap(), 0, "not a number");
+        add_line(c, &m, "them", None, "x", 0.0, 1.0).unwrap();
+        add_line(c, &m, "them", Some(2), "x", 1.0, 2.0).unwrap();
+        assert_eq!(next_speaker(c, &m).unwrap(), 3);
+        name("10");
+        assert_eq!(next_speaker(c, &m).unwrap(), 11);
     }
 
     #[test]

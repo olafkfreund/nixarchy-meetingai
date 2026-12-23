@@ -567,8 +567,7 @@ impl Daemon {
             .map(|p| p.id);
         if selected != g.active_profile_id {
             self.interrupt(g);
-            g.chat.reset();
-            g.conversation.clear();
+            Self::reset_chat(g);
             g.active_profile_id = selected;
         }
     }

@@ -91,6 +91,11 @@ impl ChatSession {
         &self.reply_buffer
     }
 
+    /// Continue in the conversation the current messages were moved to, a running answer included.
+    pub fn move_to(&mut self, id: &str) {
+        self.active_conversation = Some(id.to_owned());
+    }
+
     /// Clears all in-memory session state without touching the database.
     pub fn reset(&mut self) {
         *self = Self::default();
