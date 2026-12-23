@@ -53,4 +53,15 @@ None yet.
 
 ## Evidence
 
+- 1: 9ab23a0
+- 1 red: `cargo test --lib agent_cannot_leave, without the rule` → "general: Ok(Object {})"
+- 1: `the full suite on 9ab23a0` → library 1135 passed, 0 failed, 6 ignored; every other part exit 0
+- O1: `cargo test --lib agent_cannot_leave` → passed
+- O2: `cargo test --lib agent_cannot_leave` → passed
+
 ## Review triage
+
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- claude-diff r1: 2 findings, none blocking
+- claude-diff r1 F1 after a recording the item check forgets a mode that was switched on during it => deferred: #226
+- claude-diff r1 F2 an agent's change can still land if the user switches the mode in the same instant => rejected: the gap is a few instructions long, and the app shows the mode
