@@ -1075,6 +1075,12 @@ fn selected_project_folder(c: &Connection) -> Option<(String, String)> {
     Some((profile.id, folder))
 }
 
+fn folder_still_set(path: &Path, profile: &str, folder: &str) -> Result<bool, String> {
+    let db = Database::open_existing(path).map_err(|e| e.to_string())?;
+    let now = crate::db::repos::profiles::folder(db.connection(), profile);
+    Ok(now.map_err(|e| e.to_string())? == folder)
+}
+
 /// Excerpts from the selected profile's project folder for a meeting's notes (#180),
 /// searched with the meeting title and the most frequent words of its partial notes (or
 /// its transcript before any notes). The folder is rescanned first; while the daemon's own
@@ -1110,10 +1116,12 @@ async fn project_excerpts(path: &Path, id: &str, interviewer: bool) -> String {
         return String::new();
     };
     let index_path = path.with_file_name("project-index.sqlite");
+    let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
         let index = crate::core::project::Index::open(&index_path).ok()?;
         let folder_path = Path::new(&folder);
-        if let Err(error) = index.refresh(&profile, folder_path) {
+        let still_set = || folder_still_set(&path, &profile, &folder);
+        if let Err(error) = index.refresh(&profile, folder_path, still_set) {
             tracing::warn!(event = "project_scan_failed", %error);
         }
         let chunks = index
@@ -2060,6 +2068,15 @@ mod tests {
             project_words("Wombat review", "deploy deploy deploy wombat a an"),
             ["wombat", "review", "deploy"]
         );
+        let stored = folder.canonicalize().unwrap();
+        let stored = stored.to_str().unwrap();
+        assert_eq!(folder_still_set(&path, "p", stored), Ok(true));
+        {
+            let db = Database::open(&path).unwrap();
+            profiles::set_folder(db.connection(), "p", dir.to_str().unwrap()).unwrap();
+        }
+        assert_eq!(folder_still_set(&path, "p", stored), Ok(false));
+        assert!(folder_still_set(&dir.join("missing.db"), "p", stored).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

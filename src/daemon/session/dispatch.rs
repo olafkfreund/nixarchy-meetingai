@@ -109,7 +109,7 @@ impl Daemon {
             map.remove("consent");
         }
         if cmd == "session.list" {
-            return self.session_list(true);
+            return self.session_list(Some(parse(args)?));
         }
         if cmd == "transcript.search" {
             return self.transcript_search(parse(args)?, true);
@@ -353,7 +353,7 @@ impl Daemon {
                 }
                 r
             }
-            "session.list" => self.session_list(false),
+            "session.list" => self.session_list(None),
             "meetings.search" => self.meetings_search(parse(args)?),
             "meetings.speaker_stats" => {
                 self.meetings_speaker_stats(&parse::<protocol::MeetingArg>(args)?.meeting)
@@ -684,6 +684,9 @@ impl Daemon {
                         if let Some(id) = id {
                             self.refresh_project(&id, true);
                         }
+                    }
+                    "profiles.delete" => {
+                        self.clean_projects();
                     }
                     "profiles.list" => self.project_states(&mut out),
                     _ => {}

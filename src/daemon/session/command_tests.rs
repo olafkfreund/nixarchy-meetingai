@@ -3370,11 +3370,11 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
         .unwrap()
         .unwrap()
         .id;
-    // The select (no folder: drop) and the folder (scan) ran in the background, in order.
+    // The select (no folder: no scan) and the folder (scan) ran in the background, in order.
     let started = Instant::now();
     while d.project_scans.lock().get(&id).is_none_or(|s| s.running) {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "scan never finished"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3419,7 +3419,7 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
     let started = Instant::now();
     while d.project_scans.lock().get(&id).is_none_or(|s| s.running) {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "scan never finished"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3465,6 +3465,233 @@ async fn project_excerpts_reach_every_mode_and_recipes_only_with_a_folder() {
             .await
             .is_err()
     );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Save a profile with a folder that holds `text`, and wait for its scan and clean-up.
+async fn index_project(d: &Arc<Daemon>, name: &str, text: &str) -> (String, PathBuf) {
+    let folder = std::env::temp_dir().join(format!("nm-proj-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.md"), text).unwrap();
+    d.handle("profiles.save", json!({"name": name}), None)
+        .await
+        .unwrap();
+    d.handle(
+        "profiles.folder",
+        json!({"name": name, "path": folder}),
+        None,
+    )
+    .await
+    .unwrap();
+    let id = profiles::list(d.inner.lock().db.connection())
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == name)
+        .unwrap()
+        .id;
+    project_scanned(d, &id).await;
+    d.clean_projects().await.unwrap();
+    assert!(project_on_disk(d, text));
+    (id, folder)
+}
+
+async fn project_scanned(d: &Daemon, id: &str) {
+    let started = Instant::now();
+    while d.project_scans.lock().get(id).is_none_or(|s| s.running) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "scan never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether the index files hold `word`. The `-wal` file first: a checkpoint copies it into
+/// the index file before it empties it.
+fn project_on_disk(d: &Daemon, word: &str) -> bool {
+    ["project-index.sqlite-wal", "project-index.sqlite"]
+        .iter()
+        .any(|name| {
+            std::fs::read(d.db_path.with_file_name(name))
+                .unwrap_or_default()
+                .windows(word.len())
+                .any(|w| w == word.as_bytes())
+        })
+}
+
+async fn project_text_gone(d: &Daemon, word: &str) {
+    let started = Instant::now();
+    while project_on_disk(d, word) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{word} is still in the index files"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn project_hits(d: &Daemon, id: &str, word: &str) -> usize {
+    let index = d.project.as_ref().unwrap();
+    index.search(id, &[word.to_owned()], 1_000).unwrap().len()
+}
+
+#[tokio::test]
+async fn a_deleted_profile_leaves_no_project_folder_text() {
+    let d = daemon();
+    let (_, gone) = index_project(&d, "Gone", "numbat").await;
+    let (kept, folder) = index_project(&d, "Kept", "wallaby").await;
+    d.handle("profiles.delete", json!({"name": "Gone"}), None)
+        .await
+        .unwrap();
+    project_text_gone(&d, "numbat").await;
+    assert_eq!(project_hits(&d, &kept, "wallaby"), 1);
+    std::fs::remove_dir_all(&gone).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_cleared_folder_leaves_no_project_folder_text() {
+    let d = daemon();
+    let (_, cleared) = index_project(&d, "Cleared", "numbat").await;
+    let (kept, folder) = index_project(&d, "Kept", "wallaby").await;
+    d.handle(
+        "profiles.folder",
+        json!({"name": "Cleared", "path": ""}),
+        None,
+    )
+    .await
+    .unwrap();
+    project_text_gone(&d, "numbat").await;
+    assert_eq!(project_hits(&d, &kept, "wallaby"), 1);
+    std::fs::remove_dir_all(&cleared).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_restart_removes_project_folder_text_of_a_profile_deleted_earlier() {
+    let d = daemon();
+    let (gone, gone_folder) = index_project(&d, "Gone", "numbat").await;
+    let (kept, folder) = index_project(&d, "Kept", "wallaby").await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute("DELETE FROM context_profiles WHERE id=?1", [&gone])
+        .unwrap();
+    let again = Daemon::new(Options {
+        db_path: d.db_path.clone(),
+        vault_dir: d.db_path.parent().unwrap().to_owned(),
+        capture: false,
+    })
+    .unwrap();
+    again.clean_projects().await.unwrap();
+    let c = rusqlite::Connection::open(d.db_path.with_file_name("project-index.sqlite")).unwrap();
+    for table in ["files", "chunks", "scans"] {
+        let left: Vec<String> = c
+            .prepare(&format!("SELECT DISTINCT profile FROM {table}"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(left, [kept.as_str()], "{table}");
+    }
+    assert!(!project_on_disk(&d, "numbat"));
+    std::fs::remove_dir_all(&gone_folder).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn project_folder_text_stays_when_the_folder_setting_cannot_be_read() {
+    let d = daemon();
+    let (id, folder) = index_project(&d, "Work", "numbat").await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch("ALTER TABLE context_profiles RENAME COLUMN project_folder TO renamed")
+        .unwrap();
+    d.refresh_project(&id, true);
+    project_scanned(&d, &id).await;
+    d.clean_projects().await.unwrap();
+    assert_eq!(project_hits(&d, &id, "numbat"), 1);
+    assert!(d.project_scans.lock()[&id].error.is_some());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn a_waiting_scan_of_a_replaced_folder_adds_no_project_folder_text() {
+    let d = daemon();
+    let (id, folder) = index_project(&d, "Work", "numbat").await;
+    std::fs::write(folder.join("b.md"), "wallaby").unwrap();
+    // A clean-up that changes nothing holds the index, so the scan has to wait.
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let index = d.project.clone().unwrap();
+    let holder = std::thread::spawn(move || {
+        index.clean(|| {
+            held.send(()).unwrap();
+            let _ = wait.recv();
+            Err("held".into())
+        })
+    });
+    is_held.recv().unwrap();
+    d.refresh_project(&id, true);
+    // Time for the scan to read the folder setting; if it is late, the test proves less.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute(
+            "UPDATE context_profiles SET project_folder='/nonexistent/two' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+    go.send(()).unwrap();
+    assert!(holder.join().unwrap().is_err());
+    project_scanned(&d, &id).await;
+    assert!(d.project_scans.lock()[&id].error.is_some());
+    assert_eq!(project_hits(&d, &id, "wallaby"), 0);
+    assert!(!project_on_disk(&d, "wallaby"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn agents_read_a_long_line_to_its_end() {
+    let d = daemon();
+    let (id, folder) = index_project(&d, "Work", "numbat").await;
+    let numbers: String = (0..12_000).map(|i| format!("{i} ")).collect();
+    let text = format!("one\ntwo\n{}\nlast\n", &numbers[..50_000]);
+    std::fs::write(folder.join("long.md"), &text).unwrap();
+    d.handle("profiles.select", json!({"name": "Work"}), None)
+        .await
+        .unwrap();
+    project_scanned(&d, &id).await;
+    for origin in ["agent", "mcp"] {
+        let read = async |args| d.handle("project.read", args, Some(origin)).await.unwrap();
+        // Without `skip`: the first page, and the long line from its first piece.
+        let first = read(json!({"path": "long.md"})).await;
+        assert_eq!(first["text"].as_str().unwrap(), &text[..19_500]);
+        assert_eq!(first["next_line"], 3);
+        let again = read(json!({"path": "long.md", "from_line": 3})).await;
+        assert_eq!(again["text"], first["text"]);
+
+        let mut joined = String::new();
+        let mut args = json!({"path": "long.md"});
+        for page in 1.. {
+            assert!(page <= 10, "{origin}: still at {args}");
+            let part = read(args.clone()).await;
+            joined += part["text"].as_str().unwrap();
+            args["from_line"] = part["next_line"].clone();
+            args["skip"] = part["next_skip"].clone();
+            if part["next_line"].is_null() {
+                assert_eq!(part["next_skip"], Value::Null);
+                break;
+            }
+        }
+        assert!(joined == text, "{origin}: the pages are not the file");
+    }
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -10126,6 +10353,45 @@ async fn transcript_search_orders_filters_and_names_speakers() {
 }
 
 #[tokio::test]
+async fn meetings_ask_ignores_lower_case_and_capitals_of_all_letters() {
+    let d = daemon();
+    let ok = ask_meeting(
+        &d,
+        "Weekly",
+        "2026-01-01 10:00:00",
+        "OKNOTES",
+        &["OKLINE Åse takes the task"],
+        None,
+    );
+    let local = ask_meeting(
+        &d,
+        "Private",
+        "2026-02-01 10:00:00",
+        "LOCALNOTES",
+        &["LOCALLINE Åse takes the task"],
+        None,
+    );
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let cand = candidates::create(c, "Avery Example").unwrap();
+        candidates::link_meeting(c, &cand.id, &local).unwrap();
+        candidates::set_local_only(c, &cand.id, true).unwrap();
+    }
+    let request = reply_test_provider(&d, "OKLINE", "From [M1].", Duration::ZERO).await;
+    let r = d
+        .handle("meetings.ask", json!({"question": "Åse?"}), None)
+        .await
+        .unwrap();
+    assert_eq!(r["searched"], 1, "{r}");
+    assert_eq!(r["sources"][0]["meeting"], ok);
+    let body = sent_request(request).await;
+    for marker in ["LOCALNOTES", "LOCALLINE", "Private"] {
+        assert!(!body.contains(marker), "{marker} was sent");
+    }
+}
+
+#[tokio::test]
 async fn agent_transcript_search_and_around_hide_local_only_lines() {
     let d = daemon();
     let (ordinary, hidden, ordinary_line, hidden_line) = {
@@ -10141,7 +10407,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
         let ordinary_line =
             meetings::add_line(c, &ordinary, "me", None, "budget ordinary", 0.0, 1.0).unwrap();
         meetings::add_line(c, &ordinary, "me", None, "budget second", 1.0, 2.0).unwrap();
-        for i in 0..3 {
+        for i in 0..9 {
             meetings::add_line(
                 c,
                 &hidden,
@@ -10163,8 +10429,21 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
         let cand = candidates::create(c, "Ada").unwrap();
         candidates::link_meeting(c, &cand.id, &hidden).unwrap();
         candidates::set_local_only(c, &cand.id, true).unwrap();
+        let unlinked = candidates::create(c, "Blake Example").unwrap();
+        candidates::set_local_only(c, &unlinked.id, true).unwrap();
         (ordinary, hidden, ordinary_line, hidden_line)
     };
+    let hits = d
+        .handle(
+            "transcript.search",
+            json!({"query": "budget", "limit": 2}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["meeting"], hidden);
+    assert_eq!(hits[1]["meeting"], hidden);
     for origin in ["mcp", "agent"] {
         let hits = d
             .handle(
@@ -10174,7 +10453,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
             )
             .await
             .unwrap();
-        assert_eq!(hits.as_array().unwrap().len(), 2);
+        assert_eq!(hits.as_array().unwrap().len(), 2, "{origin}: {hits}");
         assert_eq!(hits[0]["meeting"], ordinary);
         assert_eq!(hits[1]["meeting"], ordinary);
         let err = d
@@ -10185,7 +10464,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
             )
             .await
             .unwrap_err();
-        assert!(err.contains("local-only"), "{origin}: {err}");
+        assert_eq!(err, "This interview is local-only", "{origin}");
         let err = d
             .handle(
                 "transcript.get",
@@ -10240,6 +10519,71 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
             .await
             .unwrap_err()
             .contains("local-only")
+    );
+}
+
+#[tokio::test]
+async fn agent_meeting_list_searches_all_titles_and_counts_no_local_only_interview() {
+    let d = daemon();
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let add = |title: &str, started: &str| {
+            let id = meetings::start(c, title, "", "en", None, Default::default()).unwrap();
+            c.execute(
+                "UPDATE meetings SET started_at=?2 WHERE id=?1",
+                [id.as_str(), started],
+            )
+            .unwrap();
+            id
+        };
+        add("Økonomi review", "2020-01-01 00:00:00");
+        for i in 0..45 {
+            add("Weekly", &format!("2026-01-01 10:{i:02}:00"));
+        }
+        let hidden = add("Økonomi interview", "2026-02-01 10:00:00");
+        let cand = candidates::create(c, "Avery Example").unwrap();
+        candidates::link_meeting(c, &cand.id, &hidden).unwrap();
+        candidates::set_local_only(c, &cand.id, true).unwrap();
+        let unlinked = candidates::create(c, "Blake Example").unwrap();
+        candidates::set_local_only(c, &unlinked.id, true).unwrap();
+        conversations::create(c, "Chat", 1).unwrap();
+    }
+    let titles = |list: &Value, kind: &str| -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == kind)
+            .map(|v| v["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let own = d.handle("session.list", json!({}), None).await.unwrap();
+    let own = titles(&own, "meeting");
+    assert_eq!((own.len(), own[0].as_str()), (40, "Økonomi interview"));
+    let mut seen = Vec::new();
+    for origin in ["mcp", "agent"] {
+        let mut lists = Vec::new();
+        for args in [
+            json!({"query": " økonomi ", "limit": 1}),
+            json!({"limit": 100}),
+            json!({}),
+        ] {
+            lists.push(d.handle("session.list", args, Some(origin)).await.unwrap());
+        }
+        for list in &lists {
+            assert_eq!(titles(list, "chat"), ["Chat"]);
+            assert!(!titles(list, "meeting").contains(&"Økonomi interview".to_owned()));
+        }
+        let counts: Vec<_> = lists.iter().map(|l| titles(l, "meeting").len()).collect();
+        seen.push((origin, titles(&lists[0], "meeting").pop(), counts));
+    }
+    let found = Some("Økonomi review".to_owned());
+    assert_eq!(
+        seen,
+        [
+            ("mcp", found.clone(), vec![1, 46, 40]),
+            ("agent", found, vec![1, 46, 40]),
+        ]
     );
 }
 

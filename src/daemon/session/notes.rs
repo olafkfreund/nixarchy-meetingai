@@ -643,24 +643,11 @@ impl Daemon {
         if args.meeting.as_ref().is_some_and(|m| hidden.contains(m)) {
             return Err("This interview is local-only".into());
         }
-        let hits = meetings::search_lines(
-            c,
-            query,
-            args.meeting.as_deref(),
-            if for_agent {
-                (limit * 4).min(500)
-            } else {
-                limit
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let hits = meetings::search_lines(c, query, args.meeting.as_deref(), limit, for_agent)
+            .map_err(|e| e.to_string())?;
         let mut names: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut rows = Vec::with_capacity(hits.len());
-        for h in hits
-            .into_iter()
-            .filter(|h| !hidden.contains(&h.meeting))
-            .take(limit)
-        {
+        for h in hits.into_iter().filter(|h| !hidden.contains(&h.meeting)) {
             if !names.contains_key(&h.meeting) {
                 let n = meetings::speaker_names(c, &h.meeting).map_err(|e| e.to_string())?;
                 names.insert(h.meeting.clone(), n);

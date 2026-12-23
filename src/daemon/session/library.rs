@@ -661,8 +661,12 @@ impl Daemon {
         Ok(())
     }
 
-    /// `for_agent` leaves out local-only interviews and the chats about them.
-    pub(super) fn session_list(&self, for_agent: bool) -> Result<Value, String> {
+    /// `for_agent` holds an agent's arguments; its list leaves out local-only interviews and the
+    /// chats about them.
+    pub(super) fn session_list(
+        &self,
+        for_agent: Option<protocol::SessionList>,
+    ) -> Result<Value, String> {
         let g = self.inner.lock();
         let c = g.db.connection();
         let mut list: Vec<Value> = conversations::list(c, 40)
@@ -670,15 +674,23 @@ impl Daemon {
             .into_iter()
             .map(|r| json!({"id": r.id, "kind": "chat", "title": r.title, "updated_at": r.updated_at}))
             .collect();
+        let found = match &for_agent {
+            Some(a) => meetings::list_for_agents(
+                c,
+                a.query.as_deref().unwrap_or_default().trim(),
+                a.limit.unwrap_or(40).clamp(1, 100),
+            ),
+            None => meetings::list(c, 40),
+        };
         list.extend(
-            meetings::list(c, 40)
+            found
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .map(|r| {
                     json!({"id": r.id, "kind": "meeting", "title": r.title, "started_at": r.started_at, "duration_seconds": r.duration_seconds, "line_count": r.line_count, "capture_interrupted": r.capture_interrupted})
                 }),
         );
-        if for_agent {
+        if for_agent.is_some() {
             let hidden = candidates::local_only_ids(c).map_err(|e| e.to_string())?;
             list.retain(|v| !v["id"].as_str().is_some_and(|id| hidden.contains(id)));
         }
@@ -777,8 +789,9 @@ impl Daemon {
                 let mut seen = HashSet::new();
                 let mut lines = Vec::new();
                 for word in &words {
-                    let hits = meetings::search_lines(c, word, Some(&r.id), ask::LINES_PER_MEETING)
-                        .map_err(|e| e.to_string())?;
+                    let hits =
+                        meetings::search_lines(c, word, Some(&r.id), ask::LINES_PER_MEETING, false)
+                            .map_err(|e| e.to_string())?;
                     for h in hits {
                         if seen.insert(h.id.clone()) {
                             let (who, label, _) = Self::who(&names, &h.who, h.speaker);
