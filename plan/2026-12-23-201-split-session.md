@@ -28,7 +28,7 @@ landing in the same file. Batch 5 (the remaining bugs) would add to it.
 ## Proposed outcome
 
 - **O1.** `session.rs` holds the types, the shared state and the free helpers, in under 3,000 lines; the tests and each area of `impl Daemon` have their own file under `src/daemon/session/`.
-- **O2.** Behaviour is unchanged: the same tests exist under the same names, unedited, and pass.
+- **O2.** Behaviour is unchanged: the same tests exist under the same names, unedited, and pass. One exception: log lines carry the new module path and source line.
 
 ## Design
 
@@ -40,7 +40,9 @@ The only permitted differences from the old text are:
 
 - `mod` lines, the `use super::*;` and `impl Daemon {` wrappers, and one `//!` line per file;
 - `pub(super)` on a private method that another file calls, which gives it the reach it has today;
-- imports the compiler asks for or reports as unused;
+- `pub(super)` becomes `pub(in crate::daemon)` on `on_call_reading` (3205) and `auto_poll_lock` (5522), which `mod.rs` calls;
+- `tap` and `nix_settings` join the `use super::{...}` list in `session.rs`, so that `super::tap::` and `super::nix_settings::` in the moved methods still resolve (`super::calendar` already does);
+- other imports the compiler asks for or reports as unused, each listed in Evidence;
 - line wrapping by `cargo fmt`, because the tests lose one level of indentation.
 
 Public methods keep `pub`. Test modules keep their names, because two tests start
@@ -73,19 +75,19 @@ Risks:
    Deps: none
    Traps: `git add` the new files before any nix build, or the flake does not see them; if the build says "Permission denied" on a sherpa-onnx library, `chmod u+w target/debug/**/lib*.so*`
    Skills: none
-2. **Move the areas of `impl Daemon` (O1, O2).** Cut at these method boundaries, in the current order, each method with its doc comment and attributes. → verify by the checks under Tests
-   - `calls.rs`: `calendar_running` to `quit` (calendar, call detection, countdowns, meeting boundaries)
+2. **Move the areas of `impl Daemon` (O1, O2).** Cut at these method boundaries, in the current order, each method with its doc comment and attributes. Four methods in the first range go elsewhere, as listed. → verify by the checks under Tests
+   - `calls.rs`: `calendar_running` to `quit` (calendar, call detection, countdowns, meeting boundaries), without the four methods named below
    - `config.rs`: `provider_config` to `sync_profile` (providers, privacy, prompts)
-   - `chat.rs`: `interrupt` to `answer_pending_question`
+   - `chat.rs`: `interrupt` to `answer_pending_question`, plus `catch_up` and `ask_recent`
    - `live.rs`: `inject_live` to `spawn_chunk`
    - `autoshots.rs`: `auto_allowed` to `auto_stop`
-   - `recording.rs`: `record_start` to `meeting_error`
+   - `recording.rs`: `record_start` to `meeting_error`, plus `record_pause`
    - `artifacts.rs`: `delete_screenshot` to `write_meeting_artifacts` (screenshots, export, files)
    - `owner_voice.rs`: `embedder` to `enroll_samples`, and dictation (`dictate_start`, `dictate_stop`)
    - `library.rs`: `reset_session` to `delete_with_export` (sessions, series, briefs, search, delete)
    - `settings.rs`: `settings_map` to `profiles_attach` (settings, providers, prompts, profiles)
    - `interview.rs`: `set_candidate` to `cover_question`
-   - `notes.rs`: `notes_summary` to `now_get` (notes, bookmarks, recipes, transcript, agent writes)
+   - `notes.rs`: `notes_summary` to `now_get` (notes, bookmarks, recipes, transcript, agent writes), plus `bookmark_now`
    - `dispatch.rs`: `handle` to `dispatch`
 
    `session.rs` keeps `auto_start_received` to `gmail_draft`. If a file name clashes with an import, rename the file, not the import, and record it under Deviations.
@@ -98,7 +100,11 @@ Risks:
 After each step, before its commit:
 
 - `nix develop --command cargo test --lib -- --list`, sorted, is identical to the sorted baseline.
-- Text comparison: a throwaway script puts the moved bodies back in the old order, drops the permitted wrappers and `pub(super)`, runs `rustfmt` on the result and on the old file, and compares them. Every remaining difference is listed in Evidence with its cause; anything beyond wrapping and imports is a failure.
+- Text comparison, by a throwaway script, in this order:
+  1. Structure, before anything is normalised: each of the 251 methods is in exactly the file step 2 names; each test module has its `#[cfg(test)]`; every changed visibility and every changed import is printed and matches the permitted list. A `pub(super)` that no other file needs is removed.
+  2. Bodies: each method, with its doc comment and attributes, equals the old text byte for byte apart from the visibility word. Each test module, wrapped in `mod <name> { }` again and run through `rustfmt --edition 2024`, equals the old text; any difference is listed in Evidence with its cause, and only line wrapping is accepted.
+  3. String literals of the test modules, multi-line ones included, are equal byte for byte and in the same order.
+  4. What stays in `session.rs` equals the old text apart from the `mod` and `use` lines.
 - `nix develop --command cargo fmt --all -- --check` and `nix develop --command cargo clippy --workspace --all-targets -- -D warnings` pass.
 - The whole workspace suite passes. The library suite runs in parts; `daemon_flow` runs without a changed `TMPDIR`.
 
@@ -118,4 +124,9 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex r1: 5 findings
+- codex r1 F1 [blocker] `on_call_reading` and `auto_poll_lock` are `pub(super)` today and would lose their caller in `mod.rs` => fixed (plan/2026-12-23-201-split-session.md)
+- codex r1 F2 [blocker] `super::tap` and `super::nix_settings` do not resolve from a child module => fixed (plan/2026-12-23-201-split-session.md)
+- codex r1 F3 the text comparison could hide a misplaced method, a wider visibility, a lost cfg or a changed string => fixed (plan/2026-12-23-201-split-session.md)
+- codex r1 F4 O2 needs an exception for the module path in log lines => fixed (plan/2026-12-23-201-split-session.md)
+- codex r1 F5 `calls.rs` also took four methods of other areas => fixed (plan/2026-12-23-201-split-session.md)
