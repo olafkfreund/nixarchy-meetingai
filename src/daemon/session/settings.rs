@@ -415,7 +415,11 @@ impl Daemon {
                     )
                     .await
                     .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .or_else(|e| match e {
+                        // A reply cut at the length limit still shows that the connection works.
+                        engine::ChatError::CutOff => Ok(()),
+                        e => Err(e.to_string()),
+                    })
                 }
                 Kind::Speech => {
                     let wav = audio::dsp::encode_wav(&[0.0; 8000])
