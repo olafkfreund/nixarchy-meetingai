@@ -1,11 +1,15 @@
 ---
-status: draft
+status: approved
 issue: 207
 tiers:
   1: "standard — editor state with regression checks in the Library harness"
   2: "standard — request order and a save guard, with regression checks"
   3: "standard — start errors in the bar and a key binding, with checks"
   4: "light — runs checks and records them"
+coders: # the owner asked for a parallel workflow; each group works in its own worktree
+  1: claude # independent of step 3; same worker as step 2, which shares its file
+  2: claude # after step 1, same worker
+  3: claude # independent
 reviewers:
   - codex (plan) # agent-team is on and the plan has standard steps
   - codex (diff) # another provider than the implementer
@@ -78,7 +82,8 @@ owner has switched.
 
 ## Steps
 
-The manager does all steps in one session: they are small and share files. Every check first
+Two workers run at the same time, each in its own worktree: steps 1 and 2, and step 3. The
+manager joins their changes, runs step 4 and makes the commits. Every check first
 runs against the old behaviour and must fail there.
 
 1. `shell/Library.qml`, profiles: keep the name, about text and brief that were last loaded.
