@@ -1,0 +1,174 @@
+---
+status: draft
+issue: 197
+spec: spec/2026-12-23-197-privacy-leaks.md
+tiers:
+  1: "heavy — decides which path private text and audio take"
+  2: "heavy — decides whether a transcript moves to a cloud provider"
+  3: "heavy — decides whether excluded text is sent"
+  4: "heavy — decides whether dictation audio leaves the machine"
+  5: "heavy — untrusted text that can cause network requests"
+  6: "heavy — keeps secrets out of the index"
+  7: "light — two names in an existing list, with a test"
+  8: "light — README text"
+reviewers:
+  - codex       # agent-team plan review of this draft
+  - codex-diff  # agent-team diff review by a fresh run, given only this plan, git diff and the reviewer contract
+files:
+  - intent/2026-12-23-197-privacy-leaks.md
+  - spec/2026-12-23-197-privacy-leaks.md
+  - plan/2026-12-23-197-privacy-leaks.md
+  - src/core/network.rs
+  - src/core/project.rs
+  - src/ai/recap.rs
+  - src/ai/titling.rs
+  - src/ai/chat/engine.rs
+  - src/ai/chat/opencode.rs
+  - src/ai/catalog/models.rs
+  - src/speech/stt/transcription.rs
+  - src/daemon/session.rs
+  - src/daemon/nix_settings.rs
+  - tests/provider_flow.rs        # calls the client function that gets an address
+  - tests/network_resilience.rs   # the same
+  - shell/Client.qml
+  - shell/Library.qml
+  - shell/ItemsPanel.qml
+  - shell/NowCard.qml
+  - shell/Transcript.qml
+  - shell/tests/harness-images.qml   # new
+  - shell/tests/fake-daemon.py
+  - shell/tests/smoke.sh
+  - shell/tests/lint.sh
+  - README.md
+dependencies: []
+---
+
+# Plan: text and audio go only where the user expects (#197)
+
+Eight fixes from a code review. Line numbers are for `7079f90`; `session.rs` is
+`src/daemon/session.rs`. The manager does all steps in one session: most of them change
+`session.rs` or build on step 1.
+
+## Done when
+
+| Outcome | Proven by | When |
+|---|---|---|
+| O1 After "No context", the follow-up request has no profile, documents or notes | step 3 tests | pre-merge |
+| O2 With local-only on, dictation audio goes only to an engine on this machine | step 4 tests | pre-merge |
+| O3 A local Ollama model that starts slowly still writes notes, recap and title, with no other provider | step 2 tests | pre-merge |
+| O4 No proxy for a server on this machine, and no redirect passes the content on | step 1 tests | pre-merge |
+| O5 Notes, answers and recaps never load a network image; links still work | step 5 shell test | pre-merge |
+| O6 Files in secret-named folders are not indexed, and earlier rows go | step 6 tests | pre-merge |
+| O7 Files the repository ignores are not indexed, and earlier rows go | step 6 tests | pre-merge |
+| O8 Both settings accept only `true` or `false` | step 7 test | pre-merge |
+
+## Rules for every step
+
+- Write the test first, run it on the old code, and note the failure as `- <n> red:` in Evidence.
+- A check counts only when its output shows that the named tests ran (not "0 passed").
+- `<test>` below means `RUST_TEST_THREADS=8 nix develop --command cargo test --lib <name>`.
+- Before each commit: the whole library suite and clippy. Run the test binary in parts
+  (`daemon::session` in two halves, the rest apart): together it can pass two minutes.
+- The repository is public: invented names and text only. No artificial load on p620.
+- Local-only never becomes weaker: no test that expects a refusal may be loosened.
+
+## Steps
+
+1. **One place chooses the HTTP client, by address (O4).**
+   - `network.rs`: move `loopback_url` here from `session.rs`. Build every client here, with `redirect(Policy::none())`. A loopback address gets a client with `no_proxy()`; any other keeps the proxy variables. Keep each client in a `OnceLock`, one per (loopback, limits) pair: chat 180/30 s, loading 600/300 s, speech 120/30 s.
+   - `chat_client`, `loading_chat_client` and `speech_client` take the address. `engine::http_client` (`engine.rs:67`) and `loading_http_client` (`:62`) pass it on.
+   - Remove `meeting_client`, `meeting_loading_client` and `build_meeting_client` (`recap.rs:633-663`). For chat the address is `config.endpoint()`; a provider without one (a command-line provider) uses no HTTP, so any client will do.
+   - Callers: `recap.rs:593`, `session.rs:4631`, `:8923`, `:9590`, `:10121`, `models.rs:287` and `:343`, `opencode.rs:230` and `:384`, `transcription.rs:227`, `:344`, `:508`, and the two files in `tests/`.
+   - Test helper for the proxy: the test starts its own binary again for one ignored test, with `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` set to a stub and `NO_PROXY` removed, because the clients are built once per process.
+   → verify by `<test> proxy` and `<test> redirect`. With the proxy set, a notes request, a question, an ask, a model list, an OpenCode call and each of the three speech requests reach a loopback stub and the proxy sees none; a plain `http://` remote address does reach the proxy. A 307 to a second stub fails with the status and the second stub sees nothing, for chat and for speech.
+   Deps: none
+   Traps: write the proxy test before the change, as it also shows whether the leak is real. `ollama` with a `:cloud` model is contacted at a loopback address, but `local_notes_provider` must still call it remote. Do not touch that function.
+   Skills: none
+
+2. **Notes, recaps and titles wait for a loading local model (O3).**
+   - `attempt_chain` (`recap.rs:579`): use the loading client when `loopback_ollama(config)` (`session.rs`, make it `pub(crate)`), as `run_chain` does (`session.rs:4630`).
+   - One helper `chain_limit(base, chain)`: `base`, plus 300 s when any provider in the chain is `loopback_ollama`. Use it in `ask` (`recap.rs:562`, base 120) and `request_title` (`titling.rs:104`, base 20). Follow-ups stay at 25 s (`session.rs:4804`).
+   - `ask_once` (`:8923`) and `questions_generate` (`:10121`) use the same client choice and keep their overall limits.
+   → verify by `<test> slow_local_model`: an Ollama stub that stays silent for 31 s still gives notes and a title, and the second provider in the chain gets no request. `<test> chain_limit`: a table with and without Ollama, and with an Ollama cloud model (no extra time).
+   Deps: 1
+   Traps: the test really waits 31 s; no test seam for the limits. Notes run one at a time under `self.notes`; nothing new may hold `inner` while waiting.
+   Skills: none
+
+3. **"No context" also covers the follow-ups (O1).**
+   - `session.rs:696`: add `turn_no_context: bool` next to `turn_from_agent`, `false` at `:2054`, set in `begin_send` at `:4453`.
+   - `spawn_follow_ups` (`:4748`): pass it to `system_prompt`, and use empty notes in place of `cite_window` when it is set. The transcript stays.
+   → verify by `<test> follow_ups`: after a question with `no_context`, the follow-up request at the stub has no profile text, document or meeting notes; after a normal question it has all three; a normal question after a "No context" one has them again.
+   Deps: none
+   Traps: the test must go through `begin_send`, not call `spawn_follow_ups` alone. Automatic answers get no follow-ups.
+   Skills: none
+
+4. **Dictation checks where the audio goes (O2).**
+   - `dictate_stop` (`session.rs:8067`): refuse when local-only is on and `speech_leaves(&dictation.speech)`. New text: "Local-only is on and your speech engine is not on this machine, so the dictation was not sent."
+   - Test at `:14534`: expect the new text.
+   → verify by `<test> dictation`: a remote OpenAI-compatible engine, a remote custom engine and a custom engine with a remote `stream_url` are refused and their stub gets no request; a loopback engine and Parakeet pass the check.
+   Deps: none
+   Traps: the "remote" stub needs an address that is not loopback by `loopback_url` but is never contacted, such as `http://speech.invalid`.
+   Skills: none
+
+5. **Model text cannot load images (O5).**
+   - `Client.qml`, next to `stripCites` (`:355`): `function safeMarkdown(text)` returns the text with U+200B put between `!` and `[`, and after a `<` that is followed by a letter, `/`, `!` or `?`.
+   - Use it before `themedLinks` or `capHeadings` in `Library.qml:859` and `:1475`, `ItemsPanel.qml:94`, `NowCard.qml:111` and `Transcript.qml:313`.
+   - `lint.sh`: fail when an element with `Text.MarkdownText` does not call `safeMarkdown`.
+   - `harness-images.qml` with a `fake-daemon.py --images <port>` mode, started from `smoke.sh`: show notes, a Library answer, the last-time recap, the current answer and an expanded earlier answer. Each holds an inline image, one with a title, a reference image, an `<img>` tag and one behind mismatched backticks, with a different path per view. A local HTTP stub logs the paths. A bare `Text` in the harness loads `/control`.
+   → verify by `bash shell/tests/smoke.sh` and `bash shell/tests/lint.sh` in `nix develop .#shell`: the log holds `/control` and nothing else, and a link in each view that has links still activates. On the old code the log also holds the views' paths. Look at a screenshot: no box where the invisible character is.
+   Deps: none
+   Traps: run it first. If `/control` arrives but no view's path does on the old code, the leak is not real: stop and ask the owner. Start quickshell only through `headless.sh`. The notes editor and the stored notes must not contain the character.
+   Skills: none
+
+6. **Secret folders and the repository's ignore files (O6, O7).**
+   - `project.rs:215` `filter_entry`: a folder below the root is refused when it is in `SKIP_DIRS` or `is_secret(&name)`.
+   - `project.rs:212-213`: `let in_repo = folder.ancestors().any(|p| p.join(".git").exists());`, then `.parents(in_repo)` and `.require_git(in_repo)`.
+   → verify by `<test> project`: `secrets/prod.yaml` and `credentials/aws.json` are not indexed; a project folder that is itself called `secrets` still is; a subfolder of a repository leaves out what the repository's `.gitignore` names; a `.gitignore` with `*` above the repository root changes nothing; outside a repository, one above the folder changes nothing and one inside still works. Rows indexed before are gone after a scan, for both rules.
+   Deps: none
+   Traps: with `require_git(false)` the `ignore` crate does not see the repository root and goes on to `~/.gitignore`. `.git` can be a file (a worktree), so use `exists`. Tests run in a temporary folder that must not itself be in a repository. A relative or linked project folder must still find its repository: check how `set_folder` stores the path.
+   Skills: none
+
+7. **Two settings are checked (O8).**
+   - `nix_settings.rs:47`: add `export_meetings` and `voice_commands` to the true-or-false list, and to its table test.
+   → verify by `<test> settings`: `on`, `1`, `True` and empty are refused for both and the stored value stays; `true` and `false` pass.
+   Deps: none
+   Traps: turning `voice_commands` on also needs an enrolled voice (`session.rs:9275`); test its refusals with invalid text only.
+   Skills: none
+
+8. **README (O3, O4, O6, O7).**
+   - `README.md:496`: folders with secret-looking names, and `.gitignore` files up to the repository root, are left out.
+   - `README.md:884`: servers on this machine never use the proxy; a server that redirects needs its final address in the settings.
+   - Where local models are described: notes wait up to 5 minutes for a model that is loading before another provider is tried; Local-only prevents the fallback.
+   → verify by reading it against the code.
+   Deps: 1, 2, 6
+   Traps: none
+   Skills: none
+
+## Post-merge
+
+1. Nothing is required for an outcome. After the owner's flake update and Home Manager switch, a real meeting with a cold local model is a useful extra check.
+
+## Tests
+
+- After each step: its own tests, the library suite and clippy.
+- Before the PR: `RUST_TEST_THREADS=8 nix develop --command cargo test --workspace --no-fail-fast`,
+  `nix develop --command cargo clippy --workspace --all-targets -- -D warnings`,
+  `nix develop --command cargo fmt --all -- --check`, `nix flake check --no-build`, and
+  `bash shell/tests/lint.sh` and `bash shell/tests/smoke.sh` in `nix develop .#shell`. All pass.
+- CI runs the whole shell suite.
+
+## Rollback
+
+Revert the merge. There is no schema change. Files left out of a project index come back with the next scan.
+
+## Deviations
+
+None yet.
+
+## Evidence
+
+None yet.
+
+## Review triage
+
+None yet.
