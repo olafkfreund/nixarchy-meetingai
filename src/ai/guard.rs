@@ -117,9 +117,16 @@ fn has_ratio(text: &str) -> bool {
                 .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
                 .len()..];
             let after = t[i + sep.len()..].trim_start();
-            let right = &after
-                [..after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len()];
-            left.ends_with(|c: char| c.is_ascii_digit())
+            let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+            let right = &after[..after.len() - rest.len()];
+            // Not part of a longer word or number: "1/10GbE", "1/10.5", "eth1/10".
+            let whole = !before[..before.len() - left.len()].ends_with(char::is_alphanumeric)
+                && !rest.starts_with(char::is_alphanumeric)
+                && !rest
+                    .strip_prefix('.')
+                    .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+            whole
+                && left.ends_with(|c: char| c.is_ascii_digit())
                 && !right.starts_with('0')
                 && matches!((left.parse::<f64>(), right.parse::<f64>()), (Ok(a), Ok(b)) if a <= b)
         })
@@ -166,6 +173,9 @@ mod tests {
             "and/or",
             "10 out of 9",
             "ran out of 5",
+            "1/10GbE",
+            "1/10.5",
+            "eth1/10",
             "/10",
         ] {
             assert!(!has_ratio(other), "{other}");

@@ -562,6 +562,8 @@ struct LateMeeting {
     meeting: String,
     since: i64,
     lookup: Option<(String, i64)>,
+    /// Every linked event the refreshes have returned so far.
+    spans: Vec<(i64, i64)>,
     user_title: bool,
     user_series: bool,
     mode: MeetingMode,
@@ -575,7 +577,12 @@ impl Drop for CalendarRunning {
         let mut g = self.0.inner.lock();
         g.refreshes -= 1;
         if g.refreshes == 0 {
-            self.0.settle_late(&mut g, None);
+            // Only now has every refresh those meetings waited for ended.
+            for late in std::mem::take(&mut g.late) {
+                if let Some(lookup) = late.lookup {
+                    self.0.settle_lookup(&mut g, lookup, &late.spans);
+                }
+            }
         }
     }
 }
@@ -2514,27 +2521,32 @@ impl Daemon {
     pub async fn calendar_refresh(self: &Arc<Self>, idle_only: bool) {
         let _running = self.calendar_running();
         if let Some(spans) = self.calendar_lookup(idle_only).await {
-            self.settle_late(&mut self.inner.lock(), Some(&spans));
+            self.apply_late(&mut self.inner.lock(), &spans);
         }
     }
 
-    /// Settle the meetings that started during a refresh. With an answer, the one still being
-    /// recorded takes the event's details unless the user named it.
-    fn settle_late(&self, g: &mut Inner, spans: Option<&[(i64, i64)]>) {
-        for late in std::mem::take(&mut g.late) {
-            if let Some(lookup) = late.lookup {
-                self.settle_lookup(g, lookup, spans.unwrap_or_default());
-            }
-            if spans.is_some()
+    /// A refresh answered: the meeting that started during it, if still being recorded, takes the
+    /// event's details unless the user named it.
+    fn apply_late(&self, g: &mut Inner, spans: &[(i64, i64)]) {
+        let mut waiting = std::mem::take(&mut g.late);
+        for late in &mut waiting {
+            late.spans.extend_from_slice(spans);
+            // The start time tells this recording from a later one that resumed the meeting.
+            let same = g
+                .recording
+                .as_ref()
+                .is_some_and(|r| r.since_ms == late.since);
+            if same
                 && !late.user_title
                 && Self::recording_live(g)
                 && g.meeting_id.as_deref() == Some(late.meeting.as_str())
                 && Self::apply_event(g, &late.meeting, late.since, late.mode, late.user_series)
             {
-                g.named_meeting = Some(late.meeting);
+                g.named_meeting = Some(late.meeting.clone());
                 self.emit_state(g);
             }
         }
+        g.late = waiting;
     }
 
     /// Give a new meeting that began at `start` the calendar event's title, attendees, recurrence
@@ -2575,7 +2587,10 @@ impl Daemon {
                 meetings::rename(&tx, meeting, &event.title)?;
                 meetings::set_attendees(&tx, meeting, &event.attendees)?;
                 meetings::set_attendee_emails(&tx, meeting, &event.attendee_emails)?;
-                meetings::set_recurrence(&tx, meeting, recurrence)?;
+                tx.execute(
+                    "UPDATE meetings SET recurrence=?2 WHERE id=?1",
+                    rusqlite::params![meeting, recurrence],
+                )?;
                 if !user_series {
                     items::assign_series(&tx, meeting, series.as_deref())?;
                 }
@@ -3512,11 +3527,18 @@ impl Daemon {
     /// Apply a lookup to its own meeting only: 1 when any returned event overlapped that recording
     /// (through its finish, or now); the last one to settle writes the 0 the finish deferred.
     fn settle_lookup(&self, g: &mut Inner, (meeting, since): (String, i64), spans: &[(i64, i64)]) {
+        // Stopped, but its transcript is not finished.
+        let stopped = g
+            .recording
+            .as_ref()
+            .filter(|_| g.meeting_id.as_deref() == Some(meeting.as_str()))
+            .and_then(|r| r.ended.as_ref())
+            .map(|e| e.ms);
         let Some(l) = g.lookups.get_mut(&meeting) else {
             return;
         };
         l.pending -= 1;
-        let end = l.ended.unwrap_or_else(now_ms);
+        let end = l.ended.or(stopped).unwrap_or_else(now_ms);
         let overlap = spans
             .iter()
             .any(|&(start, stop)| start < end && stop > since);
@@ -3546,9 +3568,13 @@ impl Daemon {
         self.quitting.store(true, Ordering::Release);
         let me = self.clone();
         tokio::spawn(async move {
-            if let Some(r) = &me.inner.lock().recording {
-                me.autoshots_epoch.fetch_add(1, Ordering::AcqRel);
-                r.stop.store(true, Ordering::Relaxed);
+            {
+                let g = &mut *me.inner.lock();
+                if let Some(r) = &mut g.recording {
+                    me.autoshots_epoch.fetch_add(1, Ordering::AcqRel);
+                    r.stop.store(true, Ordering::Relaxed);
+                    r.end(&g.call);
+                }
             }
             for _ in 0..1200 {
                 let done = {
@@ -6196,6 +6222,7 @@ impl Daemon {
                             meeting: id.clone(),
                             since: g.recording.as_ref().map_or_else(now_ms, |r| r.since_ms),
                             lookup: Self::begin_lookup(g),
+                            spans: Vec::new(),
                             user_title,
                             user_series,
                             mode,
@@ -6248,8 +6275,8 @@ impl Daemon {
     }
 
     fn stop_locked(&self, g: &mut Inner, reason: &str, origin: &str) -> Result<Value, String> {
-        match &g.recording {
-            Some(r) if !r.stop.swap(true, Ordering::Relaxed) => {}
+        match &mut g.recording {
+            Some(r) if !r.stop.swap(true, Ordering::Relaxed) => r.end(&g.call),
             _ => return Err("Not recording.".into()),
         }
         g.pending_question = None;
@@ -6311,8 +6338,13 @@ impl Daemon {
         let mut text =
             "Transcription did not finish in time, so the end of the transcript may be missing."
                 .to_owned();
-        if g.audio_writer.is_some() {
-            text.push_str(" Transcribe again on the meeting's page can recover it.");
+        let recoverable = g.audio_writer.as_ref().is_some_and(|w| {
+            self.audio.as_ref().is_some_and(|a| a.complete(w.meeting()))
+                && g.candidate.is_none()
+                && meetings::mode(g.db.connection(), w.meeting()) != MeetingMode::Interviewer
+        });
+        if recoverable {
+            text.push_str(" Transcribe again on the meeting's page may recover it.");
         }
         tracing::warn!(event = "drain_cut", quitting, waiting);
         self.emit("notice", json!({"text": text}));
@@ -8250,7 +8282,7 @@ impl Daemon {
                 })?
             };
             if stored.as_ref() != Some(&recurrence) {
-                meetings::set_recurrence(&tx, meeting, Some(&recurrence))?;
+                meetings::set_recurrence(&tx, meeting, &recurrence)?;
             }
             if a.backfill {
                 for (m, t, r) in earlier_candidates(&tx, &row.started_at)? {
@@ -8259,7 +8291,7 @@ impl Daemon {
                         continue;
                     }
                     if r.as_ref() != Some(&recurrence) {
-                        meetings::set_recurrence(&tx, &m, Some(&recurrence))?;
+                        meetings::set_recurrence(&tx, &m, &recurrence)?;
                     }
                     items::assign_series(&tx, &m, Some(&id))?;
                     if stopped(&m) {
@@ -16932,7 +16964,7 @@ mod command_tests {
                     [&id, &format!("-{days} days")],
                 )
                 .unwrap();
-                meetings::set_recurrence(c, &id, Some("orbit-r")).unwrap();
+                meetings::set_recurrence(c, &id, "orbit-r").unwrap();
                 id
             };
             let target = meeting(0);
@@ -25431,7 +25463,8 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
     }
 
     /// A local speech engine that answers nothing until `open`, then one request per `every`.
-    /// Requests 2 to 4 of a run come back silent.
+    /// Requests 2 to 4 come back silent, and before the first: the client still hands them on in
+    /// order, so only counting answers as they arrive shows progress.
     struct Backlog {
         c: Connecting,
         open: Arc<AtomicBool>,
@@ -25444,11 +25477,12 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let open = Arc::new(AtomicBool::new(false));
-            let turn = Arc::new(std::sync::Mutex::new(0));
+            let answered = Arc::new(AtomicU64::new(0));
             let gate = open.clone();
             std::thread::spawn(move || {
-                for socket in listener.incoming() {
-                    let (mut socket, gate, turn) = (socket.unwrap(), gate.clone(), turn.clone());
+                for (n, socket) in (1..).zip(listener.incoming()) {
+                    let (mut socket, gate) = (socket.unwrap(), gate.clone());
+                    let answered = answered.clone();
                     std::thread::spawn(move || {
                         let mut request = Vec::new();
                         let mut part = [0; 65536];
@@ -25470,13 +25504,20 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
                             request.extend_from_slice(&part[..n]);
                         }
                         let given_up = Instant::now() + Duration::from_secs(60);
-                        while !gate.load(Ordering::Relaxed) && Instant::now() < given_up {
+                        let before = match n {
+                            1 => 3,
+                            2..=4 => n - 2,
+                            _ => n - 1,
+                        };
+                        while (!gate.load(Ordering::Relaxed)
+                            || answered.load(Ordering::Relaxed) != before)
+                            && Instant::now() < given_up
+                        {
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        let mut turn = turn.lock().unwrap();
                         std::thread::sleep(every);
-                        *turn += 1;
-                        let text = match *turn {
+                        answered.fetch_add(1, Ordering::Relaxed);
+                        let text = match n {
                             2..=4 => String::new(),
                             n => format!("this is spoken sentence {n}"),
                         };
@@ -26294,21 +26335,17 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
         };
         let (read, mut write) = stream.into_split();
         let mut lines = tokio::io::BufReader::new(read).lines();
-        let requests: String = [
-            ("calendar", "calendar.refresh", json!({})),
-            ("start", "record.start", json!({})),
-            ("keep", "record.keep", json!({"gen": 1})),
-            ("stop", "record.stop", json!({})),
-        ]
-        .map(|(id, cmd, args)| format!("{}\n", json!({"id": id, "cmd": cmd, "args": args})))
-        .concat();
-        write.write_all(requests.as_bytes()).await.unwrap();
+        let mut send = async |id: &str, cmd: &str, args: Value| {
+            let line = format!("{}\n", json!({"id": id, "cmd": cmd, "args": args}));
+            write.write_all(line.as_bytes()).await.unwrap();
+        };
         let mut next = async || {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let line = lines.next_line().await.unwrap().unwrap();
                     let value: Value = serde_json::from_str(&line).unwrap();
                     if let Some(id) = value["id"].as_str() {
+                        assert_eq!(value["ok"], true, "{value}");
                         return id.to_owned();
                     }
                 }
@@ -26316,10 +26353,19 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
             .await
             .expect("no reply while the calendar hangs")
         };
-        assert_eq!(
-            [next().await, next().await, next().await],
-            ["start", "keep", "stop"]
-        );
+        send("calendar", "calendar.refresh", json!({})).await;
+        send("start", "record.start", json!({})).await;
+        assert_eq!(next().await, "start");
+        let generation = {
+            let mut g = d.inner.lock();
+            d.start_countdown(&mut g, "inactivity");
+            g.stopping.as_ref().unwrap().generation
+        };
+        send("keep", "record.keep", json!({"gen": generation})).await;
+        assert_eq!(next().await, "keep");
+        assert!(d.inner.lock().stopping.is_none());
+        send("stop", "record.stop", json!({})).await;
+        assert_eq!(next().await, "stop");
         release(&gog);
         assert_eq!(next().await, "calendar");
         server.abort();
@@ -26435,6 +26481,10 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
                     .unwrap();
                 }
                 "ended" => finish_and_settle(&d, &m).await,
+                "resumed" => {
+                    finish_and_settle(&d, &m).await;
+                    assert_eq!(start_meeting(&d, json!({})).await, m);
+                }
                 _ => {}
             }
             release(&gog);
@@ -26448,6 +26498,7 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
             unchanged(json!({}), true, ""),
             unchanged(json!({}), false, "calendar off"),
             unchanged(json!({}), false, "ended"),
+            unchanged(json!({}), false, "resumed"),
         );
         assert_eq!(named, "Mine");
     }
@@ -26471,6 +26522,68 @@ exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
         assert!(!d.inner.lock().recording.as_ref().unwrap().signal);
         finish_and_settle(&d, &b).await;
         assert_eq!(stored_signal(&d, &b), Some(0));
+    }
+
+    /// With two refreshes under way, the first answer alone settles nothing.
+    #[tokio::test]
+    async fn a_meeting_waits_for_every_lookup_it_started_during() {
+        let (d, gog) = slow_calendar().await;
+        write_events(&d, &gog, &[(-120.0, -60.0)]);
+        let refresh = hanging_refresh(&d).await;
+        let second = d.calendar_running();
+        let m = start_meeting(&d, json!({})).await;
+        finish_and_settle(&d, &m).await;
+        release(&gog);
+        refresh.await.unwrap();
+        assert_eq!(stored_signal(&d, &m), None);
+        drop(second);
+        assert_eq!(stored_signal(&d, &m), Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_cut_notice_offers_recovery_only_when_the_audio_is_whole() {
+        let d = daemon();
+        keeping(&d, true).await;
+        let m = start_meeting(&d, json!({})).await;
+        d.drain.lock().total = Duration::ZERO;
+        let mut events = d.subscribe();
+        let mut offered = || {
+            while events.try_recv().is_ok() {}
+            assert!(d.drain_is_over(Duration::ZERO, Duration::ZERO));
+            let notice = events.try_recv().unwrap();
+            let text = notice["text"].as_str().unwrap();
+            assert!(text.contains("end of the transcript may be missing"));
+            text.contains("Transcribe again")
+        };
+        assert!(offered());
+        d.mark_incomplete(&m);
+        assert!(!offered());
+    }
+
+    #[tokio::test]
+    async fn stop_fixes_the_end_and_the_call_at_once() {
+        let call = |id: &str| {
+            let mut call = classed_call("teams");
+            call.call_identity = Some(id.into());
+            call
+        };
+        let d = daemon();
+        d.on_call_reading(call("one"));
+        start_meeting(&d, json!({})).await;
+        // No await from here on, so the recording task has not seen the stop.
+        d.inner.lock().recording.as_mut().unwrap().signal = false;
+        let lookup = Daemon::begin_lookup(&mut d.inner.lock()).unwrap();
+        d.record_stop().unwrap();
+        d.on_call_reading(call("two"));
+        std::thread::sleep(Duration::from_millis(20));
+        let mut g = d.inner.lock();
+        let ended = g.recording.as_ref().unwrap().ended.as_ref();
+        assert_eq!(ended.unwrap().call.call_identity.as_deref(), Some("one"));
+        g.recording.as_mut().unwrap().signal = false;
+        // An event that begins after Stop.
+        let now = now_ms();
+        d.settle_lookup(&mut g, lookup, &[(now, now + 3_600_000)]);
+        assert!(!g.recording.as_ref().unwrap().signal);
     }
 
     /// A failed lookup settles too: nothing stays pending.

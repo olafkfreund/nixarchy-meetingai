@@ -1251,6 +1251,7 @@ fn earliest_system(
     .reduce(f64::min)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn queue_chunks(
     pending: &mut Pending,
     waiting: &mut std::collections::VecDeque<BatchChunk>,
@@ -1259,6 +1260,7 @@ async fn queue_chunks(
     filter: &LineFilter,
     hints: &SttHints,
     tx: &mpsc::Sender<LiveEvent>,
+    finished: &Arc<AtomicU64>,
 ) {
     while pending.len() < MAX_IN_FLIGHT
         && let Some((channel, start, end, samples)) = waiting.pop_front()
@@ -1269,6 +1271,7 @@ async fn queue_chunks(
         let config = config.clone();
         let prompt = filter.prompt(channel, &hints.glossary);
         let hotwords = hints.hotwords.clone();
+        let finished = finished.clone();
         pending.push_back(Box::pin(async move {
             let first = transcribe_chunk(&config, &samples, &prompt, hotwords.as_deref()).await;
             let result = match first {
@@ -1276,6 +1279,8 @@ async fn queue_chunks(
                 Err(_) => transcribe_chunk(&config, &samples, &prompt, hotwords.as_deref()).await,
                 Ok(_) => first,
             };
+            // Here, not when it is handed on: an answer can wait behind an earlier slow one.
+            finished.fetch_add(1, Ordering::Relaxed);
             (channel, start, end, result)
         }));
     }
@@ -1301,9 +1306,7 @@ async fn handle_chunk_result(
     filter: &mut LineFilter,
     tx: &mpsc::Sender<LiveEvent>,
     error: &mut Option<String>,
-    finished: &AtomicU64,
 ) -> bool {
-    finished.fetch_add(1, Ordering::Relaxed);
     if channel == 1 {
         system_requests.pop_front();
     }
@@ -1366,10 +1369,10 @@ async fn batch_task(
             biased;
             result = pending.next(), if !pending.is_empty() => {
                 if let Some(done) = result {
-                    if !handle_chunk_result(done, &mut system_requests, &mut failing_since, &mut filter, &tx, &mut error, &finished).await {
+                    if !handle_chunk_result(done, &mut system_requests, &mut failing_since, &mut filter, &tx, &mut error).await {
                         break;
                     }
-                    queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx).await;
+                    queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx, &finished).await;
                     let earliest = earliest_system(&system_requests, &waiting, &chunks);
                     emit_lines(&tx, filter.tick(chunks.now(), earliest, open_only_system_end(&system_requests, &waiting, &chunks))).await;
                 }
@@ -1379,7 +1382,7 @@ async fn batch_task(
                 let pcm: Vec<i16> = block.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
                 waiting.extend(chunks.push(&pcm));
                 for channel in (0u8..).zip(chunks.take_opened()).filter_map(|(c, opened)| opened.then_some(c)) { let _ = tx.send(LiveEvent::SpeechStarted { channel }).await; }
-                queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx).await;
+                queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx, &finished).await;
                 let earliest = earliest_system(&system_requests, &waiting, &chunks);
                 emit_lines(&tx, filter.tick(chunks.now(), earliest, open_only_system_end(&system_requests, &waiting, &chunks))).await;
             } }
@@ -1395,6 +1398,7 @@ async fn batch_task(
             &filter,
             &hints,
             &tx,
+            &finished,
         )
         .await;
         while let Some(done) = pending.next().await {
@@ -1405,7 +1409,6 @@ async fn batch_task(
                 &mut filter,
                 &tx,
                 &mut error,
-                &finished,
             )
             .await
             {
@@ -1419,6 +1422,7 @@ async fn batch_task(
                 &filter,
                 &hints,
                 &tx,
+                &finished,
             )
             .await;
             let earliest = earliest_system(&system_requests, &waiting, &chunks);

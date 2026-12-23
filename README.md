@@ -195,7 +195,7 @@ A slow speech engine may still have speech to write down when you stop. It
 goes on for up to 2 minutes while text keeps arriving, and gives up after 30
 seconds without any. If another recording is waiting to start, it gets 15
 seconds; if the app is closing, 60. A notice says when it was cut short, and
-**Transcribe again** can then recover the rest if the audio was kept.
+**Transcribe again** may then recover the rest if the audio was kept.
 
 When you stop:
 
