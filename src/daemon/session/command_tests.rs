@@ -4303,7 +4303,7 @@ async fn agents_cannot_export_meetings() {
 #[tokio::test]
 async fn export_now_does_not_wait_for_the_notes_and_needs_an_absolute_folder() {
     let d = daemon();
-    let busy = d.notes.lock().await;
+    let job = d.register_notes(&mut d.inner.lock(), "x", NotesJobKind::Finalize);
     let result = d
         .handle("meetings.export", json!({"meeting": "x"}), None)
         .await;
@@ -4311,7 +4311,7 @@ async fn export_now_does_not_wait_for_the_notes_and_needs_an_absolute_folder() {
         result.unwrap_err(),
         "The notes are being written; try again in a moment."
     );
-    drop(busy);
+    drop(job);
     let result = d
         .handle("meetings.export", json!({"meeting": "x"}), None)
         .await;
@@ -4328,6 +4328,65 @@ async fn export_now_does_not_wait_for_the_notes_and_needs_an_absolute_folder() {
     assert_eq!(
         d.export_meeting("x").await.unwrap_err(),
         "Choose an absolute folder."
+    );
+}
+
+fn ended_meeting(d: &Arc<Daemon>) -> String {
+    let when = "2026-01-01 10:00:00";
+    ask_meeting(d, "Orbit sync", when, "orbit notes", &["orbit line"], None)
+}
+
+/// #212: notes for any other meeting refused the export.
+#[tokio::test]
+async fn export_works_while_notes_for_another_meeting_are_written() {
+    let d = daemon();
+    let m = ended_meeting(&d);
+    let root = d.db_path.parent().unwrap().join("exports");
+    d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
+    // Stands for another meeting's model call.
+    let _busy = d.notes.lock().await;
+    let done = d
+        .handle("meetings.export", json!({"meeting": m}), None)
+        .await
+        .unwrap();
+    assert!(PathBuf::from(done["path"].as_str().unwrap()).is_dir());
+}
+
+/// #212: a stopping meeting and one with a waiting rolling job were exported.
+#[tokio::test]
+async fn export_is_refused_while_its_own_notes_are_unfinished() {
+    let d = daemon();
+    let m = ended_meeting(&d);
+    let root = d.db_path.parent().unwrap().join("exports");
+    d.inner.lock().settings.export_folder = root.to_string_lossy().into_owned();
+    let export = || async {
+        d.handle("meetings.export", json!({"meeting": m}), None)
+            .await
+            .map(|_| ())
+    };
+    let mut got = Vec::new();
+    d.inner.lock().finishing_meeting = Some(m.clone());
+    got.push(("stopping", export().await));
+    d.inner.lock().finishing_meeting = None;
+    for (name, kind) in [
+        ("rolling", NotesJobKind::Rolling),
+        ("finalize", NotesJobKind::Finalize),
+        ("regenerate", NotesJobKind::Regenerate),
+    ] {
+        let job = d.register_notes(&mut d.inner.lock(), &m, kind);
+        assert!(job.is_some(), "{name}");
+        got.push((name, export().await));
+        drop(job);
+    }
+    let busy = || Err("The notes are being written; try again in a moment.".to_owned());
+    assert_eq!(
+        got,
+        [
+            ("stopping", busy()),
+            ("rolling", busy()),
+            ("finalize", busy()),
+            ("regenerate", Ok(())),
+        ]
     );
 }
 
@@ -6828,6 +6887,43 @@ async fn sweep_deletes_all_audio_only_on_a_certain_off() {
     assert!(!d.audio.as_ref().unwrap().has(&m));
 }
 
+/// #212: the hourly clean-up deleted audio while it was being transcribed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn sweep_leaves_expired_audio_until_it_is_transcribed_again() {
+    let d = daemon();
+    let (m, _) = retake_meeting(&d).await;
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch(
+            "INSERT OR REPLACE INTO app_settings(key,value)
+               VALUES('keep_audio','true'),('audio_keep_hours','1');
+             UPDATE meetings SET ended_at=datetime('now','-2 days');",
+        )
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::clone(&gate);
+    *d.recognise_hook.lock() = Some(Arc::new(move |_, _| {
+        let held = Arc::clone(&held);
+        Box::pin(async move {
+            held.acquire().await.unwrap().forget();
+            Ok("words".to_owned())
+        })
+    }));
+    let mut events = d.subscribe();
+    d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+        .await
+        .unwrap();
+    d.sweep_audio();
+    assert!(d.audio.as_ref().unwrap().has(&m), "still in use");
+    gate.add_permits(100);
+    let (_, done, _) = retranscribed(&mut events).await;
+    assert!(done.get("error").is_none(), "{done}");
+    d.sweep_audio();
+    assert!(!d.audio.as_ref().unwrap().has(&m), "its keep time is over");
+}
+
 /// Interleaved stereo of `seconds`, silent except each (channel, from, to, level) span.
 fn stereo(seconds: f64, spans: &[(usize, f64, f64, f32)]) -> Vec<f32> {
     let rate = f64::from(crate::audio::SAMPLE_RATE);
@@ -8051,7 +8147,13 @@ async fn a_notes_failure_keeps_the_new_lines_and_says_so() {
 #[tokio::test(flavor = "multi_thread")]
 async fn while_it_runs_resume_delete_audio_delete_and_a_second_run_are_refused() {
     let d = daemon();
-    let (m, _) = retake_meeting(&d).await;
+    let (m, line) = retake_meeting(&d).await;
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let cutoff = meetings::begin_recap(c, &m).unwrap();
+        meetings::finish_recap(c, &m, Ok(("old notes", &cutoff))).unwrap();
+    }
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let held = Arc::clone(&gate);
     *d.recognise_hook.lock() = Some(Arc::new(move |_, _| {
@@ -8077,6 +8179,26 @@ async fn while_it_runs_resume_delete_audio_delete_and_a_second_run_are_refused()
         let err = d.handle(cmd, args, None).await.unwrap_err();
         assert_eq!(err, RETRANSCRIBING, "{cmd}");
     }
+    // #212: these were accepted, and lost when the new transcript and notes arrived.
+    let mut got = Vec::new();
+    for (cmd, args) in [
+        ("transcript.edit", json!({"id": line, "text": "lost"})),
+        ("notes.edit", json!({"meeting": m, "text": "lost"})),
+        ("notes.restore", json!({"meeting": m, "to": "generated"})),
+    ] {
+        got.push((cmd, d.handle(cmd, args, None).await.err()));
+    }
+    let refused = || Some(RETRANSCRIBING.to_owned());
+    assert_eq!(
+        got,
+        [
+            ("transcript.edit", refused()),
+            ("notes.edit", refused()),
+            ("notes.restore", refused()),
+        ]
+    );
+    let lines = meetings::lines(d.inner.lock().db.connection(), &m).unwrap();
+    assert!(lines.iter().any(|l| l.id == line && l.text == "old late"));
     assert_eq!(
         d.inner.lock().resume_meeting.as_deref(),
         Some(m.as_str()),
@@ -8090,6 +8212,34 @@ async fn while_it_runs_resume_delete_audio_delete_and_a_second_run_are_refused()
     d.handle("audio.delete", json!({"meeting": m}), None)
         .await
         .unwrap();
+}
+
+/// #212: once the new lines are stored, a correction is no longer lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_line_can_be_corrected_while_only_the_notes_are_written() {
+    let (d, m, stub) = retranscribe_held().await;
+    let mut events = d.subscribe();
+    d.handle("meetings.retranscribe", json!({"meeting": m}), None)
+        .await
+        .unwrap();
+    until("the notes request", || stub.seen("remote voice") > 0).await;
+    let stored = || meetings::lines(d.inner.lock().db.connection(), &m).unwrap();
+    let line = stored()[0].id.clone();
+    d.handle(
+        "transcript.edit",
+        json!({"id": line, "text": "corrected"}),
+        None,
+    )
+    .await
+    .unwrap();
+    stub.notes.store(true, Ordering::Relaxed);
+    let (_, done, _) = retranscribed(&mut events).await;
+    assert!(done.get("error").is_none(), "{done}");
+    assert!(
+        stored()
+            .iter()
+            .any(|l| l.id == line && l.text == "corrected")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8944,19 +9094,53 @@ async fn delete_waits_for_notes_and_resets_the_session() {
         .as_str()
         .unwrap()
         .to_owned();
+    let m = ended_meeting(&d);
     call("session.new", json!({"candidate": id})).await.unwrap();
+    candidates::link_meeting(d.inner.lock().db.connection(), &id, &m).unwrap();
     d.inner
         .lock()
         .sources
         .push(Attachment::text("s".into(), "s".into(), "cv text".into()));
-    let busy = d.notes.lock().await;
+    let job = d.register_notes(&mut d.inner.lock(), &m, NotesJobKind::Finalize);
     let err = call("candidates.delete", json!({"id": id}))
         .await
         .unwrap_err();
-    assert!(err.contains("still being written"), "{err}");
-    drop(busy);
+    assert_eq!(
+        err,
+        "The meeting's notes are still processing. Try again shortly."
+    );
+    {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        assert!(candidates::get(c, &id).unwrap().is_some());
+        assert_eq!(meetings::lines(c, &m).unwrap().len(), 1);
+    }
+    drop(job);
     call("candidates.delete", json!({"id": id})).await.unwrap();
     assert!(d.inner.lock().sources.is_empty());
+}
+
+/// #212: notes for any other meeting refused the delete.
+#[tokio::test]
+async fn a_candidate_is_deleted_while_notes_for_another_meeting_are_written() {
+    let d = daemon();
+    let m = ended_meeting(&d);
+    let id = {
+        let g = d.inner.lock();
+        let c = g.db.connection();
+        let id = candidates::create(c, "Avery Example").unwrap().id;
+        candidates::link_meeting(c, &id, &m).unwrap();
+        id
+    };
+    // Stands for another meeting's model call.
+    let _busy = d.notes.lock().await;
+    d.handle("candidates.delete", json!({"id": id}), None)
+        .await
+        .unwrap();
+    let g = d.inner.lock();
+    let c = g.db.connection();
+    assert!(candidates::get(c, &id).unwrap().is_none());
+    assert!(meetings::lines(c, &m).unwrap().is_empty());
 }
 
 #[tokio::test]

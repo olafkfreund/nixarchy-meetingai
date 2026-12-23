@@ -248,12 +248,7 @@ impl Daemon {
         if let Some(m) = &candidate.meeting_id {
             Self::check_meeting_delete(g, m)?;
         }
-        // Let in-flight notes and exports finish before deleting the interview.
-        let Ok(_serial) = self.notes.try_lock() else {
-            return Err(
-                "Notes are still being written for this interview. Try again shortly.".into(),
-            );
-        };
+        // The check above refuses for the interview's own notes jobs; an export must finish first.
         let Ok(_exporting) = self.exporting.try_lock() else {
             return Err("A meeting is being exported. Try again shortly.".into());
         };
