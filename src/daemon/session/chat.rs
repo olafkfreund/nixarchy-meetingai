@@ -141,7 +141,8 @@ impl Daemon {
             imported.push(item);
         }
         // A screenshot (waiting, or asked for now) is something to send on its own.
-        let image_only = imported.is_empty()
+        let image_only = question.is_empty()
+            && imported.is_empty()
             && !agent
             && (args.screenshot || self.inner.lock().pending_capture.is_some());
         if question.is_empty() && imported.is_empty() && !image_only {
@@ -155,19 +156,17 @@ impl Daemon {
                 "Use the attached references.".into()
             };
         }
+        for item in &mut imported {
+            item.bytes = Vec::new(); // only candidate_attach needs them
+        }
         // The screenshot is taken before the lock: grim/slurp can wait on the user.
         let (want_capture, delay, pause_gen) = {
-            let mut g = self.inner.lock();
+            let g = self.inner.lock();
             if dropped() {
                 return cancelled();
             }
             if args.screenshot && Self::paused(&g) {
                 return Err("Recording is paused".into());
-            }
-            self.sync_profile(&mut g);
-            for mut item in imported {
-                item.bytes = Vec::new(); // only candidate_attach needs them
-                context::add(&mut g.sources, item)?;
             }
             let s = &g.settings;
             let fresh = !agent && (args.screenshot || s.use_image_on_send) && !Self::paused(&g);
@@ -197,64 +196,36 @@ impl Daemon {
             }
             match grabbed {
                 // A pause or resume during the capture drops it.
-                Ok(image) => own = (self.inner.lock().pause_gen == pause_gen).then_some(image),
+                Ok(image) => {
+                    own = (self.inner.lock().pause_gen == pause_gen).then_some(image);
+                    if own.is_none() && image_only {
+                        return Err(
+                            "Recording was paused or resumed, so the screenshot was dropped."
+                                .into(),
+                        );
+                    }
+                }
+                Err(error) if image_only => return Err(error),
                 // A failed capture must not hold up the question.
                 Err(error) => self.error(error),
             }
         }
-        let image = {
-            let mut g = self.inner.lock();
-            if dropped() {
-                return cancelled();
-            }
-            let image = if agent {
-                None
-            } else {
-                own.or_else(|| g.pending_capture.take())
-            };
-            if image.is_some() {
-                self.emit_state(&g);
-            }
-            if let Some(image) = &image
-                && let Some(meeting) = g
-                    .meeting_id
-                    .as_deref()
-                    .or(g.finishing_meeting.as_deref())
-                    .or(g.resume_meeting.as_deref())
-            {
-                use base64::Engine;
-                match base64::engine::general_purpose::STANDARD.decode(&image.base64) {
-                    Ok(bytes) => {
-                        let taken_at = g.recording.as_ref().map_or(0.0, |recording| {
-                            g.meeting_offset + recording.active().as_secs_f64()
-                        });
-                        if let Err(error) = screenshots::add(
-                            g.db.connection(),
-                            meeting,
-                            taken_at,
-                            &question,
-                            image.mime,
-                            &bytes,
-                        ) {
-                            tracing::warn!(%error, "could not store meeting screenshot");
-                        }
-                    }
-                    Err(error) => tracing::warn!(%error, "could not decode meeting screenshot"),
-                }
-            }
-            image
-        };
         // Ask refreshes a folder whose last scan is over a minute old; this answer uses
         // what is indexed now and never waits for the scan.
         self.refresh_selected_project(false);
-        let project = self.project_block(&question, args.no_context, recipe_meeting.is_some());
+        let project = self.project_block(
+            &question,
+            args.no_context,
+            recipe_meeting.is_some(),
+            &imported,
+        );
         let extra = match (project, args.context) {
             (Some(p), Some(e)) => Some(format!("{}\n\n{e}", p.trim_start())),
             (p, e) => p.map(|p| p.trim_start().to_owned()).or(e),
         };
         match self.begin_send(
             question,
-            image,
+            own,
             false,
             args.no_context,
             args.line,
@@ -265,6 +236,8 @@ impl Daemon {
             args.bound_resumed,
             extra,
             recipe_meeting,
+            imported,
+            image_only,
         )? {
             Some(turn) => Ok(json!({"turn": turn})),
             None => cancelled(),
@@ -304,6 +277,8 @@ impl Daemon {
         resumed: bool,
         extra: Option<String>,
         recipe: Option<(String, String)>,
+        files: Vec<Attachment>,
+        image_only: bool,
     ) -> Result<Option<u64>, String> {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
@@ -359,19 +334,50 @@ impl Daemon {
             })
             .transpose()?;
         let local = self.local_now(g);
-        let chain = self.chain(&g.settings, automatic, local);
+        let mut chain = self.chain(&g.settings, automatic, local);
         if chain.is_empty() {
             return Err(no_model(local));
         }
+        // Only the owner's own question takes the waiting screenshot or carries a new picture.
+        let owner = !agent && !automatic;
+        let shot = owner && (image.is_some() || g.pending_capture.is_some());
+        if image_only && !shot {
+            return Err("The screenshot is gone, so the question was not sent.".into());
+        }
+        let new_picture = shot || (owner && files.iter().any(|f| f.image.is_some()));
+        let mut sources = g.sources.clone();
+        for item in files {
+            context::add(&mut sources, item)?;
+        }
+        // Pictures from earlier questions never refuse: they are left out instead.
+        let mut leave_pictures = false;
+        if !agent && (new_picture || sources.iter().any(|s| s.image.is_some())) {
+            let chosen = if automatic {
+                &g.settings.live_provider
+            } else {
+                &g.settings.chat_provider
+            };
+            match picture_chain(chain.clone(), chosen) {
+                Some(readers) => chain = readers,
+                None if new_picture => {
+                    let name = chain[0].custom.as_ref().map_or_else(
+                        || {
+                            chain[0]
+                                .chat_definition()
+                                .map_or(chain[0].id.as_str(), |p| p.name)
+                        },
+                        |c| c.name.as_str(),
+                    );
+                    return Err(format!(
+                        "{name} cannot read images. Choose another provider, or ask without a picture: remove the waiting screenshot or turn off \"use image on send\"."
+                    ));
+                }
+                None => leave_pictures = true,
+            }
+        }
         let config = chain[0].clone();
-        if !agent
-            && g.sources.iter().any(|s| s.image.is_some())
-            && !config.chat_definition().is_some_and(|p| p.supports_images)
-        {
-            return Err(
-                "Choose an image-capable model such as Claude, or remove the image attachments."
-                    .into(),
-            );
+        if !automatic {
+            self.sync_profile(g);
         }
         self.interrupt(g);
         g.turn_from_agent = agent;
@@ -386,6 +392,41 @@ impl Daemon {
             .chat
             .begin(Some(&g.db), &question)
             .map_err(|e| e.message())?;
+        g.sources = sources;
+        let image = if owner {
+            image.or_else(|| g.pending_capture.take())
+        } else {
+            None
+        };
+        if let Some(image) = &image {
+            self.emit_state(g);
+            if let Some(meeting) = g
+                .meeting_id
+                .as_deref()
+                .or(g.finishing_meeting.as_deref())
+                .or(g.resume_meeting.as_deref())
+            {
+                use base64::Engine;
+                match base64::engine::general_purpose::STANDARD.decode(&image.base64) {
+                    Ok(bytes) => {
+                        let taken_at = g.recording.as_ref().map_or(0.0, |recording| {
+                            g.meeting_offset + recording.active().as_secs_f64()
+                        });
+                        if let Err(error) = screenshots::add(
+                            g.db.connection(),
+                            meeting,
+                            taken_at,
+                            &question,
+                            image.mime,
+                            &bytes,
+                        ) {
+                            tracing::warn!(%error, "could not store meeting screenshot");
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "could not decode meeting screenshot"),
+                }
+            }
+        }
         if quoted.is_some()
             && let Some(last) = history.last_mut()
         {
@@ -428,7 +469,7 @@ impl Daemon {
         g.suggestions.clear();
         g.conversation.push(Message::user(question));
         let mut images: Vec<String> = image.map(|i| vec![i.base64]).unwrap_or_default();
-        if !agent {
+        if !agent && !leave_pictures {
             images.extend(g.sources.iter().filter_map(|s| s.image.clone()));
         }
         let (cite, notes, transcript) = if no_context && quoted.is_none() {
@@ -452,7 +493,19 @@ impl Daemon {
             .count();
         g.cite = cite;
         g.answer_sources.clear();
-        let mut system = self.system_prompt(
+        let text_sources: Vec<Attachment>;
+        let prompt_sources = if leave_pictures {
+            text_sources = g
+                .sources
+                .iter()
+                .filter(|s| s.image.is_none())
+                .cloned()
+                .collect();
+            &text_sources
+        } else {
+            &g.sources
+        };
+        let mut system = self.system_prompt_with_sources(
             g,
             no_context,
             automatic,
@@ -460,6 +513,7 @@ impl Daemon {
             &transcript,
             cite_max + cite_notes > 0,
             app_request,
+            prompt_sources,
         );
         if let Some(extra) = extra {
             system = format!("{system}\n\n{extra}");
@@ -670,13 +724,14 @@ impl Daemon {
                 g.cite.clear();
                 g.answer_sources.clear();
                 g.draft_answer = None;
+                let partial = !g.chat.answer().trim().is_empty();
                 let text = g.chat.fail(Some(&g.db), &message);
                 if !text.is_empty() {
                     g.conversation.push(Message::assistant(text));
                 }
                 self.emit(
                     "answer.error",
-                    json!({"turn": turn, "message": if message == guard::WITHHELD { message } else { format!("Couldn't get an answer: {message}") }}),
+                    json!({"turn": turn, "message": if message == guard::WITHHELD { message } else if partial { format!("The answer is incomplete: {message}") } else { format!("Couldn't get an answer: {message}") }}),
                 );
             }
         }
@@ -916,7 +971,7 @@ impl Daemon {
         };
         if let Some(question) = question
             && let Err(error) = {
-                let project = self.project_block(&question, false, false);
+                let project = self.project_block(&question, false, false, &[]);
                 self.begin_send(
                     question,
                     None,
@@ -930,10 +985,26 @@ impl Daemon {
                     false,
                     project.map(|p| p.trim_start().to_owned()),
                     None,
+                    Vec::new(),
+                    false,
                 )
             }
         {
             self.error(error);
         }
     }
+}
+
+/// The chain for a question with a picture: only providers that read images. `None` when the
+/// chosen provider is first and cannot, or none can: the user's choice is never replaced.
+pub(super) fn picture_chain(
+    mut chain: Vec<ProviderConfig>,
+    chosen: &str,
+) -> Option<Vec<ProviderConfig>> {
+    let reads = |c: &ProviderConfig| c.chat_definition().is_some_and(|p| p.supports_images);
+    if chain.first().is_some_and(|c| c.id == chosen && !reads(c)) {
+        return None;
+    }
+    chain.retain(reads);
+    (!chain.is_empty()).then_some(chain)
 }

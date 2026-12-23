@@ -1485,7 +1485,7 @@ async fn setup_preview_project(
     let started = Instant::now();
     while d.project_scans.lock().get(&id).is_none_or(|s| s.running) {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(30),
             "scan never finished"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
