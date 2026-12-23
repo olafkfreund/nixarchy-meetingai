@@ -360,6 +360,12 @@ Item {
         }).join("");
     }
 
+    // Markdown and HTML images are loaded from the network as soon as they are drawn (#197). An invisible U+200B after
+    // "!" and "<" breaks both, in code as well, where a rule that skips code could be fooled. <https://...> is a link and stays.
+    function safeMarkdown(text) {
+        return String(text).replace(/!(?=\[)/g, "!\u200b").replace(/<(?=[a-z\/!?])(?!https?:\/\/)/gi, "<\u200b");
+    }
+
     function archiveNow() {
         if (root.now.body !== "") root.addRow("answer", "", root.now.body, false, root.now.turn, undefined, undefined, { sources: root.now.sources, citeMax: root.now.citeMax, citeNotes: root.now.citeNotes, changedAfter: root.now.changedAfter === true });
     }

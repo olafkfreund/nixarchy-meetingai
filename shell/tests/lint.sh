@@ -10,3 +10,25 @@ qs=${QUICKSHELL_QML:-/nix/store/cdgy4lw5j55scph4r8vqfgix46lisfbr-quickshell-0.3.
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 mkdir "$w/qs"; ln -s "$tree/Commons" "$w/qs/Commons"; ln -s "$tree/Ui" "$w/qs/Ui"
 "${QMLLINT:-$qt/bin/qmllint}" -I "$w" -I "$qs" -I "$qt/lib/qt-6/qml" "$here"/*.qml
+# #197: a view that draws Markdown takes its text through safeMarkdown, so model text cannot load images.
+python3 - "$here" <<'PY'
+import glob, sys
+bad = []
+for path in sorted(glob.glob(sys.argv[1] + "/*.qml")):
+    text = open(path).read()
+    at = text.find("Text.MarkdownText")
+    while at >= 0:
+        start, depth = at, 0
+        while depth >= 0:   # back to the brace that opens this element
+            start -= 1
+            depth += {"}": 1, "{": -1}.get(text[start], 0)
+        end, depth = start + 1, 1
+        while depth:
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            end += 1
+        if "safeMarkdown(" not in text[start:end]:
+            bad.append(f"{path.rsplit('/', 1)[-1]}:{text.count(chr(10), 0, at) + 1}")
+        at = text.find("Text.MarkdownText", at + 1)
+if bad:
+    sys.exit(f"FAIL (lint): Markdown without safeMarkdown: {', '.join(bad)}")
+PY

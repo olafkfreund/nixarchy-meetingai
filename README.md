@@ -367,7 +367,11 @@ only as long as you need it, and make hiring decisions yourself.
   Several providers from one preset are allowed (for example two keys).
 - **Fallback:** if the chosen provider fails, typed questions try Claude,
   Antigravity, OpenCode, Codex, Ollama Cloud, then Ollama. Live answers skip
-  the slower Antigravity and Codex.
+  the slower Antigravity and Codex. Notes fall back too. A local Ollama model
+  gets up to 5 minutes to load before the next provider is tried.
+- **Proxies and redirects:** a server at `localhost` or a loopback address is
+  always contacted directly, also when `HTTP_PROXY` is set. Redirects are not
+  followed: if a server moved, enter its final address.
 - The subscription CLIs run without tools, MCP servers or saved sessions; the
   daemon only asks them for text. Keys live in the encrypted local vault and
   never cross the daemon's socket.
@@ -424,8 +428,10 @@ The measurements that led to its removal are in
 ### Fully offline
 
 With Parakeet, transcription is local. Choose Ollama for answers and notes and
-nothing leaves the machine. Large local models can take a while to load the
-first time; the answer card shows "Loading model…" meanwhile.
+nothing leaves the machine while it works; if it fails, the next provider you
+have set up is tried. **Local-only** on a candidate prevents that. Large local
+models can take a while to load the first time; the answer card shows
+"Loading model…" meanwhile.
 
 ## Configuration
 
@@ -492,9 +498,10 @@ removes it. The row shows how many files are indexed.
   1 MB, PDFs up to 10 MB), at most 5,000 files and 50 MB of text.
 - Never indexed: likely secrets (`.env*`, `*.pem`, `*.key`, `*.p12`,
   `*.pfx`, `*.kdbx`, `id_rsa*`, `id_ed25519*`, `.netrc`, `.npmrc`,
-  `.pypirc`, names with `credential` or `secret`, anything under `.ssh`,
-  `.gnupg` or `.aws`), what `.gitignore` and `.ignore` exclude, hidden
-  files, binary files, and `.git`, `target`, `node_modules`, `dist`,
+  `.pypirc`, files and folders with `credential` or `secret` in the name,
+  anything under `.ssh`, `.gnupg` or `.aws`), what `.gitignore` and `.ignore`
+  exclude (in a repository, also those above the project folder, up to the
+  repository root), hidden files, binary files, and `.git`, `target`, `node_modules`, `dist`,
   `build`, `.venv` and `__pycache__`.
 - In every mode, the best-matching excerpts are added to live answers,
   Ask, recipes and the notes, and the answer cites files as `[path]`.

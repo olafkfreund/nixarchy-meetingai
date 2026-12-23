@@ -167,6 +167,8 @@ Revert the merge. There is no schema change. Files left out of a project index c
 - Step 1: the unit tests at `engine.rs:848` and `session.rs:15110` use a small `client_for(config)` helper, as the app's callers do.
 - Step 2: `client_for` also picks the longer limit, so chat, notes, asking and question generation share one choice.
 - Steps 2, 3, 4 and 7 are one commit: their tests share `session.rs`. The test stub there now sends `Connection: close`; without it a follow-up sent right after an answer could reuse the closed connection.
+- Step 5: the harness puts the text into the real views itself, so `fake-daemon.py` needs no new mode. In `Transcript.qml` the folded text is cleaned too: on Show it is drawn as Markdown for a moment and loaded images. On the old code the first screen froze while its images failed to load, so the Library views were checked on their own there.
+- Step 8: the proxy text is under the providers, not at line 884, which is generated from the Nix module.
 
 ## Evidence
 
@@ -178,14 +180,19 @@ Revert the merge. There is no schema change. Files left out of a project index c
 - 3: `cargo test --lib no_context_ follow_ups` → 8 passed, 12 times in a row
 - 4 red: `cargo test --lib dictation` → 2 failed: with local-only on, the audio was sent on to a remote engine
 - 4: `cargo test --lib dictation` → 3 passed
+- 5 red: `harness-images.qml on the old shell code` → the stub was asked for /now, /recap, /ask and /notes images (inline, titled, reference, behind backticks), and the first screen froze
+- 5: `bash shell/tests/smoke.sh` → exit 0, "images: five views load nothing and keep their links", and the control image was requested; screenshots show no stray character
+- 5: `bash shell/tests/lint.sh` → exit 0; with the old ItemsPanel, NowCard and Transcript it fails and names them
 - 6 red: `cargo test --lib core::project` → 3 failed: secret folders and files that the repository ignores were indexed
 - 6: `cargo test --lib core::project` → all passed
 - 7 red: `cargo test --lib on_off_settings` → 1 failed: `on` was accepted
 - 7: `cargo test --lib on_off_settings` → 1 passed; with steps 1 to 4 and 6, the whole library suite (981), the integration tests and clippy pass
+- 8: README.md
 - O1: `cargo test --lib no_context_` → 3 passed
 - O2: `cargo test --lib dictation` → 3 passed
 - O3: `cargo test --lib slow_local_model` → 2 passed
 - O4: `cargo test --lib prox redirect` → 8 passed
+- O5: `bash shell/tests/smoke.sh` → exit 0, "images: five views load nothing and keep their links"
 - O6: `cargo test --lib secret_folders` → 1 passed
 - O7: `cargo test --lib repository` → 2 passed
 - O8: `cargo test --lib on_off_settings` → 1 passed

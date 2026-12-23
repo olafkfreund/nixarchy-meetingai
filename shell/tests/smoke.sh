@@ -205,6 +205,54 @@ if cmds.count("transcript.get") < 3:
 print("grounded: citations, search/jump, rename, stale state and geometry ok")
 PY
 
+# #197: images in model text are never loaded. The stub logs every path it is asked for.
+ln -sf "$here/tests/harness-images.qml" "$work/cfg/shell.qml"
+export XDG_RUNTIME_DIR="$work/run-images"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+python3 - "$work/images.port" "$work/images.log" <<'PY' &
+import http.server, os, sys
+class Stub(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(sys.argv[2], "a") as log:
+            log.write(self.path + "\n")
+        self.send_error(404)
+    def log_message(self, *a):
+        pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+open(sys.argv[2], "w").close()
+with open(sys.argv[1] + ".new", "w") as f:
+    f.write(str(server.server_port))
+os.rename(sys.argv[1] + ".new", sys.argv[1])
+server.serve_forever()
+PY
+stub=$!
+python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/images-daemon.log" --team --library &
+fake=$!
+for _ in $(seq 50); do [ -s "$work/images.port" ] && break; sleep 0.1; done
+sleep 0.5
+MEETINGAI_IMAGES="http://127.0.0.1:$(cat "$work/images.port")" MEETINGAI_IMAGES_SHOT="${IMAGES_SHOT:-$work/images}" \
+    timeout 30 quickshell -p "$work/cfg" > "$work/images.out" 2> "$work/images.err" || true
+kill "$fake" "$stub" 2>/dev/null || true
+python3 - "$work/images.out" "$work/images.log" <<'PY'
+import json, sys
+line = next((l for l in open(sys.argv[1], errors="replace") if "IMAGES {" in l), None)
+if line is None:
+    sys.exit("FAIL (images): no harness dump")
+d = json.loads(line[line.index("IMAGES ") + 7:])
+for view in ("now", "row", "recap", "notes", "ask"):
+    if not d.get(view, {}).get("shown"):
+        sys.exit(f"FAIL (images): the {view} text was not on screen: {d}")
+    want = {f"https://example.com/{view}", f"https://example.com/auto-{view}"}
+    if not want <= set(d[view]["links"]):
+        sys.exit(f"FAIL (images): links in {view}: {d[view]['links']}")
+paths = sorted(set(open(sys.argv[2]).read().split()))
+if "/control" not in paths:
+    sys.exit(f"FAIL (images): the unprotected control did not load, so this proves nothing: {paths}")
+if paths != ["/control"]:
+    sys.exit(f"FAIL (images): model text loaded {paths}")
+print("images: five views load nothing and keep their links")
+PY
+
 # Library: selection, notes column states, late-reply guard, row menu, metadata, capHeadings and "no results".
 ln -sf "$here/tests/harness-library.qml" "$work/cfg/shell.qml"
 export XDG_RUNTIME_DIR="$work/run-library"

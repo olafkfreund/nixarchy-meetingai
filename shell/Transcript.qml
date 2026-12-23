@@ -310,7 +310,8 @@ Item {
                             maximumLineCount: row.expanded ? 100000 : 2
                             mayCut: !row.expanded   // folded to two lines; Show opens it
                             elide: row.expanded ? Text.ElideNone : Text.ElideRight
-                            text: row.expanded ? root.themedLinks(row.shown) : String(row.shown).replace(/\*+|__|`/g, "").replace(/^#+\s*/gm, "").replace(/^\s*[-*]\s+/gm, "\u2022 ").replace(/\s*\n+\s*/g, "  ")
+                            // safeMarkdown in both cases: on Show, the folded text is drawn as Markdown for a moment
+                            text: row.expanded ? root.themedLinks(root.daemon.safeMarkdown(row.shown)) : root.daemon.safeMarkdown(row.shown).replace(/\*+|__|`/g, "").replace(/^#+\s*/gm, "").replace(/^\s*[-*]\s+/gm, "\u2022 ").replace(/\s*\n+\s*/g, "  ")
                             color: Commons.Color.popups.text
                             linkColor: Commons.Color.accent
                             font.pixelSize: root.theme.bodySmall
