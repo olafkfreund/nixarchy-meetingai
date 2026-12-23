@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 212
 spec: spec/2026-12-23-212-waits-and-retries.md
 tiers:
