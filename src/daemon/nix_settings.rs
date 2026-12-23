@@ -61,7 +61,9 @@ pub(super) fn valid(key: &str, value: &str) -> bool {
             | "reduce_motion"
             | "echo_gate"
             | "mcp_allow_record"
-            | "mcp_allow_write" => {
+            | "mcp_allow_write"
+            | "export_meetings"
+            | "voice_commands" => {
                 matches!(value, "true" | "false")
             }
             "chat_provider" | "live_provider" => {

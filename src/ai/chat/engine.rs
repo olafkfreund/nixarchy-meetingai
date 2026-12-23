@@ -70,7 +70,12 @@ pub fn http_client(url: &str) -> reqwest::Client {
 
 /// The client for `config`'s own endpoint. Command-line providers have none and use no client.
 pub(crate) fn client_for(config: &ProviderConfig) -> reqwest::Client {
-    http_client(&config.endpoint().unwrap_or_default())
+    let url = config.endpoint().unwrap_or_default();
+    if crate::daemon::session::loopback_ollama(config) {
+        loading_http_client(&url)
+    } else {
+        http_client(&url)
+    }
 }
 
 /// Anthropic's native API takes `x-api-key`; everything else takes a bearer token.

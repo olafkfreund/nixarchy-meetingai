@@ -13,7 +13,7 @@ use crate::core::{
     domain::Message,
     settings::{MeetingMode, Settings},
 };
-use crate::daemon::session::RemoteTurn;
+use crate::daemon::session::{RemoteTurn, loopback_ollama};
 use crate::db::{
     Database,
     items::{self, ItemRecord, NewItem, Scope},
@@ -559,7 +559,10 @@ async fn ask(
     };
     let history = [Message::user(user)];
     let result = tokio::time::timeout(
-        Duration::from_secs(120),
+        chain_limit(
+            Duration::from_secs(120),
+            (provider.config, provider.fallbacks),
+        ),
         attempt_chain(
             (provider.config, provider.fallbacks),
             provider.authorize,
@@ -573,6 +576,18 @@ async fn ask(
         (provider.on_fallback)(&result);
     }
     Ok(result)
+}
+
+/// The overall limit for a buffered request: `base`, plus the time a cold local model may need, so
+/// that a fallback after it still has its normal time.
+pub(crate) fn chain_limit(
+    base: Duration,
+    (primary, fallbacks): (&ProviderConfig, &[ProviderConfig]),
+) -> Duration {
+    let loads = std::iter::once(primary)
+        .chain(fallbacks)
+        .any(loopback_ollama);
+    base + Duration::from_secs(if loads { 300 } else { 0 })
 }
 
 /// Try providers for an answer that is buffered in full before it is published.

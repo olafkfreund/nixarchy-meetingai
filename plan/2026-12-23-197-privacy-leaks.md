@@ -165,12 +165,30 @@ Revert the merge. There is no schema change. Files left out of a project index c
 ## Deviations
 
 - Step 1: the unit tests at `engine.rs:848` and `session.rs:15110` use a small `client_for(config)` helper, as the app's callers do.
+- Step 2: `client_for` also picks the longer limit, so chat, notes, asking and question generation share one choice.
+- Steps 2, 3, 4 and 7 are one commit: their tests share `session.rs`. The test stub there now sends `Connection: close`; without it a follow-up sent right after an answer could reuse the closed connection.
 
 ## Evidence
 
 - 1 red: `cargo test --lib prox redirect` → 6 failed: through the proxy variables, question generation, ask, the model list, OpenCode and speech did not reach the loopback server directly (0 of 2, 0 of 1, 0 of 1 and 0 of 3 requests), and a redirected question and speech request were sent on
 - 1: `cargo test --lib prox redirect` → 8 passed; the whole library suite (970), the integration tests and clippy pass
+- 2 red: `cargo test --lib slow_local_model` → 2 failed: the recap went to the second provider ("text left the machine") and the title was not written
+- 2: `cargo test --lib slow_local_model chain_limit` → 3 passed, after a real wait of 31 s
+- 3 red: `cargo test --lib no_context_` → 2 failed: "PRIVATE-ROLE was sent" in the follow-up request, "PRIVATE-NOTES was sent" with a quoted line
+- 3: `cargo test --lib no_context_ follow_ups` → 8 passed, 12 times in a row
+- 4 red: `cargo test --lib dictation` → 2 failed: with local-only on, the audio was sent on to a remote engine
+- 4: `cargo test --lib dictation` → 3 passed
+- 6 red: `cargo test --lib core::project` → 3 failed: secret folders and files that the repository ignores were indexed
+- 6: `cargo test --lib core::project` → all passed
+- 7 red: `cargo test --lib on_off_settings` → 1 failed: `on` was accepted
+- 7: `cargo test --lib on_off_settings` → 1 passed; with steps 1 to 4 and 6, the whole library suite (981), the integration tests and clippy pass
+- O1: `cargo test --lib no_context_` → 3 passed
+- O2: `cargo test --lib dictation` → 3 passed
+- O3: `cargo test --lib slow_local_model` → 2 passed
 - O4: `cargo test --lib prox redirect` → 8 passed
+- O6: `cargo test --lib secret_folders` → 1 passed
+- O7: `cargo test --lib repository` → 2 passed
+- O8: `cargo test --lib on_off_settings` → 1 passed
 
 ## Review triage
 

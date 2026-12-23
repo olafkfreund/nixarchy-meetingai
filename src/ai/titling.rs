@@ -100,9 +100,10 @@ pub(crate) async fn request_title(
 ) -> Option<Attempted> {
     let context = title_context();
     let messages = [crate::core::domain::Message::user(title_prompt(body))];
+    let providers = chain.split_first()?;
     let mut outcome = tokio::time::timeout(
-        Duration::from_secs(20),
-        recap::attempt_chain(chain.split_first()?, authorize, &messages, &context),
+        recap::chain_limit(Duration::from_secs(20), providers),
+        recap::attempt_chain(providers, authorize, &messages, &context),
     )
     .await
     .ok()?
