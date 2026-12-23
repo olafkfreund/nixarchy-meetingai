@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 197
 intent: intent/2026-12-23-197-privacy-leaks.md
 ---
