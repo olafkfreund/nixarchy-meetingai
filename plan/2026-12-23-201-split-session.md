@@ -138,3 +138,4 @@ Revert the merge commit. No data, settings or protocol change.
 - codex r1 F3 the text comparison could hide a misplaced method, a wider visibility, a lost cfg or a changed string => fixed (plan/2026-12-23-201-split-session.md)
 - codex r1 F4 O2 needs an exception for the module path in log lines => fixed (plan/2026-12-23-201-split-session.md)
 - codex r1 F5 `calls.rs` also took four methods of other areas => fixed (plan/2026-12-23-201-split-session.md)
+- codex-diff r1: 0 findings
