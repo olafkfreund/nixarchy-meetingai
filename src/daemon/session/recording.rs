@@ -208,6 +208,13 @@ impl Daemon {
             if let Some(notice) = speech_guard(&guard_speech)? {
                 self.emit("notice", json!({"text": notice}));
             }
+            // The lines in memory are only the last 500 (#203).
+            let next_speaker = match &g.resume_meeting {
+                Some(m) => {
+                    meetings::next_speaker(g.db.connection(), m).map_err(|e| e.to_string())?
+                }
+                None => 0,
+            };
             self.interrupt(g);
             // Play reconnects capture in the current conversation. Only New clears it.
             g.meeting_offset = g.last_elapsed.max(g.meeting_offset);
@@ -216,7 +223,9 @@ impl Daemon {
                 .iter()
                 .filter_map(|e| e.speaker)
                 .max()
-                .map_or(g.speaker_offset, |s| s + 1);
+                .map_or(0, |s| s + 1)
+                .max(next_speaker)
+                .max(g.speaker_offset);
             g.last_elapsed = g.meeting_offset;
             g.live_turns = LiveTurns::default();
             g.live_interim = Default::default();

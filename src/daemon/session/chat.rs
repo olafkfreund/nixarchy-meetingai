@@ -536,7 +536,7 @@ impl Daemon {
     }
 
     /// Stream one answer, moving down the chain past every provider that cannot even start. `quiet` holds the text back.
-    async fn run_chain(
+    pub(super) async fn run_chain(
         self: &Arc<Self>,
         chain: &[ProviderConfig],
         history: &[Message],
@@ -555,8 +555,10 @@ impl Daemon {
                     .map_err(engine::ChatError::Protocol)?;
                 if attempt > 0 {
                     let mut g = self.inner.lock();
-                    g.effective = (config.id.clone(), config.model.clone());
-                    g.loading = loopback_ollama(config);
+                    if g.turn == turn {
+                        g.effective = (config.id.clone(), config.model.clone());
+                        g.loading = loopback_ollama(config);
+                    }
                 }
                 let client = engine::client_for(config);
                 engine::stream_chat_bounded(&client, config, history, context, cancel, |delta| {
@@ -578,9 +580,13 @@ impl Daemon {
         .await
     }
 
-    fn on_delta(&self, turn: u64, delta: &str, checkpoint: bool) {
+    pub(super) fn on_delta(&self, turn: u64, delta: &str, checkpoint: bool) {
         let mut guard = self.inner.lock();
         let g = &mut *guard;
+        // An aborted task can already be waiting for the lock (#203).
+        if g.turn != turn || !g.chat.is_streaming() {
+            return;
+        }
         g.chat.append_delta(delta);
         if checkpoint {
             g.chat.checkpoint(Some(&g.db));
@@ -764,18 +770,13 @@ impl Daemon {
 
     pub(super) fn publish_follow_ups(&self, turn: u64, generated: &[String]) {
         for text in visible_follow_ups(generated) {
-            let current = {
-                let mut g = self.inner.lock();
-                if g.turn == turn {
-                    g.suggestions.push(text.clone());
-                    true
-                } else {
-                    false
-                }
-            };
-            if current {
-                self.emit("suggestion", json!({"text": text, "turn": turn}));
+            let mut g = self.inner.lock();
+            if g.turn != turn {
+                return;
             }
+            g.suggestions.push(text.clone());
+            // Still under the lock, so a reset cannot come in between (#203).
+            self.emit("suggestion", json!({"text": text, "turn": turn}));
         }
     }
 

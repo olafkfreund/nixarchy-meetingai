@@ -2,8 +2,21 @@
 
 use super::*;
 
+/// The snapshot of a reopened meeting among the chat's sources.
+fn is_snapshot(source: &Attachment) -> bool {
+    source.id.starts_with("restored-meeting:")
+}
+
 impl Daemon {
     // ----- sessions -----------------------------------------------------
+
+    /// Leave the chat. The new turn number keeps late follow-ups of the old one out (#203).
+    /// Call `interrupt` first: its `answer.done` carries the old number.
+    pub(super) fn reset_chat(g: &mut Inner) {
+        g.chat.reset();
+        g.conversation.clear();
+        g.turn += 1;
+    }
 
     pub(super) fn reset_session(&self, g: &mut Inner) {
         self.send_epoch.fetch_add(1, Ordering::Relaxed);
@@ -12,8 +25,7 @@ impl Daemon {
         self.interrupt(g);
         g.cite.clear();
         g.answer_sources.clear();
-        g.chat.reset();
-        g.conversation.clear();
+        Self::reset_chat(g);
         g.transcript.clear();
         g.speaker_names.clear();
         g.sources.clear();
@@ -419,10 +431,10 @@ impl Daemon {
             self.restore_chat(g, &chat)?;
         }
         self.load_lines(g, id, record.duration_seconds)?;
-        context::add(
-            &mut g.sources,
-            Self::restored_source(g.db.connection(), id, &g.speaker_names)?,
-        )?;
+        let source = Self::restored_source(g.db.connection(), id, &g.speaker_names)?;
+        if let Some(source) = Self::replace_restored_source(g, source) {
+            context::add(&mut g.sources, source)?;
+        }
         g.resume_meeting = Some(id.to_owned());
         g.series = items::meeting_series(g.db.connection(), id).ok().flatten();
         // Errors fail the restore rather than switch local-only off, and a chat that already
@@ -443,15 +455,16 @@ impl Daemon {
     pub(super) fn load_lines(&self, g: &mut Inner, id: &str, duration: i64) -> Result<(), String> {
         let lines =
             meetings::recent_lines(g.db.connection(), id, 500).map_err(|e| e.to_string())?;
-        let (end_time, last_speaker): (f64, Option<i64>) = g
-            .db
-            .connection()
-            .query_row(
-                "SELECT COALESCE(MAX(end_time), 0), MAX(speaker) FROM meeting_lines WHERE meeting_id=?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(|e| e.to_string())?;
+        let end_time: f64 =
+            g.db.connection()
+                .query_row(
+                    "SELECT COALESCE(MAX(end_time), 0) FROM meeting_lines WHERE meeting_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+        let next_speaker =
+            meetings::next_speaker(g.db.connection(), id).map_err(|e| e.to_string())?;
         let names = meetings::speaker_names(g.db.connection(), id).map_err(|e| e.to_string())?;
         let bookmarked =
             meetings::bookmarked_ids(g.db.connection(), id).map_err(|e| e.to_string())?;
@@ -459,7 +472,7 @@ impl Daemon {
         g.transcript.clear();
         g.meeting_offset = end_time.max(duration as f64);
         g.last_elapsed = g.meeting_offset;
-        g.speaker_offset = last_speaker.map_or(0, |s| s + 1);
+        g.speaker_offset = next_speaker;
         for line in &lines {
             let (who, speaker, key) = Self::who(&g.speaker_names, &line.who, line.speaker);
             // recent_lines cuts each line at 8 000 characters: the shell must not offer Correct on it.
@@ -548,6 +561,22 @@ impl Daemon {
         Ok(json!({}))
     }
 
+    /// Put `source` in place of the meeting snapshot among the open sources, whatever meeting that
+    /// was of, without the size check: a grown snapshot must not block a reopen (#203).
+    /// Gives `source` back when there was none.
+    pub(super) fn replace_restored_source(g: &mut Inner, source: Attachment) -> Option<Attachment> {
+        let Some(at) = g.sources.iter().position(is_snapshot) else {
+            return Some(source);
+        };
+        g.sources[at] = source;
+        let mut n = 0;
+        g.sources.retain(|s| {
+            n += 1;
+            n - 1 == at || !is_snapshot(s)
+        });
+        None
+    }
+
     pub(super) fn refresh_restored_source(g: &mut Inner, id: &str) {
         if g.resume_meeting.as_deref() != Some(id) {
             return;
@@ -579,8 +608,16 @@ impl Daemon {
                 .filter(|p| known.iter().any(|k| &k.id == p));
             profiles::select(g.db.connection(), profile.as_deref())?;
             g.active_profile_id = profile;
-            for source in saved.sources {
+            let (snapshots, own): (Vec<_>, Vec<_>) =
+                saved.sources.into_iter().partition(is_snapshot);
+            for source in own {
                 context::add(&mut g.sources, source)?;
+            }
+            // After the size check: a snapshot can have grown past it since the last save (#203).
+            for source in snapshots {
+                if !g.sources.iter().any(|s| s.id == source.id) {
+                    g.sources.insert(0, source);
+                }
             }
             let length = ResponseLength::ALL
                 .into_iter()

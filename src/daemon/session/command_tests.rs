@@ -15417,3 +15417,236 @@ async fn a_confirmed_discard_keeps_its_intent_and_rechecks_the_rule() {
         .contains("token")
     );
 }
+
+/// A finished meeting of 510 lines: speaker 7 only in the first, speaker 1 in the rest (#203).
+fn long_meeting(d: &Daemon) -> String {
+    let g = d.inner.lock();
+    let c = g.db.connection();
+    let m = meetings::start(c, "Long", "", "en", None, Default::default()).unwrap();
+    for n in 0..510 {
+        let speaker = if n == 0 { 7 } else { 1 };
+        let at = f64::from(n);
+        meetings::add_line(c, &m, "them", Some(speaker), "words", at, at + 0.5).unwrap();
+    }
+    m
+}
+
+#[tokio::test]
+async fn resuming_a_long_meeting_keeps_speaker_numbers_apart() {
+    let d = daemon();
+    let m = long_meeting(&d);
+    d.session_restore(&m, false).unwrap();
+    d.handle("record.start", json!({}), None).await.unwrap();
+    assert_eq!(d.inner.lock().speaker_offset, 8, "after a reopen");
+
+    // Play straight after Stop: only the lines in memory and the offset of the first start.
+    d.finish_recording(&m).await;
+    {
+        let mut g = d.inner.lock();
+        g.artifacts.clear();
+        g.speaker_offset = 0;
+    }
+    d.handle("record.start", json!({}), None).await.unwrap();
+    assert_eq!(d.inner.lock().speaker_offset, 8, "after Stop");
+}
+
+/// Start an answer by hand; returns its turn.
+fn answering(d: &Daemon, question: &str) -> u64 {
+    let mut guard = d.inner.lock();
+    let g = &mut *guard;
+    g.chat.begin(Some(&g.db), question).unwrap();
+    g.turn += 1;
+    g.turn
+}
+
+#[tokio::test]
+async fn late_delta_of_an_old_turn_is_dropped() {
+    let d = daemon();
+    let old = answering(&d, "first");
+    d.on_delta(old, "old ", true);
+    d.interrupt(&mut d.inner.lock());
+    let new = answering(&d, "second");
+    let row = d.inner.lock().chat.reply_row().unwrap().to_owned();
+    let mut events = d.subscribe();
+    d.on_delta(old, "late", true);
+    let saved = |d: &Daemon| -> String {
+        d.inner
+            .lock()
+            .db
+            .connection()
+            .query_row("SELECT content FROM messages WHERE id=?1", [&row], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(d.inner.lock().chat.answer(), "");
+    assert_eq!(saved(&d), "");
+    assert!(events.try_recv().is_err(), "the late piece was sent");
+    d.on_delta(new, "current", true);
+    assert_eq!(saved(&d), "current");
+    assert_eq!(events.try_recv().unwrap()["text"], "current");
+
+    d.reset_session(&mut d.inner.lock());
+    while events.try_recv().is_ok() {}
+    d.on_delta(new, "late again", true);
+    assert_eq!(d.inner.lock().chat.answer(), "");
+    assert_eq!(saved(&d), "current");
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn late_follow_ups_do_not_enter_a_new_session_or_profile() {
+    let d = daemon();
+    let turn = answering(&d, "first");
+    d.reset_session(&mut d.inner.lock());
+    d.publish_follow_ups(turn, &["Who owns the rollout?".into()]);
+    assert!(d.inner.lock().suggestions.is_empty(), "after a reset");
+
+    let turn = answering(&d, "second");
+    {
+        let mut g = d.inner.lock();
+        g.active_profile_id = Some("gone".into());
+        d.sync_profile(&mut g);
+    }
+    d.publish_follow_ups(turn, &["Who owns the rollout?".into()]);
+    assert!(
+        d.inner.lock().suggestions.is_empty(),
+        "after a profile change"
+    );
+}
+
+#[tokio::test]
+async fn late_fallback_leaves_the_new_turns_provider_alone() {
+    let d = daemon();
+    let (primary, first, second) = fallback_providers(&d, 429, "answer", || {}).await;
+    let old = answering(&d, "first");
+    let (chain, origin) = {
+        let mut g = d.inner.lock();
+        g.effective = (primary.clone(), "new-turn".into());
+        g.turn += 1;
+        (
+            d.chain(&g.settings, false, false),
+            Daemon::chat_origin(&g).unwrap(),
+        )
+    };
+    let (_keep, cancel) = tokio::sync::watch::channel(false);
+    let _ = d
+        .run_chain(
+            &chain[..2],
+            &[Message::user("first")],
+            &engine::TurnContext::default(),
+            Arc::new(cancel),
+            (old, &origin),
+            true,
+        )
+        .await;
+    let sent = (
+        first.load(Ordering::Relaxed),
+        second.load(Ordering::Relaxed),
+    );
+    assert_eq!(sent, (1, 1), "the fallback was used");
+    assert_eq!(d.inner.lock().effective, (primary, "new-turn".into()));
+}
+
+/// A meeting with a chat that saved its snapshot, left for a new session (#203).
+fn left_meeting_with_chat(d: &Arc<Daemon>, extra: Vec<Attachment>) -> (String, String) {
+    let m = ask_meeting(
+        d,
+        "Left",
+        "2026-01-01 10:00:00",
+        "alpha notes",
+        &["a line"],
+        None,
+    );
+    d.session_restore(&m, false).unwrap();
+    d.inner.lock().sources.extend(extra);
+    let chat = save_chat_of(d, &m);
+    d.reset_session(&mut d.inner.lock());
+    (m, chat)
+}
+
+/// Save the open session's sources with a chat linked to `m`, as a question does.
+fn save_chat_of(d: &Arc<Daemon>, m: &str) -> String {
+    let turn = answering(d, "question");
+    d.finish_turn(turn, Ok(()), false);
+    let g = d.inner.lock();
+    let chat = g.chat.conversation_id().unwrap().to_owned();
+    let context = sessions::SavedContext {
+        sources: g.sources.clone(),
+        ..Default::default()
+    };
+    sessions::save(g.db.connection(), &chat, Some(m), &context).unwrap();
+    chat
+}
+
+fn snapshots(d: &Daemon) -> Vec<(String, String)> {
+    let g = d.inner.lock();
+    g.sources
+        .iter()
+        .filter(|s| s.id.starts_with("restored-meeting:"))
+        .map(|s| (s.id.clone(), s.text.clone()))
+        .collect()
+}
+
+fn set_notes(d: &Daemon, m: &str, text: &str) {
+    let g = d.inner.lock();
+    let c = g.db.connection();
+    let cutoff = meetings::begin_recap(c, m).unwrap();
+    meetings::finish_recap(c, m, Ok((text, &cutoff))).unwrap();
+}
+
+#[tokio::test]
+async fn reopened_meeting_chat_gets_the_current_notes() {
+    let d = daemon();
+    let (m, chat) = left_meeting_with_chat(&d, Vec::new());
+    set_notes(&d, &m, "bravo notes");
+    d.session_restore(&m, false).unwrap();
+    let found = snapshots(&d);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].1.contains("bravo notes"), "{}", found[0].1);
+
+    // Guard: a chat opened on its own keeps what was saved with it.
+    d.session_restore(&chat, false).unwrap();
+    assert!(snapshots(&d)[0].1.contains("alpha notes"));
+}
+
+#[tokio::test]
+async fn reopened_meeting_drops_another_meetings_snapshot() {
+    let d = daemon();
+    let (m, _) = left_meeting_with_chat(
+        &d,
+        vec![Attachment::text(
+            "restored-meeting:other".into(),
+            "Other".into(),
+            "another meeting".into(),
+        )],
+    );
+    d.session_restore(&m, false).unwrap();
+    let found = snapshots(&d);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, format!("restored-meeting:{m}"));
+}
+
+#[tokio::test]
+async fn reopened_meeting_with_a_grown_snapshot_opens_twice() {
+    let d = daemon();
+    let m = ask_meeting(&d, "Big", "2026-01-01 10:00:00", "a", &["a line"], None);
+    d.session_restore(&m, false).unwrap();
+    let used = snapshots(&d)[0].1.chars().count();
+    let user = Attachment::text(
+        "user".into(),
+        "user.txt".into(),
+        "u".repeat(context::MAX_TOTAL_CHARS - used),
+    );
+    context::add(&mut d.inner.lock().sources, user).unwrap();
+    save_chat_of(&d, &m);
+    d.reset_session(&mut d.inner.lock());
+    set_notes(&d, &m, &"grown ".repeat(300));
+    for round in ["first", "second"] {
+        d.session_restore(&m, false).expect(round);
+        assert!(snapshots(&d)[0].1.contains("grown"), "{round}");
+        assert!(d.inner.lock().sources.iter().any(|s| s.id == "user"));
+        save_chat_of(&d, &m);
+        d.reset_session(&mut d.inner.lock());
+    }
+}
