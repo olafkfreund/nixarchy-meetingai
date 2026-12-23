@@ -17,7 +17,7 @@ const BATCH_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const SSE_LINE_LIMIT: usize = 256 * 1024;
 const ANSWER_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 const ANTHROPIC_API_VERSION: &str = "2026-10-21";
-const ANTHROPIC_MAX_TOKENS: u32 = 4096;
+const ANTHROPIC_MAX_TOKENS: u32 = 8192;
 
 /// Failure modes produced while preparing or streaming a chat turn.
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +34,8 @@ pub enum ChatError {
     Protocol(String),
     #[error("{0}")]
     Cli(String),
+    #[error("the answer was cut off at the provider's length limit")]
+    CutOff,
 }
 
 /// Whether a failed turn can move on to the next provider before streaming.
@@ -263,14 +265,23 @@ async fn execute_turn<F: Future<Output = ()>>(
             let bytes = read.map_err(|err| ChatError::Protocol(err.to_string()))?;
             let raw = String::from_utf8(bytes)
                 .map_err(|_| ChatError::Protocol("response body was not valid UTF-8".into()))?;
-            let answer = custom.text(&raw).map_err(ChatError::Protocol)?;
+            // A plain-text reply is not JSON, so it cannot report that it was cut off.
+            let cut = serde_json::from_str::<Value>(&raw)
+                .is_ok_and(|reply| cut_off(provider.wire, &reply));
+            let answer = match custom.text(&raw) {
+                Ok(answer) => answer,
+                Err(_) if cut => return Err(ChatError::CutOff),
+                Err(err) => return Err(ChatError::Protocol(err)),
+            };
             if !fits(0, answer.len()) {
                 return Err(ChatError::Protocol(
                     "response text exceeded the size limit".into(),
                 ));
             }
             tokio::select! {
-                () = on_text(answer.clone()) => Ok(answer),
+                () = on_text(answer.clone()) => {
+                    if cut { Err(ChatError::CutOff) } else { Ok(answer) }
+                }
                 _ = wait_for_cancellation(&mut cancel_rx) => Ok(String::new()),
             }
         }
@@ -288,6 +299,8 @@ async fn execute_turn<F: Future<Output = ()>>(
 /// What a processed stream line means for the loop reading the body.
 enum Flow {
     More,
+    /// The provider said the answer hit its length limit; the stream is still read to its end.
+    CutOff,
     Finished,
     Cancelled,
 }
@@ -308,6 +321,7 @@ impl StreamReader<'_> {
         let mut chunks = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         let mut answer = String::new();
+        let mut cut = false;
 
         loop {
             let next = tokio::select! {
@@ -315,7 +329,11 @@ impl StreamReader<'_> {
                 _ = wait_for_cancellation(cancel_rx) => return Ok(answer),
             };
             let Some(chunk) = next else { break };
-            buffer.extend_from_slice(&chunk.map_err(ChatError::Request)?);
+            let chunk = match chunk {
+                Err(_) if cut => break,
+                chunk => chunk.map_err(ChatError::Request)?,
+            };
+            buffer.extend_from_slice(&chunk);
 
             while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
                 let raw: Vec<u8> = buffer.drain(..=end).collect();
@@ -327,9 +345,13 @@ impl StreamReader<'_> {
                 }
                 match self
                     .consume(line, &mut answer, &mut on_text, cancel_rx)
-                    .await?
+                    .await
+                    // After the length reason, any end is a cut-off answer.
+                    .map_err(|error| if cut { ChatError::CutOff } else { error })?
                 {
                     Flow::More => {}
+                    Flow::CutOff => cut = true,
+                    Flow::Finished if cut => return Err(ChatError::CutOff),
                     Flow::Finished => {
                         return non_blank(answer, "stream completed without an answer");
                     }
@@ -347,14 +369,20 @@ impl StreamReader<'_> {
         if !leftover.is_empty() {
             match self
                 .consume(leftover, &mut answer, &mut on_text, cancel_rx)
-                .await?
+                .await
+                .map_err(|error| if cut { ChatError::CutOff } else { error })?
             {
                 Flow::More => {}
+                Flow::CutOff => cut = true,
+                Flow::Finished if cut => return Err(ChatError::CutOff),
                 Flow::Finished => return non_blank(answer, "stream completed without an answer"),
                 Flow::Cancelled => return Ok(answer),
             }
         }
 
+        if cut {
+            return Err(ChatError::CutOff);
+        }
         if answer.trim().is_empty() {
             return Err(ChatError::Protocol(
                 "stream closed without an answer".into(),
@@ -373,12 +401,15 @@ impl StreamReader<'_> {
         on_text: &mut impl FnMut(String) -> F,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<Flow, ChatError> {
-        let piece = match decode_sse_line(self.wire, line)? {
+        let (piece, flow) = match decode_sse_line(self.wire, line)? {
             SseOutcome::Ignore => return Ok(Flow::More),
             SseOutcome::Done => return Ok(Flow::Finished),
-            SseOutcome::Delta(piece) if piece.is_empty() => return Ok(Flow::More),
-            SseOutcome::Delta(piece) => piece,
+            SseOutcome::Delta(piece) => (piece, Flow::More),
+            SseOutcome::CutOff(piece) => (piece, Flow::CutOff),
         };
+        if piece.is_empty() {
+            return Ok(flow);
+        }
         if !fits(answer.len(), piece.len()) {
             return Err(ChatError::Protocol(
                 "streamed answer exceeded the size limit".into(),
@@ -393,7 +424,7 @@ impl StreamReader<'_> {
         }
         answer.push_str(&piece);
         tokio::select! {
-            () = on_text(piece) => Ok(Flow::More),
+            () = on_text(piece) => Ok(flow),
             _ = wait_for_cancellation(cancel_rx) => Ok(Flow::Cancelled),
         }
     }
@@ -540,6 +571,8 @@ enum DeltaBody {
 enum SseOutcome {
     Ignore,
     Delta(String),
+    /// The reason for a cut-off answer, with any text in the same event.
+    CutOff(String),
     Done,
 }
 
@@ -567,27 +600,46 @@ fn decode_sse_line(wire: ChatWire, raw_line: &[u8]) -> Result<SseOutcome, ChatEr
         return Err(ChatError::Protocol(msg.to_owned()));
     }
 
-    match wire {
+    let cut = cut_off(wire, &parsed);
+    let outcome = match wire {
         ChatWire::OpenAi => {
             if let Some(delta) = parsed
                 .pointer("/choices/0/delta/content")
                 .and_then(Value::as_str)
             {
-                Ok(SseOutcome::Delta(delta.to_owned()))
+                SseOutcome::Delta(delta.to_owned())
             } else {
-                Ok(SseOutcome::Ignore)
+                SseOutcome::Ignore
             }
         }
-        ChatWire::Anthropic => Ok(
+        ChatWire::Anthropic => {
             match serde_json::from_value(parsed).unwrap_or(AnthropicEvent::Other) {
                 AnthropicEvent::Stop => SseOutcome::Done,
                 AnthropicEvent::Delta {
                     delta: DeltaBody::Text { text },
                 } => SseOutcome::Delta(text),
                 AnthropicEvent::Delta { .. } | AnthropicEvent::Other => SseOutcome::Ignore,
-            },
+            }
+        }
+        ChatWire::Cli => SseOutcome::Ignore,
+    };
+    Ok(match outcome {
+        SseOutcome::Delta(text) if cut => SseOutcome::CutOff(text),
+        SseOutcome::Ignore if cut => SseOutcome::CutOff(String::new()),
+        outcome => outcome,
+    })
+}
+
+/// True when a reply or stream event says the answer hit the provider's length limit.
+fn cut_off(wire: ChatWire, reply: &Value) -> bool {
+    let at = |path| reply.pointer(path).and_then(Value::as_str);
+    match wire {
+        ChatWire::OpenAi => at("/choices/0/finish_reason") == Some("length"),
+        ChatWire::Anthropic => matches!(
+            at("/stop_reason").or_else(|| at("/delta/stop_reason")),
+            Some("max_tokens" | "model_context_window_exceeded")
         ),
-        ChatWire::Cli => Ok(SseOutcome::Ignore),
+        ChatWire::Cli => false,
     }
 }
 
@@ -675,6 +727,11 @@ mod tests {
     #[test]
     fn moves_on_cli() {
         assert!(moves_on(&ChatError::Cli("could not start".into())));
+    }
+
+    #[test]
+    fn moves_on_cut_off() {
+        assert!(!moves_on(&ChatError::CutOff));
     }
 
     #[test]
@@ -891,7 +948,7 @@ mod tests {
             research: None,
         };
         let body = encode_request_payload(provider, &config, &history, &ctx, true);
-        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["max_tokens"], 8192);
         assert_eq!(
             body["system"],
             "Context system note.\n\nHistory system note."

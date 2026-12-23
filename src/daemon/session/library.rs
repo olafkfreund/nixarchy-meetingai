@@ -906,8 +906,8 @@ impl Daemon {
     }
 
     /// One provider call for `meetings_ask`. At the time limit the call is cancelled and given a
-    /// moment to finish, so a provider can run its own cleanup (OpenCode aborts and deletes its
-    /// session) instead of being dropped mid-request.
+    /// moment to finish instead of being dropped mid-request. OpenCode's clean-up does not need
+    /// that: it runs by itself, also when the call is dropped.
     pub(super) async fn ask_once(
         config: &ProviderConfig,
         history: &[Message],
