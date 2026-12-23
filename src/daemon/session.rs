@@ -6391,6 +6391,11 @@ impl Daemon {
                     .then(|| ProviderConfig::new("parakeet-local", "", ""))
             });
             let config = config.ok_or("That speech engine is not set up.")?;
+            speech_guard(&ResolvedSpeech {
+                config: config.clone(),
+                ..resolve_speech(&chosen)
+            })
+            .map_err(|e| e.replace("language_unsupported: ", ""))?;
             let total = store.chunk_count(&m);
             let phrases = g
                 .settings
@@ -18605,6 +18610,50 @@ cat "$0.json"
             "Stop recording first."
         );
         stop_and_settle(&d).await;
+    }
+
+    /// #195: a language the engine cannot transcribe replaced a good transcript.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retranscribe_refuses_a_language_the_engine_does_not_support() {
+        let d = daemon();
+        fake_engine(&d);
+        let (m, _) = retake_meeting(&d).await;
+        let texts = || -> Vec<String> {
+            let g = d.inner.lock();
+            let lines = meetings::lines(g.db.connection(), &m).unwrap();
+            lines.into_iter().map(|l| l.text).collect()
+        };
+        let before = texts();
+        let stored_model = |model: &str| {
+            let c = credentials::Credential {
+                kind: Kind::Speech,
+                provider: "deepgram-stt".into(),
+                api_key: "k".into(),
+                model: model.into(),
+                base_url: String::new(),
+                custom: None,
+            };
+            credentials::save(&d.vault, &c).unwrap();
+        };
+        let run = |engine: &str| {
+            let args = json!({"meeting": m, "engine": engine, "language": "cy"});
+            d.handle("meetings.retranscribe", args, None)
+        };
+        stored_model("nova-3-general");
+        for engine in ["parakeet-local", "deepgram-stt"] {
+            let err = run(engine).await.unwrap_err();
+            assert!(err.contains("cannot transcribe cy"), "{engine}: {err}");
+            // The shell turns this prefix into "Recording was not started".
+            assert!(!err.contains("language_unsupported"), "{err}");
+            assert!(d.inner.lock().retranscribing.is_empty(), "{engine}");
+            assert_eq!(texts(), before, "{engine}");
+        }
+        // The stored model decides, not the default one: support for this one is unknown.
+        stored_model("nova-2");
+        let mut events = d.subscribe();
+        run("deepgram-stt").await.unwrap();
+        let (_, done, _) = retranscribed(&mut events).await;
+        assert!(done.get("error").is_none(), "{done}");
     }
 
     #[tokio::test]
