@@ -839,10 +839,7 @@ impl Daemon {
             let mut interview = false;
             for (_, source) in labels.iter().filter(|(_, s)| s["kind"] == "notes") {
                 let meeting = source["meeting"].as_str().unwrap_or_default();
-                if candidates::for_meeting(c, meeting)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-                {
+                if candidates::is_interview(c, meeting).map_err(|e| e.to_string())? {
                     interview = true;
                     said.extend(candidates::said(c, meeting));
                 }

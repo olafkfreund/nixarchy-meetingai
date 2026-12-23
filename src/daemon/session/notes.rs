@@ -337,7 +337,13 @@ impl Daemon {
                 .as_str()
                 .filter(|m| !m.is_empty())
                 .ok_or("Give the meeting.")?;
-            self.agent_write_gate(g, meeting, &raw, &["meeting", "key", "name"], &[])?;
+            self.agent_write_gate(
+                g,
+                meeting,
+                &raw,
+                &["meeting", "key", "name"],
+                &[raw["name"].as_str()],
+            )?;
         }
         let args: protocol::SpeakersRename = parse(raw)?;
         let key = args.key.trim();
@@ -408,10 +414,8 @@ impl Daemon {
         {
             return Err(format!("Agents cannot set {key}."));
         }
-        let interview = (g.meeting_id.as_deref() == Some(meeting) && g.candidate.is_some())
-            || candidates::for_meeting(c, meeting)
-                .map_err(|e| e.to_string())?
-                .is_some();
+        let interview = (g.meeting_id.as_deref() == Some(meeting) && Self::guarded(g))
+            || candidates::is_interview(c, meeting).map_err(|e| e.to_string())?;
         if interview {
             let said = candidates::said(c, meeting);
             if texts

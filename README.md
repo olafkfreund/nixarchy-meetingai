@@ -332,6 +332,8 @@ The copilot helps you ask; it never judges the candidate.
   guesses about emotion, personality, confidence or honesty. The prompts
   forbid them, and a filter withholds any answer, title, note or generated
   question that contains one (quotes of the candidate's own words excepted).
+  This also holds for a meeting recorded in Interviewer mode without a
+  candidate.
 - **Consent:** recording in this mode always asks you to confirm that the
   candidate has been told. Agents cannot give that consent.
 - **Local-only:** switch it on per candidate. Speech-to-text then stays on
@@ -1952,7 +1954,8 @@ Tools: `meeting_status`, `transcript_get`, `current_answer`, `ask`,
   interview consent.
 - `items_update`, `items_create` and `speakers_rename` are refused unless you
   turn on "Let AI agents change items and speaker names". They never delete,
-  and in an interview they cannot write an assessment of the candidate.
+  and in an interview they cannot write an assessment of the candidate, not
+  even as a speaker name.
 - Local-only interviews are invisible to agents.
 - The overlay shows a quiet notice when an agent records or asks something.
 - Whatever an agent reads goes to that agent's own provider.

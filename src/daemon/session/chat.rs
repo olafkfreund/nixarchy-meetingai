@@ -321,11 +321,7 @@ impl Daemon {
                     g.resume_meeting.as_deref(),
                 ]
                 .contains(&Some(meeting.as_str()));
-                if !open
-                    && candidates::for_meeting(c, &meeting)
-                        .map_err(|e| e.to_string())?
-                        .is_some()
-                {
+                if !open && candidates::is_interview(c, &meeting).map_err(|e| e.to_string())? {
                     return Err("Open that interview to ask about its lines.".into());
                 }
                 meetings::line(c, id)
@@ -543,7 +539,7 @@ impl Daemon {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         g.cancel = Some(cancel_tx);
         g.automatic_inflight = automatic;
-        let guarded = Self::guarded(g);
+        let guarded = Self::answers_guarded(g);
         let said = Self::said_now(g);
         let origin = Self::chat_origin(g).expect("chat.begin stores a conversation");
         let me = self.clone();
@@ -792,7 +788,7 @@ impl Daemon {
         };
         let me = self.clone();
         let turn = g.turn;
-        let guarded = Self::guarded(g);
+        let guarded = Self::answers_guarded(g);
         let said = Self::said_now(g);
         g.follow_up_task = Some(tokio::spawn(async move {
             let Some(providers) = chain.split_first() else {
@@ -872,7 +868,7 @@ impl Daemon {
                 chain,
                 origin,
                 body,
-                Self::guarded(&g),
+                Self::answers_guarded(&g),
                 Self::said_now(&g),
                 remote,
             )
