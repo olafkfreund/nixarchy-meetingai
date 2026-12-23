@@ -233,7 +233,7 @@ pub fn mode(c: &Connection, id: &str) -> MeetingMode {
     .and_then(|s| MeetingMode::parse(&s))
     .unwrap_or_default()
 }
-pub fn set_recurrence(c: &Connection, meeting: &str, recurrence: &str) -> Result<()> {
+pub fn set_recurrence(c: &Connection, meeting: &str, recurrence: Option<&str>) -> Result<()> {
     c.execute(
         "UPDATE meetings SET recurrence=?2 WHERE id=?1",
         params![meeting, recurrence],
@@ -1818,7 +1818,7 @@ mod tests {
         let meeting = start(c, "Comet", "", "", None, team).unwrap();
         let date = get(c, &meeting).unwrap().unwrap().started_at;
         assert_eq!(recurrence(c, &meeting).unwrap(), None);
-        set_recurrence(c, &meeting, "rec-comet").unwrap();
+        set_recurrence(c, &meeting, Some("rec-comet")).unwrap();
         assert_eq!(
             recurrence(c, &meeting).unwrap().as_deref(),
             Some("rec-comet")
