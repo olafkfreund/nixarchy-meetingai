@@ -1,5 +1,5 @@
 ---
-status: approved
+status: draft
 issue: 205
 intent: intent/2026-12-23-205-recording-keeps-going.md
 ---
@@ -21,26 +21,30 @@ while `SystemAudio::start` runs, which can take several `pactl` calls of up to 2
 - **More room:** the microphone queue holds 30 seconds instead of 2 (about 2 MB). The
   system audio queue keeps its 2 seconds. An open takes less than that even when every
   `pactl` call times out, so normally nothing is lost.
-- **At the start:** the queue is emptied when both sources are open, as today. What was
-  dropped before that no longer counts, because the recording begins at that moment.
+- **At the start:** the queue is emptied when both sources are open, as today. The recording
+  begins at that moment, so what came before is not part of it: it does not count as lost
+  and gives no notice.
 - **During a meeting:** the audio that waited is kept and transcribed at its own time. A
   larger queue alone does not do that: `pump` takes at most 2 seconds at a time, and `feed`
   first fills a gap of more than 2 seconds with silence, so the late audio would come after
-  the silence. So one new step sends the whole microphone backlog on, with silence on the
-  system side, before `feed` looks at the clock. It runs right after an open during a
-  meeting, and in `pump` whenever more than 2 seconds are waiting.
-- **If audio is lost all the same** during such an open, the user gets a notice and the
-  recording goes on. The session remembers how much had been dropped by then, and `pump`
-  ends the recording only for a loss after that, as today.
+  the silence. So one new step sends the whole microphone backlog on before
+  `feed` looks at the clock. It runs in the first `pump` after an open during a meeting, and
+  whenever more than 2 seconds are waiting. The daemon brings the session up to date with
+  any pause before that `pump`, so time from a pause cannot get in. The system side gets
+  silence; system audio that did arrive meanwhile goes to the end of the stretch.
+- **If audio is lost all the same** during such an open, silence takes its place, the user
+  gets a notice and the recording goes on. Only what was dropped during the open is
+  accepted. A loss just before or after it still ends the recording, as today.
 
 ### S2. Speech errors count only while people speak (O2)
 
 `handle_chunk_result` (`src/speech/stt/transcription.rs`) keeps the first error since the
 last success and ends the recording 60 seconds later. It will also keep the end of the last
 failed piece of audio. A piece thrown away because more than 120 seconds are waiting
-(`queue_chunks`) moves that end too: otherwise a service that hangs could restart the count
-during a conversation. When the next failed piece starts 10 seconds or more after that, the
-count starts again from this piece. Pieces are at most 15 seconds long and follow each
+(`queue_chunks`) counts as failed audio too, at its place between the others: otherwise a
+service that hangs could restart the count during a conversation. When the next failed piece
+starts 10 seconds or more after the last failed or thrown-away audio before it, the count
+starts again from this piece. Pieces are at most 15 seconds long and follow each
 other directly while people speak, so a service that stays down during a conversation still
 ends the recording after 60 seconds. Every lost piece still gives its own notice.
 
@@ -54,7 +58,10 @@ fallback recorder has died.
   `swapped` marks as normal whole-output capture, so the user is told and the two sides are
   aligned again.
 - While paused, it asks at the same interval and only remembers the new output. Resume
-  already opens the remembered one. Nothing is recorded during the pause.
+  already opens the remembered one.
+- The change is made under the recording's pause lock, as normal whole-output capture does.
+  So a pause or a stop cannot finish while a new recorder is starting, and nothing is
+  started during a pause.
 - The existing query returns the output the user named, if any, so a named one stays.
 
 ### S4. A replaced microphone is announced (O4)
@@ -97,6 +104,8 @@ starting. A tap can then not exist when a start fails.
   gives a notice.
 - After the fallback, a change of output is noticed at the next scheduled check, not at once.
   What the other side says until then is missing.
+- After the app has hung for more than 2 seconds, the other side's words from that stretch can
+  be placed up to 2 seconds off, because the queue does not know when they were said.
 - After a fallback, excluded apps are recorded too, also on the new output. The existing
   fallback notice says so.
 

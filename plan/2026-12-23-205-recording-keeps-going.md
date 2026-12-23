@@ -56,23 +56,36 @@ Fixed decisions:
    `src/audio/capture/system_audio.rs`, `src/audio/capture/microphone.rs`)
    - `SystemAudio::launch` takes the queue length in seconds: 30 from `start_input` (the
      microphone), 2 elsewhere. The CPAL microphone queue also gets 30.
-   - `ListenSession` gets `mic_lost: u64`, the drop count already accounted for. `start`
-     sets it after it has emptied the queue; `pump` ends the recording only when
-     `dropped()` is above it.
-   - New `catch_up(now)`: does nothing without a microphone or while paused. It takes the
-     whole microphone queue and puts it in the assembler, after silence for samples lost
-     since `mic_lost`. The waiting system audio goes to the end of the same stretch, with
-     silence before it, because it is the newest. Then it sends frames through
-     `queue_audio` while `emitted_samples` is behind the clock, and updates
-     `last_mic_delivery` and `last_sys_delivery`.
-   - `set_system_audio(true)` calls it after `open_system`, whether the open worked or not.
-     If samples were lost, it adds one notice and raises `mic_lost`.
-   - `pump` calls it, after `drop_failed_system`, when more than 2 seconds of microphone
-     audio are waiting.
-   → verify by new tests in `listen.rs`, with a fake microphone whose queue is filled as if
-   the open took 1.5, 5 and 35 seconds: the recording runs, the speech keeps its time, both
-   channels have the same length, 35 seconds gives one notice, a later loss still ends the
-   recording. Also: loss before the end of `start` does not count.
+   - `ListenSession` gets `mic_lost: u64`, the drops already accepted. `start` sets it to
+     `dropped()` after it has emptied the queue, without a notice. `pump` ends the recording
+     when `dropped()` is above it.
+   - `set_system_audio(true)` reads `dropped()` right before `open_system` and right after
+     it, whether the open worked or not. Only that difference is added to `mic_lost` and
+     gives one notice. It then sets `catch_up_due` and `lost_in_open` for the next `pump`.
+     It sends no frames itself.
+   - `pump` calls the new `catch_up` after `drop_failed_system`, when `catch_up_due` is set
+     or more than 2 seconds of microphone audio are waiting. It works in its own buffer,
+     because the assembler takes at most 2 seconds:
+     1. the microphone samples left in the assembler, silence for `lost_in_open`, then the
+        whole microphone queue;
+     2. the system samples left in the assembler at the front, those waiting in the system
+        queue at the end, silence between them;
+     3. whole frames go through `queue_audio`; an incomplete last one goes back to the
+        assembler, with the same length on both sides;
+     4. `emitted_samples` grows by what was sent, but never beyond the clock, and
+        `last_mic_delivery` and `last_sys_delivery` are updated.
+     Without a microphone or while paused it does nothing. The echo reference is cleared.
+   - The daemon calls `sync_pause` after the second toggle (`system_pending`) too, so it
+     always runs between a toggle and `pump`.
+   - Test hooks: `open_system` is split, so a test can hand in the opened (or failed) system
+     source and what happened meanwhile; the fake microphone gets the real 30-second queue;
+     the accounting in `start` becomes a small function.
+   → verify by new tests in `listen.rs`, with marked samples at known positions on both
+   channels: an open of 1.5, 5 and 35 seconds, one that fails, and one of 5 seconds followed
+   at once by `stop`. Check the exact position of each marker, one notice at 35 seconds, and
+   no notice otherwise. A loss just before the open and one just after it end the recording;
+   one before the end of `start` does not and gives no notice. A pause and resume that both
+   happened before the toggle add no paused time. One test reads the real queue length.
    Deps: none
    Traps: `feed` fills more than 2 seconds of gap with silence, so `catch_up` runs before
    it. Pausing re-anchors the clock (`reanchor_at`). `open_system` runs under the pause
@@ -80,37 +93,45 @@ Fixed decisions:
    Skills: none
 
 2. **Speech errors count only while people speak** (`src/speech/stt/transcription.rs`)
-   - `batch_task` keeps `lost_until: f64`, the latest end of a failed piece or of one that
-     `queue_chunks` threw away. Both functions raise it, never lower it.
-   - In `handle_chunk_result`, a failed piece that starts 10 seconds or more after
-     `lost_until` starts a new `failing_since`. A success clears `failing_since`, as today.
-   → verify by unit tests of `handle_chunk_result` and `queue_chunks`: two failures with a
-   silent minute between them go on; failures without a gap end after 60 seconds, on one and
-   on two channels; a success in between resets; pieces thrown away between two failures do
-   not reset the count.
+   - `batch_task` keeps the end of the last failed piece and a list of the pieces
+     `queue_chunks` threw away (start and end).
+   - In `handle_chunk_result`, a failed piece first takes from that list every piece that
+     starts before it, and moves the kept end forward to the latest of them. If it then
+     starts 10 seconds or more after the kept end, it starts a new `failing_since`. A
+     success clears `failing_since`, as today, and the older part of the list.
+   → verify by unit tests of `handle_chunk_result` and `queue_chunks`. Must fail today: two
+   failures with a silent minute between them go on; the same with a later piece thrown away
+   before both answers arrive. Must keep passing: failures without a gap end after 60
+   seconds, on one and on two channels; a success in between resets; pieces thrown away
+   between two failures do not reset the count.
    Deps: none
-   Traps: `lost_until` must also count pieces thrown away before the first failure arrives.
+   Traps: results arrive in the order of the pieces, but a piece can be thrown away long
+   before earlier answers arrive, so one single latest end is not enough.
    The wall clock and the audio time restart together. Missing key and missing provider
    still end the recording at once.
    Skills: none
 
 3. **The fallback follows the output** (`src/audio/capture/system_audio.rs`)
-   - `MixShared.fallback` keeps the monitor it records together with the recorder.
-   - `tick`, after the fallback: on `due_list`, or when the recorder has died, ask
-     `ops.sink`. When the fallback's monitor differs from the current one, take the old
-     recorder out under the lock and stop it outside the lock, start one on the new monitor,
-     restart the echo reference there too, and set `moved` and `swapped`. Share the code
-     that sets `moved`, `monitor` and the reference with the per-stream branch.
-   - `tick` while paused, only after the fallback and only on `due_list`: ask `ops.sink` and
-     store `sink` and `monitor`; start nothing.
-   → verify by tests with `fake_streams` and a switchable `ops.sink`: a change after the
-   fallback, one during a pause, one while resume is starting its recorder, one with a named
-   output (stays), and one with the echo reference on. Existing fallback tests stay green.
+   - `MixCtx` gets the same `gate` slot as whole-output capture (`SystemAudio.gate`).
+   - `tick`, after the fallback, on `due_list` or when the recorder has died: ask `ops.sink`
+     without any lock. Then, under `gate.with_lock` as in `start_following`, decide:
+     paused or held: store `sink` and `monitor`, start nothing; closed: do nothing;
+     otherwise, when the output differs or the recorder is dead: take the old recorder out,
+     stop it, start one on the new monitor, restart the echo reference there too, and set
+     `swapped`, and `moved` when the output differs. Without a gate the `held` flag decides.
+   - `tick` may no longer return early while paused after the fallback. In per-stream mode it
+     still does.
+   → verify by tests with `fake_streams`, which also appends every launch with its device to
+   one log, and a switchable `ops.sink` that a test can hold: a change after the fallback;
+   one during a pause, with the new output opened at resume; a held lookup while Pause
+   finishes, and one while capture closes, each with **no** launch afterwards; a named output
+   (stays); the echo reference on (both launches on the new output). Existing fallback tests
+   stay green.
    Deps: none
-   Traps: never hold the shared lock while `pactl` runs or a recorder starts. Check `held`
-   and `generation` again before storing a recorder. Resume can open the old monitor while
-   `tick` stores a new one, which is why the recorder's own monitor is compared. The
-   per-stream mode while paused stays as it is.
+   Traps: `spawn_recorder` starts `parec` before it returns, so checking `held` afterwards
+   is too late. The reference queue has no pause gate of its own. Lock order: gate, then
+   shared. Never hold the shared lock while `pactl` runs or a recorder starts. `Mix` joins
+   its thread on drop, so it must not be dropped under the gate's lock.
    Skills: none
 
 4. **A replaced microphone is announced** (`src/audio/capture/microphone.rs`,
@@ -133,9 +154,11 @@ Fixed decisions:
      The `emit_state` in the `Err(error)` arm of `record_start` goes.
    - `record_tap` also needs `g.meeting_id`; without it, it answers "The recording is still
      starting; try again in a moment".
-   → verify by tests: the last `state` event after an early return, after capture that
-   cannot open and after a failed `meetings::reopen` says `recording: false`; a tap with a
-   reserved slot and no meeting is refused; one with a meeting works.
+   → verify by tests: the last `state` event says `recording: false` after an early return
+   (`fail_open`), after capture that cannot open (a daemon with `capture: true` and an input
+   device that does not exist, as in `missing_device_id_fails_cleanly_and_names_device`) and
+   after a failed `meetings::reopen`. A tap with a reserved slot and no meeting is refused,
+   creates no file and leaves no tap after the start has failed; one with a meeting works.
    Deps: none
    Traps: the lock is not re-entrant, so `guard` must be gone before the slot drops. The test
    `record_tap_needs_a_recording_and_refuses_local_only` builds a recording by hand and now
@@ -170,3 +193,11 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 6 findings
+- codex-plan r1 F1 [blocker] a replacement recorder can start during a pause => fixed (plan/2026-12-23-205-recording-keeps-going.md)
+- codex-plan r1 F2 a toggle can forgive a loss from before the open => fixed (plan/2026-12-23-205-recording-keeps-going.md)
+- codex-plan r1 F3 catch-up can put paused time into the transcript => fixed (plan/2026-12-23-205-recording-keeps-going.md)
+- codex-plan r1 F4 channel alignment and the assembler limit were not specified => fixed (plan/2026-12-23-205-recording-keeps-going.md)
+- codex-plan r1 F5 a later thrown-away piece hides a silent interval => fixed (plan/2026-12-23-205-recording-keeps-going.md)
+- codex-plan r1 F6 the fixtures cannot prove several checks => fixed (plan/2026-12-23-205-recording-keeps-going.md)
