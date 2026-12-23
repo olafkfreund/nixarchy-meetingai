@@ -464,12 +464,53 @@ for "økonomi" in step 3 and the tests of step 1 then have to go too, and O4 is 
 
 ## Deviations
 
-None yet.
+- Step 1: one more test, for text that is not valid UTF-8, because the plan names that trap.
+- Step 2: the condition is `NOT (?4 AND EXISTS(...))`, so one query serves both callers.
+- Step 3: the MCP test also finds a title with capital letters outside a to z.
+- Step 4: the mark goes to 0 whenever an earlier scan used another folder, also when no rows are
+  left to remove; otherwise text of files deleted earlier could stay. Two tests wait 300 ms to show
+  that the second caller is blocked.
+- Step 5: a private function `clean_index` is shared by the two callers. One more test: a waiting
+  scan of a folder that was replaced adds nothing.
+- Step 6: the return type of `Index::read` has a name, `Page`, because clippy asked for it. The test
+  also reads a second file and small pages.
+- README.md gets four sentences instead of one (case in searches, the clean-up, finding a meeting by
+  title), because the owner asked on 2026-12-23 to document every change.
+- Step 8: the evidence is written in one commit at the end, not with each step. Codex is out of
+  quota, so a fresh Claude agent did the diff review with only the plan, the diff and the reviewer
+  contract.
 
 ## Evidence
 
-None yet.
+- 1: ae07a80, 149f568
+- 1 red: `cargo test --lib lower_case, old behaviour` → 0 passed, 4 failed; "åse", "østers" and "οδος" found nothing
+- 2: 803363a
+- 2 red: `cargo test --lib agent_transcript_search, old behaviour` → left 0, right 2, for mcp and for agent
+- 3: 8837c92
+- 3 red: `cargo test, old behaviour` → agent_meeting_list: [39, 39, 39] instead of [1, 46, 40]; meetings_list_reaches_the_oldest_of_many_meetings: [0, 40, 20] instead of [1, 45, 20]
+- 4: 2dbbb51
+- 4 red: `cargo test --lib core::project, clean as a loop over forget` → 13 passed, 7 failed; the rare word was still in the index files
+- 5: 0dcaabf
+- 5 red: `cargo test --lib project_folder_text, clean_projects empty` → 1 passed, 4 failed; "numbat is still in the index files"
+- 5 red: `cargo test --test daemon_flow cleans_the_project_index` → the index was never marked clean: Elapsed
+- 6: 7843f83
+- 6 red: `cargo test --lib long_line, skip ignored` → 0 passed, 2 failed; "a.md: still at line 3, skip 0"
+- 7: `search_cost on one GitHub machine, ae07a80 against 149f568` → one word 197 ms before, 228 ms after (1.16); eight words 17078 ms before, 20997 ms after (1.23); both under 2.0. https://github.com/olafkfreund/nixarchy-meetingai/actions/runs/51441405684
+- 8: `the full suite (all workspace tests, doc tests, clippy, fmt)` → on 7b7182f: library 1069 passed, 0 failed, 6 ignored; every other part exit 0. Again on 3153491 with main and #208 merged: library 1091 passed, 0 failed, 6 ignored; every other part exit 0
+- O1: `cargo test --lib agent_transcript_search` → 1 passed
+- O2: `cargo test --lib agent_meeting_list; cargo test --test mcp_flow` → passed
+- O3: `cargo test --lib long_line` → 2 passed
+- O4: `cargo test --lib lower_case` → 4 passed; the times under 7
+- O5: `cargo test --lib core::project; cargo test --lib project_folder_text` → passed
+- O6: `cargo test --lib core::project; cargo test --test daemon_flow cleans_the_project_index` → passed
+
+Not proven here: how long a clean-up takes on a large index, an old daemon with a new MCP tool, and
+the cost of the local-only condition in an agent's search (the timing test does not use it).
 
 ## Review triage
 
 - codex-plan r1: not obtained (not started: the Codex subscription was out of quota minutes earlier, see the plan of #208)
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 a folder replaced by one that cannot be read leaves the old text in the index until a scan succeeds => deferred: #214
+- claude-diff r1 F2 the replaced-folder test sleeps 300 ms, so on a slow machine it may not test the check => rejected: it cannot fail wrongly, and core::project tests the check directly
