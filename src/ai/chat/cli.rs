@@ -8,6 +8,7 @@ use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -571,16 +572,28 @@ async fn stream_turn<F: Future<Output = ()>>(
             ("agy", agy_args(&config.model), agy_message(&prompt))
         }
     };
-    run(program, kind, args, payload, &dir.0, cancel, on_text).await
+    let limit = silence_limit(kind);
+    run(program, kind, args, payload, &dir.0, limit, cancel, on_text).await
+}
+
+/// How long a command may send nothing before its turn ends.
+fn silence_limit(kind: Kind) -> Duration {
+    match kind {
+        Kind::Claude => Duration::from_secs(120),
+        // `agy` stops itself after 120 s, and its own message should come first.
+        Kind::Codex | Kind::Agy => Duration::from_secs(300),
+    }
 }
 
 /// Spawn `program`, feed `payload`, and turn stdout into deltas.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run<F: Future<Output = ()>>(
     program: &str,
     kind: Kind,
     args: Vec<String>,
     payload: String,
     dir: &Path,
+    limit: Duration,
     cancel: Arc<watch::Receiver<bool>>,
     mut on_text: impl FnMut(String) -> F,
 ) -> Result<String, ChatError> {
@@ -625,7 +638,7 @@ pub(super) async fn run<F: Future<Output = ()>>(
     // agy prints this when it drops `--mode plan`; it could then use tools, so the turn fails.
     let plan_dropped = Arc::new(tokio::sync::Notify::new());
     let flag = plan_dropped.clone();
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         let mut tail = Vec::new();
         let mut keep_tail = |chunk: &[u8]| {
             tail.extend_from_slice(chunk);
@@ -663,11 +676,17 @@ pub(super) async fn run<F: Future<Output = ()>>(
     let mut done = false;
     let outcome: Result<(), ChatError> = loop {
         let line = tokio::select! {
-            line = lines.next_line() => line,
+            line = tokio::time::timeout(limit, lines.next_line()) => line,
             _ = wait_for_cancellation(&mut cancellation) => break Ok(()),
             () = plan_dropped.notified() => break Err(ChatError::Cli(
                 "agy did not apply plan mode (tools would be allowed); refusing the turn".into(),
             )),
+        };
+        let Ok(line) = line else {
+            break Err(ChatError::Cli(format!(
+                "`{program}` sent nothing for {} s",
+                limit.as_secs()
+            )));
         };
         let line = match line {
             Ok(Some(line)) => line,
@@ -702,7 +721,14 @@ pub(super) async fn run<F: Future<Output = ()>>(
     // Done, cancelled, failed or EOF: never leave the group running.
     group.kill();
     let status = child.wait().await;
-    let tail = stderr_task.await.unwrap_or_default();
+    // A helper that left the group can hold stderr open; do not wait for it.
+    let tail = match tokio::time::timeout(Duration::from_secs(1), &mut stderr_task).await {
+        Ok(tail) => tail.unwrap_or_default(),
+        Err(_) => {
+            stderr_task.abort();
+            String::new()
+        }
+    };
     outcome?;
     if *cancel.borrow() || (done && !answer.trim().is_empty()) {
         return Ok(answer);
@@ -716,6 +742,8 @@ pub(super) async fn run<F: Future<Output = ()>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LONG: Duration = Duration::from_secs(60);
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!(
@@ -864,6 +892,7 @@ mod tests {
             ],
             String::new(),
             &dir,
+            LONG,
             Arc::new(rx),
             |_| std::future::ready(()),
         )
@@ -1039,6 +1068,7 @@ mod tests {
             vec![],
             String::new(),
             &dir,
+            LONG,
             Arc::new(rx),
             |_| std::future::ready(()),
         );
@@ -1078,6 +1108,7 @@ mod tests {
                 vec![],
                 String::new(),
                 &dir,
+                LONG,
                 Arc::new(rx),
                 |_| std::future::ready(()),
             ),
@@ -1099,6 +1130,7 @@ mod tests {
             vec!["-c".into(), "echo boom >&2; exit 3".into()],
             String::new(),
             &dir,
+            LONG,
             Arc::new(rx),
             |_| std::future::ready(()),
         )
@@ -1149,6 +1181,7 @@ mod tests {
             vec![],
             String::new(),
             &dir.0,
+            LONG,
             Arc::new(rx),
             |_| std::future::ready(()),
         );
@@ -1216,6 +1249,7 @@ mod tests {
                 ],
                 String::new(),
                 &dir,
+                LONG,
                 Arc::new(rx),
                 |_| std::future::ready(()),
             ),
@@ -1226,5 +1260,62 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("tailmark"), "{message}");
         assert!(message.len() < STDERR_TAIL + 200, "{}", message.len());
+    }
+
+    async fn run_sh(script: &str, limit: Duration) -> Result<String, ChatError> {
+        let (_tx, rx) = watch::channel(false);
+        // The outer limit keeps a missing silence limit from hanging the test.
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            run(
+                "sh",
+                Kind::Claude,
+                vec!["-c".into(), script.into()],
+                String::new(),
+                &std::env::temp_dir(),
+                limit,
+                Arc::new(rx),
+                |_| std::future::ready(()),
+            ),
+        )
+        .await
+        .expect("the turn did not end")
+    }
+
+    #[tokio::test]
+    async fn a_silent_command_ends_and_the_next_provider_may_answer() {
+        let started = std::time::Instant::now();
+        let outcome = run_sh("sleep 8", Duration::from_millis(300)).await;
+        assert!(started.elapsed() < Duration::from_secs(4), "{outcome:?}");
+        let error = outcome.unwrap_err();
+        assert!(error.to_string().contains("sent nothing"), "{error}");
+        assert!(crate::ai::chat::engine::moves_on(&error), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_escaped_helper_does_not_delay_the_end() {
+        // `set -m` puts the helper in its own group, so the kill misses it.
+        let script = "set -m; sleep 8 >/dev/null & echo '{\"type\":\"result\",\"result\":\"ok\"}'";
+        let started = std::time::Instant::now();
+        assert_eq!(run_sh(script, LONG).await.unwrap(), "ok");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_line_restarts_the_silence_limit() {
+        let script = "i=0; while [ $i -lt 15 ]; do echo noise; sleep 0.2; i=$((i+1)); done; \
+                      echo '{\"type\":\"result\",\"result\":\"ok\"}'";
+        assert_eq!(run_sh(script, Duration::from_secs(2)).await.unwrap(), "ok");
+    }
+
+    #[test]
+    fn silence_limits_per_command() {
+        for (kind, seconds) in [(Kind::Claude, 120), (Kind::Codex, 300), (Kind::Agy, 300)] {
+            assert_eq!(silence_limit(kind), Duration::from_secs(seconds));
+        }
     }
 }

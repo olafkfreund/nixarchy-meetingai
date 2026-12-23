@@ -293,6 +293,7 @@ above the question box to find the picker.
   meeting, a callout offers Discussed, Done or Not related (at most one every
   three minutes).
 - **Search:** recaps are searchable together with titles and transcripts.
+  Upper and lower case make no difference, also for letters such as å, ø and ö.
 - **Fewer, cleaner items.** When you stop, items that say the same thing
   are merged, an action that only restates a decision folds into it, and
   actions nobody took on go under a collapsed **Mentioned (n)** row (also
@@ -369,6 +370,15 @@ only as long as you need it, and make hiring decisions yourself.
   Antigravity, OpenCode, Codex, Ollama Cloud, then Ollama. Live answers skip
   the slower Antigravity and Codex. Notes fall back too. A local Ollama model
   gets up to 5 minutes to load before the next provider is tried.
+  A Claude command that sends nothing for 2 minutes, or a Codex or Antigravity
+  command for 5 minutes, is stopped and counts as failed.
+- **Pictures:** a question with a new picture goes only to providers that can
+  read images. If your chosen provider can't, the question is refused and a
+  waiting screenshot stays ready to send. Earlier pictures in the chat are left
+  out.
+- **Cut-off answers:** when an answer reaches the provider's length limit, the
+  text stays and the chat says that the answer is incomplete. No other provider
+  is asked.
 - **Proxies and redirects:** a server at `localhost` or a loopback address is
   always contacted directly, also when `HTTP_PROXY` is set. Redirects are not
   followed: if a server moved, enter its final address.
@@ -494,6 +504,7 @@ removes it. The row shows how many files are indexed.
   `project-index.sqlite` beside the database, and changed or deleted files
   are picked up when you select the profile, start a meeting, write the
   notes, or ask (at most once a minute). Lookups never wait for a scan.
+  The index is not encrypted.
 - Indexed: text, Markdown, code, config and PDF files (text files up to
   1 MB, PDFs up to 10 MB), at most 5,000 files and 50 MB of text.
 - Never indexed: likely secrets (`.env*`, `*.pem`, `*.key`, `*.p12`,
@@ -513,6 +524,10 @@ removes it. The row shows how many files are indexed.
 - AI agents can search and read the folder too, with the MCP tools
   `project_search` and `project_read` (`ctl --agent project.search` and
   `project.read`). They read only what the index holds.
+- When you delete the profile or clear its folder, the folder's text is
+  removed from the index files. What an earlier version left behind is removed
+  when the app starts. After you choose another folder, the old one's text is
+  removed once the new folder has been read.
 
 ### Research tools
 
@@ -672,7 +687,7 @@ skill for Claude Code, Codex and agy. Ask "show me my latest meeting notes",
 "what did we agree about X" or "search my meetings for Y"; the agent reads them
 through `nixarchy-meetingai ctl --agent`, which the app enforces: it refuses
 every command except reads and never shows local-only interviews. What it reads goes to that agent's
-own provider.
+own provider. An agent can find a meeting of any age by words in its title.
 
 With "Let AI agents change items and speaker names" on in Settings (or
 `settings.mcpAllowWrite = true`), an agent may also update and add action
