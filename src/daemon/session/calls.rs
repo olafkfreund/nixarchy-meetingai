@@ -196,7 +196,7 @@ impl Daemon {
                 let same = |e: &super::calendar::Event| {
                     e.calendar_id == n.calendar_id && e.event_id == n.event_id && e.has_attendees()
                 };
-                // Attendees are read once per (calendar, event); reuse the held or pending copy.
+                // Reuse the attendees of the held or pending copy; without any, ask again.
                 let known = {
                     let g = self.inner.lock();
                     event
