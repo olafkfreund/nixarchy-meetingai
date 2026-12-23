@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 199
 author: olafkfreund
 ---
@@ -67,8 +67,8 @@ in a reopened chat (D-3), the split of `session.rs`, and the other remaining fin
 
 ## Open questions
 
-1. O2 goes further than the review, which only covers moving to another session. Today
-   the reload also stops an answer and drops attachments when the user stays in the
-   meeting. Recommended: include it, because it is the same few lines.
-2. Catch up, ask about the last minutes, recipes and accepting a series were not in the
-   review either, but have the same cause. Recommended: include them.
+None. Decided by the owner on 2026-12-23:
+
+1. "Transcribe again" also leaves the running answer and attachments alone when the
+   user stays in that meeting (O2).
+2. Catch up, ask about the last minutes, recipes and accepting a series are included (O3).
