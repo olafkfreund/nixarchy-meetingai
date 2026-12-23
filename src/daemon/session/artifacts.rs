@@ -25,7 +25,7 @@ impl Daemon {
                 .any(|row| row.id != id && row.data == shot.data);
             let export_error = tracked
                 .as_ref()
-                .filter(|_| folder.is_some() && !shared)
+                .filter(|_| !shared)
                 .and_then(|tracked| {
                     export::remove_tracked_shot(
                         tracked,
@@ -247,8 +247,9 @@ impl Daemon {
                 .map_err(|e| e.to_string())?;
             let folder = placed.path();
             // Remember the folder before filling it, so a failed fill never orphans it.
-            let write_id = exports::begin_write(c, &id, &folder.to_string_lossy())
-                .map_err(|e| e.to_string())?;
+            let write_id =
+                exports::begin_write(c, &id, &folder.to_string_lossy(), placed.verified())
+                    .map_err(|e| e.to_string())?;
             let ownership = placed.fill(&export).map_err(|e| e.to_string())?;
             exports::publish(c, &id, &write_id, &ownership).map_err(|e| e.to_string())?;
             Ok::<_, String>(folder.to_owned())

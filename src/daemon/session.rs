@@ -2292,19 +2292,17 @@ impl Daemon {
             .project
             .clone()
             .ok_or("The project index is unavailable.")?;
-        let profile = {
+        let (profile, folder) = {
             let g = self.inner.lock();
             let c = g.db.connection();
             let profile = profiles::selected(c)
                 .map_err(|e| e.to_string())?
                 .ok_or("No profile is selected.")?;
-            if profiles::folder(c, &profile.id)
-                .map_err(|e| e.to_string())?
-                .is_empty()
-            {
+            let folder = profiles::folder(c, &profile.id).map_err(|e| e.to_string())?;
+            if folder.is_empty() {
                 return Err("The selected profile has no project folder.".into());
             }
-            profile.id
+            (profile.id, folder)
         };
         if cmd == "project.search" {
             let a: protocol::ProjectSearch = parse(args)?;
@@ -2313,9 +2311,11 @@ impl Daemon {
                 return Err(super::ask::NO_WORDS.into());
             }
             let limit = a.limit.unwrap_or(10).clamp(1, 10);
-            let found = tokio::task::spawn_blocking(move || index.search(&profile, &words, 20_000))
-                .await
-                .map_err(|e| e.to_string())??;
+            let found = tokio::task::spawn_blocking(move || {
+                index.search(&profile, &folder, &words, 20_000)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             return Ok(Value::Array(
                 found
                     .into_iter()
@@ -2339,16 +2339,18 @@ impl Daemon {
         let skip = a.skip.unwrap_or(0);
         let read = {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || index.read(&profile, &path, from, skip, 20_000))
-                .await
-                .map_err(|e| e.to_string())??
+            tokio::task::spawn_blocking(move || {
+                index.read(&profile, &folder, &path, from, skip, 20_000)
+            })
+            .await
+            .map_err(|e| e.to_string())??
         };
-        let (text, next) = read.ok_or("That file is not in the project index.")?;
-        let (next_line, next_skip) = next.unzip();
+        let page = read.ok_or("That file is not in the project index.")?;
+        let (next_line, next_skip) = page.next.unzip();
         Ok(json!({
             "path": path,
-            "from_line": from,
-            "text": text,
+            "from_line": page.first.unwrap_or(from),
+            "text": page.text,
             "next_line": next_line,
             "next_skip": next_skip,
         }))
@@ -2464,7 +2466,7 @@ impl Daemon {
         };
         let budget = want.min(context::MAX_TOTAL_CHARS.saturating_sub(used));
         let chunks = index
-            .search(&profile, &words, budget)
+            .search(&profile, &folder, &words, budget)
             .map_err(|e| tracing::warn!(event = "project_search_failed", error = %e))
             .ok()?;
         let name = Path::new(&folder)

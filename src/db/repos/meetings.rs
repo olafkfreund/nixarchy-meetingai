@@ -532,6 +532,10 @@ pub fn delete(c: &Connection, meeting_id: &str) -> Result<()> {
     let tx = c.unchecked_transaction()?;
     tx.execute("DELETE FROM meetings WHERE id=?1", [meeting_id])?;
     tx.execute("DELETE FROM notes_fts WHERE meeting_id=?1", [meeting_id])?;
+    tx.execute(
+        "DELETE FROM meeting_speakers WHERE meeting_id=?1",
+        [meeting_id],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1382,6 +1386,19 @@ mod tests {
         } else {
             c.query_row(sql, [], |r| r.get(0)).unwrap()
         }
+    }
+
+    #[test]
+    fn deleting_a_meeting_removes_only_its_speaker_names() {
+        let db = Database::in_memory().unwrap();
+        let c = db.connection();
+        let gone = start(c, "Gone", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        let kept = start(c, "Kept", "", "", None, MeetingMode::TeamMeeting).unwrap();
+        name_speaker(c, &gone, "0", "Ada").unwrap();
+        name_speaker(c, &kept, "0", "Bo").unwrap();
+        delete(c, &gone).unwrap();
+        assert_eq!(speaker_names(c, &kept).unwrap()["0"], "Bo");
+        assert!(speaker_names(c, &gone).unwrap().is_empty());
     }
 
     #[test]

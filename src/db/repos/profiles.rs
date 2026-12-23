@@ -121,14 +121,20 @@ pub fn migrate_legacy(c: &Connection) -> db::Result<()> {
         "INSERT INTO app_settings(key,value) VALUES(?1,'true')",
         [MIGRATED_KEY],
     )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO context_profiles(id,name,personal_context,meeting_context) VALUES('legacy-precontext','My profile',?1,?2)",
-        params![personal, meeting],
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO app_settings(key,value) VALUES(?1,'legacy-precontext')",
-        [SELECTED_KEY],
-    )?;
+    // The app used to copy a saved profile's text into the old settings.
+    let any: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM context_profiles)", [], |r| {
+        r.get(0)
+    })?;
+    if !any {
+        tx.execute(
+            "INSERT OR IGNORE INTO context_profiles(id,name,personal_context,meeting_context) VALUES('legacy-precontext','My profile',?1,?2)",
+            params![personal, meeting],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO app_settings(key,value) VALUES(?1,'legacy-precontext')",
+            [SELECTED_KEY],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -503,6 +509,28 @@ mod tests {
             migrate_legacy(connection).unwrap();
             assert!(list(connection).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn migration_adds_no_profile_beside_an_existing_one() {
+        let database = Database::in_memory().unwrap();
+        let c = database.connection();
+        let profile = Profile {
+            id: "work".into(),
+            name: "Work".into(),
+            personal_context: "typed in the app".into(),
+            meeting_context: String::new(),
+        };
+        save(c, &profile).unwrap();
+        select(c, Some(&profile.id)).unwrap();
+        settings::set(c, "personal_context", &profile.personal_context).unwrap();
+        migrate_legacy(c).unwrap();
+        migrate_legacy(c).unwrap();
+        assert_eq!(list(c).unwrap(), std::slice::from_ref(&profile));
+        assert_eq!(selected(c).unwrap(), Some(profile));
+        delete(c, "work").unwrap();
+        migrate_legacy(c).unwrap();
+        assert_eq!(list(c).unwrap(), []);
     }
 
     #[test]

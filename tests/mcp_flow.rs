@@ -421,6 +421,59 @@ async fn mcp_flow() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn meeting_status_says_only_recording_during_a_local_only_interview() {
+    let root = std::env::temp_dir().join(format!(
+        "nm.s{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    let vault_dir = root.join("data");
+    std::fs::create_dir_all(&vault_dir).unwrap();
+    let daemon = Daemon::new(Options {
+        db_path: vault_dir.join("test.db"),
+        vault_dir,
+        capture: false,
+    })
+    .unwrap();
+    let socket = cli::socket_path_in(&root.join("run"));
+    let serving = {
+        let socket = socket.clone();
+        tokio::spawn(async move { server::serve(&socket, daemon).await })
+    };
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let made = socket_call(&socket, "candidate.create", json!({"name": "Ada"})).await;
+    let id = made["data"]["id"].as_str().unwrap();
+    for (cmd, args) in [
+        ("session.new", json!({"candidate": id})),
+        ("candidate.local_only", json!({"id": id, "on": true})),
+    ] {
+        let reply = socket_call(&socket, cmd, args).await;
+        assert_eq!(reply["ok"], true, "{cmd}: {reply}");
+    }
+
+    let mut mcp = Mcp::start(&root.join("run")).await;
+    let (is_error, text, data) = mcp.tool("meeting_status", json!({})).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "Recording: false. Copilot status: unavailable.");
+    assert_eq!(
+        data,
+        json!({"state": {"recording": false}, "now": {"status": "unavailable"}})
+    );
+
+    assert_eq!(socket_call(&socket, "quit", json!({})).await["ok"], true);
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn meetings_list_reaches_the_oldest_of_many_meetings() {
     let root = std::env::temp_dir().join(format!(
         "nm.l{}",

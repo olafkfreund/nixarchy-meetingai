@@ -515,7 +515,14 @@ impl Server {
         done(
             async {
                 let state = request("state.get", json!({})).await?;
-                let now = request("now.get", json!({})).await?;
+                // Refused during a local-only interview: then tell only whether it records.
+                let (state, now) = match request("now.get", json!({})).await {
+                    Ok(now) => (state, now),
+                    Err(_) => (
+                        json!({"recording": state["recording"]}),
+                        json!({"status": "unavailable"}),
+                    ),
+                };
                 let text = format!(
                     "Recording: {}. Copilot status: {}.",
                     state["recording"],
@@ -612,7 +619,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read one file of the selected profile's project folder by the path project_search gave, up to 20000 characters from from_line; next_line and next_skip say where to continue: pass both, as from_line and skip.",
+        description = "Read one file of the selected profile's project folder by the path project_search gave, up to 20000 characters from from_line; next_line and next_skip say where to continue: pass both, as from_line and skip. from_line in the result is the line the text really starts at.",
         annotations(read_only_hint = true)
     )]
     async fn project_read(&self, Parameters(a): Parameters<ProjectReadArgs>) -> CallToolResult {

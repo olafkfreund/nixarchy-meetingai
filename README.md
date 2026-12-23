@@ -512,7 +512,8 @@ removes it. The row shows how many files are indexed.
   `project-index.sqlite` beside the database, and changed or deleted files
   are picked up when you select the profile, start a meeting, write the
   notes, or ask (at most once a minute). Lookups never wait for a scan.
-  The index is not encrypted.
+  The index is not encrypted. After you choose another folder, nothing from
+  the old one is used; the new one is used once it has been read.
 - Indexed: text, Markdown, code, config and PDF files (text files up to
   1 MB, PDFs up to 10 MB), at most 5,000 files and 50 MB of text.
 - Never indexed: likely secrets (`.env*`, `*.pem`, `*.key`, `*.p12`,
@@ -580,9 +581,11 @@ written again whenever its notes are regenerated:
   It also works while notes for another meeting are being written. While the
   meeting itself is being stopped or its own notes are being written, try
   again in a moment; **Regenerate** does not block it.
-- A renamed meeting's folder is renamed with it. The app rewrites
-  `notes.md`, `screenshots/` and `documents/`; any other file you put in
-  the folder is left alone.
+- A renamed meeting's folder is renamed with it. If you replace the folder
+  or restore it from a backup, the app treats it as yours: the next export
+  makes a new one, such as `… (2)`, and deleting the meeting leaves the old
+  one. The app rewrites `notes.md`, `screenshots/` and `documents/`; any
+  other file you put in the folder is left alone.
 - The export is the one place meeting data leaves the encrypted database.
   The files are readable by you only, but if the folder syncs, they sync.
   Interviews are exported too (`local_only: true` in the frontmatter marks
@@ -609,7 +612,7 @@ The Library lists a meeting's screenshots beside its notes, where you can previe
 - **A locked screen is never captured.** This relies on `hyprctl locked`, so it needs Hyprland. If the lock state can't be read, nothing is captured and the app warns you once.
 - **Local-only interviews refuse it,** and interview mode needs recording consent. If a meeting turns Local-only or no longer has consent, capture stops and the app tells you. Screenshots already taken stay in that meeting and are still included if you export it.
 - **Images are full resolution.** On a 2560×1440 screen we measured about 0.6 MB each, so a full 60 is about 40 MB in the database, or about 90 MB for an area across two monitors. Busy or video-heavy frames may be larger.
-- **Exports are plain files** named `auto-NN`, and the export folder may sync elsewhere. Deleting a screenshot also removes the app's file from the meeting's export folder. Files you changed, or copied under another name, stay. With automatic export off, or if you've since changed the export folder, the notes there keep its caption, and the app tells you. Copies already synced elsewhere are not removed.
+- **Exports are plain files** named `auto-NN`, and the export folder may sync elsewhere. Deleting a screenshot also removes the app's file from the meeting's export folder. If the app no longer recognises the folder, the picture stays there and the app tells you which folder it is. If the folder is on a disk that is not connected, the picture stays there without a message. Files you changed, or copied under another name, stay. With automatic export off, or if you've since changed the export folder, the notes there keep its caption, and the app tells you. Copies already synced elsewhere are not removed.
 
 ### Keybindings
 
@@ -1966,7 +1969,8 @@ Tools: `meeting_status`, `transcript_get`, `current_answer`, `ask`,
   turn on "Let AI agents change items and speaker names". They never delete,
   and in an interview they cannot write an assessment of the candidate, not
   even as a speaker name.
-- Local-only interviews are invisible to agents.
+- Local-only interviews are invisible to agents. While one is open,
+  `meeting_status` says only whether a recording is running.
 - The overlay shows a quiet notice when an agent records or asks something.
 - Whatever an agent reads goes to that agent's own provider.
 
@@ -2000,8 +2004,8 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
   in meetings that are not local-only. It does not cover what the app does
   itself, such as making the notes and items when an agent stops a recording
   or regenerates notes.
-- Delete a meeting from Settings, Restore; delete an interview's data with
-  "Delete candidate…".
+- Delete a meeting from Settings, Restore. The names you gave its speakers go
+  with it. Delete an interview's data with "Delete candidate…".
 - A database from before encryption is converted once. The old unencrypted
   file is replaced, not wiped, so its contents can stay recoverable from
   free disk space. Use full-disk encryption if that matters to you.

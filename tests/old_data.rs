@@ -119,14 +119,7 @@ fn settings_keep_their_keys_and_values() {
         .cloned()
         .collect();
     // Keys written by other code (profiles, the fixture) rather than Settings.
-    assert_eq!(
-        missing,
-        [
-            "context_profiles_migrated",
-            "custom_providers",
-            "selected_context_profile"
-        ]
-    );
+    assert_eq!(missing, ["context_profiles_migrated", "custom_providers",]);
 }
 
 #[test]
