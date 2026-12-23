@@ -777,8 +777,9 @@ impl Daemon {
                 let mut seen = HashSet::new();
                 let mut lines = Vec::new();
                 for word in &words {
-                    let hits = meetings::search_lines(c, word, Some(&r.id), ask::LINES_PER_MEETING)
-                        .map_err(|e| e.to_string())?;
+                    let hits =
+                        meetings::search_lines(c, word, Some(&r.id), ask::LINES_PER_MEETING, false)
+                            .map_err(|e| e.to_string())?;
                     for h in hits {
                         if seen.insert(h.id.clone()) {
                             let (who, label, _) = Self::who(&names, &h.who, h.speaker);

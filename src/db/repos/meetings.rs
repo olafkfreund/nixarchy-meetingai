@@ -407,15 +407,18 @@ pub fn search_lines(
     query: &str,
     meeting: Option<&str>,
     limit: usize,
+    for_agent: bool,
 ) -> Result<Vec<LineHit>> {
     let mut s = c.prepare(
         "SELECT l.meeting_id,m.title,m.started_at,l.id,l.who,l.speaker,l.text,l.start_time
          FROM meeting_lines l JOIN meetings m ON m.id=l.meeting_id
          WHERE instr(lower(l.text),lower(?1))>0 AND (?2 IS NULL OR l.meeting_id=?2)
+           AND NOT (?4 AND EXISTS(SELECT 1 FROM candidates x WHERE x.meeting_id=l.meeting_id AND x.local_only=1))
          ORDER BY m.started_at DESC,l.start_time LIMIT ?3",
     )?;
-    Ok(
-        s.query_map(params![query, meeting, limit.min(500) as i64], |r| {
+    Ok(s.query_map(
+        params![query, meeting, limit.min(500) as i64, for_agent],
+        |r| {
             Ok(LineHit {
                 meeting: r.get(0)?,
                 title: r.get(1)?,
@@ -426,9 +429,9 @@ pub fn search_lines(
                 text: r.get(6)?,
                 start_time: r.get(7)?,
             })
-        })?
-        .collect::<std::result::Result<_, _>>()?,
-    )
+        },
+    )?
+    .collect::<std::result::Result<_, _>>()?)
 }
 pub fn finish(c: &Connection, meeting_id: &str, duration_seconds: i64) -> Result<()> {
     c.execute(
@@ -2713,7 +2716,7 @@ mod tests {
         let hits = |q: &str| {
             (
                 search(c, q, 10).unwrap().len(),
-                search_lines(c, q, None, 10).unwrap().len(),
+                search_lines(c, q, None, 10, false).unwrap().len(),
             )
         };
         let found = ["ase", "ΟΔΟΣ", "åse", "østers", "οδος"].map(|q| (q, hits(q)));
@@ -2771,7 +2774,7 @@ mod tests {
         let mut lines = 0;
         for m in meetings.iter().take(12) {
             for word in &words {
-                lines += search_lines(c, word, Some(&m.id), 8).unwrap().len();
+                lines += search_lines(c, word, Some(&m.id), 8, false).unwrap().len();
             }
         }
         let eight = clock.elapsed().as_millis();

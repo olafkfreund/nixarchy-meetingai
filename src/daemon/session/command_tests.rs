@@ -9656,7 +9656,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
         let ordinary_line =
             meetings::add_line(c, &ordinary, "me", None, "budget ordinary", 0.0, 1.0).unwrap();
         meetings::add_line(c, &ordinary, "me", None, "budget second", 1.0, 2.0).unwrap();
-        for i in 0..3 {
+        for i in 0..9 {
             meetings::add_line(
                 c,
                 &hidden,
@@ -9678,8 +9678,21 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
         let cand = candidates::create(c, "Ada").unwrap();
         candidates::link_meeting(c, &cand.id, &hidden).unwrap();
         candidates::set_local_only(c, &cand.id, true).unwrap();
+        let unlinked = candidates::create(c, "Blake Example").unwrap();
+        candidates::set_local_only(c, &unlinked.id, true).unwrap();
         (ordinary, hidden, ordinary_line, hidden_line)
     };
+    let hits = d
+        .handle(
+            "transcript.search",
+            json!({"query": "budget", "limit": 2}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+    assert_eq!(hits[0]["meeting"], hidden);
+    assert_eq!(hits[1]["meeting"], hidden);
     for origin in ["mcp", "agent"] {
         let hits = d
             .handle(
@@ -9689,7 +9702,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
             )
             .await
             .unwrap();
-        assert_eq!(hits.as_array().unwrap().len(), 2);
+        assert_eq!(hits.as_array().unwrap().len(), 2, "{origin}: {hits}");
         assert_eq!(hits[0]["meeting"], ordinary);
         assert_eq!(hits[1]["meeting"], ordinary);
         let err = d
@@ -9700,7 +9713,7 @@ async fn agent_transcript_search_and_around_hide_local_only_lines() {
             )
             .await
             .unwrap_err();
-        assert!(err.contains("local-only"), "{origin}: {err}");
+        assert_eq!(err, "This interview is local-only", "{origin}");
         let err = d
             .handle(
                 "transcript.get",
