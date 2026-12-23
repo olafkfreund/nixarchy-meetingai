@@ -693,6 +693,8 @@ async fn a_start_cleans_the_project_index() {
     let mut daemon = recovery_command(&daemon_bin, &root, "run").spawn().unwrap();
     recovery_client(&mut daemon, &cli::socket_path_in(&root.join("run"))).await;
     let index = data.join("project-index.sqlite");
+    // The plain open below would not hold other tests back until SQLCipher is ready (#57).
+    Database::in_memory().unwrap();
     let mark = || -> i64 {
         rusqlite::Connection::open(&index)
             .and_then(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0)))

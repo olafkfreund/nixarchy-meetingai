@@ -58,8 +58,23 @@ Revert the commit. Nothing is stored.
 
 ## Deviations
 
-None yet.
+- `tests/daemon_flow.rs` is not in `files:`. Its test `a_start_cleans_the_project_index` opens a plain
+  connection, so it now opens a `Database` first (e54888a); found by the diff review.
+- The branch holds #211, which is merged before it.
 
 ## Evidence
 
+- 1: 907f472, e54888a
+- 1 red: `gdb, first thread held at sqlcipher_extra_init, test program first_open, before the fix` → 3 other threads fail in `Database::open`: "An error occurred with PRAGMA key or rekey"
+- 1: `the same debugger run after the fix` → the first thread held in the same place, no thread fails
+- 1: `cargo test --test first_open` → 1 passed
+- 1: `the full suite on 6f06202 (all workspace tests, doc tests, clippy, fmt)` → library 1097 passed, 0 failed, 6 ignored; every other part exit 0
+- O1: `the debugger run and cargo test --test first_open` → passed
+
+The test program alone passed 40 of 40 times without the fix too, so the debugger run is the proof.
+
 ## Review triage
+
+- codex-diff r1: not obtained (Codex is out of quota; the owner said to continue without it)
+- claude-diff r1: 1 finding
+- claude-diff r1 F1 a test in daemon_flow opens a plain connection without the start-up => fixed (e54888a)
