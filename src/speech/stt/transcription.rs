@@ -1217,8 +1217,21 @@ type Pending = futures_util::stream::FuturesOrdered<
 const MAX_IN_FLIGHT: usize = 4;
 /// Waiting audio (seconds) kept before the oldest chunk is dropped.
 const MAX_WAITING_SECONDS: f64 = 120.0;
+/// This much audio (seconds) with no lost speech starts a new run of errors.
+const ERROR_GAP: f64 = 10.0;
 /// Continuous chunk errors remain non-fatal only below this span.
 const MAX_ERROR_STREAK: Duration = Duration::from_secs(60);
+
+/// The run of failed pieces that may end the recording.
+#[derive(Default)]
+struct ErrorStreak {
+    /// Audio time and wall time of its first failure.
+    since: Option<(f64, Instant)>,
+    /// Audio time up to which speech is known to have been lost.
+    lost_until: f64,
+    /// Pieces thrown away unsent, as (start, end).
+    dropped: Vec<(f64, f64)>,
+}
 
 fn lost_speech_notice(start: f64, end: f64) -> LiveEvent {
     LiveEvent::Notice(format!("lost speech for {start:.1}–{end:.1} s"))
@@ -1261,6 +1274,7 @@ async fn queue_chunks(
     hints: &SttHints,
     tx: &mpsc::Sender<LiveEvent>,
     finished: &Arc<AtomicU64>,
+    streak: &mut ErrorStreak,
 ) {
     while pending.len() < MAX_IN_FLIGHT
         && let Some((channel, start, end, samples)) = waiting.pop_front()
@@ -1289,6 +1303,7 @@ async fn queue_chunks(
         && let Some((_, start, end, _)) = waiting.pop_front()
     {
         queued -= end - start;
+        streak.dropped.push((start, end));
         let _ = tx.send(lost_speech_notice(start, end)).await;
     }
 }
@@ -1302,7 +1317,7 @@ async fn emit_lines(tx: &mpsc::Sender<LiveEvent>, lines: Vec<TranscriptLine>) {
 async fn handle_chunk_result(
     (channel, start, end, result): (u8, f64, f64, Result<String, SttError>),
     system_requests: &mut std::collections::VecDeque<f64>,
-    failing_since: &mut Option<(f64, Instant)>,
+    streak: &mut ErrorStreak,
     filter: &mut LineFilter,
     tx: &mpsc::Sender<LiveEvent>,
     error: &mut Option<String>,
@@ -1310,9 +1325,17 @@ async fn handle_chunk_result(
     if channel == 1 {
         system_requests.pop_front();
     }
+    // Only what was thrown away before this piece: later ones must not hide a silence.
+    streak.dropped.retain(|&(dropped_start, dropped_end)| {
+        let before = dropped_start < start;
+        if before {
+            streak.lost_until = streak.lost_until.max(dropped_end);
+        }
+        !before
+    });
     match result {
         Ok(text) => {
-            *failing_since = None;
+            streak.since = None;
             if !text.is_empty() {
                 let line = TranscriptLine {
                     channel,
@@ -1332,7 +1355,11 @@ async fn handle_chunk_result(
             false
         }
         Err(e) => {
-            let (first_start, first_at) = *failing_since.get_or_insert((start, Instant::now()));
+            if start - streak.lost_until >= ERROR_GAP {
+                streak.since = None;
+            }
+            streak.lost_until = streak.lost_until.max(end);
+            let (first_start, first_at) = *streak.since.get_or_insert((start, Instant::now()));
             if end - first_start >= MAX_ERROR_STREAK.as_secs_f64()
                 || first_at.elapsed() >= MAX_ERROR_STREAK
             {
@@ -1359,7 +1386,7 @@ async fn batch_task(
     let mut pending = Pending::new();
     let mut waiting: std::collections::VecDeque<BatchChunk> = std::collections::VecDeque::new();
     let mut system_requests: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
-    let mut failing_since: Option<(f64, Instant)> = None;
+    let mut streak = ErrorStreak::default();
     let mut error = None;
     loop {
         if (*stop.borrow() || input.is_closed()) && input.is_empty() {
@@ -1369,10 +1396,10 @@ async fn batch_task(
             biased;
             result = pending.next(), if !pending.is_empty() => {
                 if let Some(done) = result {
-                    if !handle_chunk_result(done, &mut system_requests, &mut failing_since, &mut filter, &tx, &mut error).await {
+                    if !handle_chunk_result(done, &mut system_requests, &mut streak, &mut filter, &tx, &mut error).await {
                         break;
                     }
-                    queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx, &finished).await;
+                    queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx, &finished, &mut streak).await;
                     let earliest = earliest_system(&system_requests, &waiting, &chunks);
                     emit_lines(&tx, filter.tick(chunks.now(), earliest, open_only_system_end(&system_requests, &waiting, &chunks))).await;
                 }
@@ -1382,7 +1409,7 @@ async fn batch_task(
                 let pcm: Vec<i16> = block.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
                 waiting.extend(chunks.push(&pcm));
                 for channel in (0u8..).zip(chunks.take_opened()).filter_map(|(c, opened)| opened.then_some(c)) { let _ = tx.send(LiveEvent::SpeechStarted { channel }).await; }
-                queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx, &finished).await;
+                queue_chunks(&mut pending, &mut waiting, &mut system_requests, &config, &filter, &hints, &tx, &finished, &mut streak).await;
                 let earliest = earliest_system(&system_requests, &waiting, &chunks);
                 emit_lines(&tx, filter.tick(chunks.now(), earliest, open_only_system_end(&system_requests, &waiting, &chunks))).await;
             } }
@@ -1399,13 +1426,14 @@ async fn batch_task(
             &hints,
             &tx,
             &finished,
+            &mut streak,
         )
         .await;
         while let Some(done) = pending.next().await {
             if !handle_chunk_result(
                 done,
                 &mut system_requests,
-                &mut failing_since,
+                &mut streak,
                 &mut filter,
                 &tx,
                 &mut error,
@@ -1423,6 +1451,7 @@ async fn batch_task(
                 &hints,
                 &tx,
                 &finished,
+                &mut streak,
             )
             .await;
             let earliest = earliest_system(&system_requests, &waiting, &chunks);
@@ -2137,6 +2166,108 @@ mod tests {
             open_only_system_end(&in_flight, &none_waiting(), &chunks),
             None
         );
+    }
+
+    async fn fail(streak: &mut ErrorStreak, channel: u8, start: f64, end: f64) -> bool {
+        answer(
+            streak,
+            channel,
+            start,
+            end,
+            Err(SttError::Protocol("down".into())),
+        )
+        .await
+    }
+
+    async fn answer(
+        streak: &mut ErrorStreak,
+        channel: u8,
+        start: f64,
+        end: f64,
+        result: Result<String, SttError>,
+    ) -> bool {
+        let (tx, _rx) = mpsc::channel(8);
+        handle_chunk_result(
+            (channel, start, end, result),
+            &mut Default::default(),
+            streak,
+            &mut LineFilter::default(),
+            &tx,
+            &mut None,
+        )
+        .await
+    }
+
+    /// Throws away whole waiting pieces through `queue_chunks`, with every slot taken.
+    async fn throw_away(streak: &mut ErrorStreak, pieces: &[(f64, f64)]) {
+        let mut pending = Pending::new();
+        for _ in 0..MAX_IN_FLIGHT {
+            pending.push_back(Box::pin(std::future::pending()));
+        }
+        let mut waiting: std::collections::VecDeque<BatchChunk> = pieces
+            .iter()
+            .map(|&(start, end)| (0, start, end, Vec::new()))
+            .collect();
+        // Fills the queue over its limit so that exactly `pieces` are thrown away.
+        waiting.push_back((0, 1000.0, 1000.0 + MAX_WAITING_SECONDS, Vec::new()));
+        let (tx, _rx) = mpsc::channel(8);
+        queue_chunks(
+            &mut pending,
+            &mut waiting,
+            &mut Default::default(),
+            &ProviderConfig::new("parakeet-local", "", ""),
+            &LineFilter::default(),
+            &SttHints::default(),
+            &tx,
+            &Arc::default(),
+            streak,
+        )
+        .await;
+        assert_eq!(waiting.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failures_with_silence_between_them_do_not_end_the_recording() {
+        let mut streak = ErrorStreak::default();
+        assert!(fail(&mut streak, 0, 0.0, 1.0).await);
+        assert!(fail(&mut streak, 0, 61.0, 62.0).await);
+    }
+
+    #[tokio::test]
+    async fn a_later_thrown_away_piece_does_not_hide_the_silence() {
+        let mut streak = ErrorStreak::default();
+        throw_away(&mut streak, &[(70.0, 71.0)]).await;
+        assert!(fail(&mut streak, 0, 0.0, 1.0).await);
+        assert!(fail(&mut streak, 0, 61.0, 62.0).await);
+    }
+
+    #[tokio::test]
+    async fn failures_without_a_gap_end_the_recording_after_a_minute() {
+        for channels in [1_u8, 2] {
+            let mut streak = ErrorStreak::default();
+            for n in 0..5_u8 {
+                let start = f64::from(n) * 12.0;
+                assert!(fail(&mut streak, n % channels, start, start + 8.0).await);
+            }
+            assert!(!fail(&mut streak, 0, 60.0, 68.0).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_restarts_the_count() {
+        let mut streak = ErrorStreak::default();
+        assert!(fail(&mut streak, 0, 0.0, 15.0).await);
+        assert!(answer(&mut streak, 0, 20.0, 35.0, Ok(String::new())).await);
+        assert!(fail(&mut streak, 0, 40.0, 55.0).await);
+        assert!(fail(&mut streak, 0, 56.0, 70.0).await);
+    }
+
+    #[tokio::test]
+    async fn thrown_away_pieces_between_two_failures_do_not_restart_the_count() {
+        let mut streak = ErrorStreak::default();
+        assert!(fail(&mut streak, 0, 0.0, 15.0).await);
+        throw_away(&mut streak, &[(16.0, 30.0), (31.0, 45.0), (46.0, 60.0)]).await;
+        assert!(!fail(&mut streak, 0, 61.0, 70.0).await);
     }
 
     fn none_waiting() -> std::collections::VecDeque<BatchChunk> {
