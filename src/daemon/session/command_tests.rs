@@ -9155,6 +9155,34 @@ async fn meetings_speaker_stats_reads_stored_meeting() {
 }
 
 #[tokio::test]
+async fn agent_cannot_leave_interviewer_mode() {
+    let d = daemon();
+    let set = |mode: &'static str, origin: Option<&'static str>| {
+        let d = &d;
+        async move {
+            let args = json!({"key": "meeting_mode", "value": mode});
+            d.handle("settings.set", args, origin).await
+        }
+    };
+    for mode in ["general", "team_meeting", "interviewer", "interviewer"] {
+        set(mode, Some("mcp")).await.unwrap();
+    }
+    for mode in ["general", "interview", "team_meeting"] {
+        let refused = set(mode, Some("mcp")).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("Only the user")),
+            "{mode}: {refused:?}"
+        );
+        let now = d.inner.lock().settings.meeting_mode;
+        assert_eq!(now, MeetingMode::Interviewer, "{mode}");
+    }
+    let pace = json!({"key": "text_scale", "value": 120});
+    d.handle("settings.set", pace, Some("mcp")).await.unwrap();
+    set("general", None).await.unwrap();
+    set("team_meeting", Some("mcp")).await.unwrap();
+}
+
+#[tokio::test]
 async fn agent_origin_is_read_only_and_keeps_interviews_local() {
     let d = daemon();
     let (meeting, other) = {

@@ -1965,6 +1965,7 @@ Tools: `meeting_status`, `transcript_get`, `current_answer`, `ask`,
 - `record_start` is refused unless you turn on "Let AI agents start
   recording"; agents cannot change that setting, the API key, or give
   interview consent.
+- `settings_set` can switch Interviewer mode on, but only you can switch it off.
 - `items_update`, `items_create` and `speakers_rename` are refused unless you
   turn on "Let AI agents change items and speaker names". They never delete,
   and in an interview they cannot write an assessment of the candidate, not
