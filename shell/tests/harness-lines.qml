@@ -674,6 +674,8 @@ ShellRoot {
                 c.backToLatest();
             } else if (root.phase === 100) {
                 root.out.reloadFindsStoredSpeaker = c.lastSpeaker === "Alex";
+                c.onEvent({ event: "session.reset" });
+                root.out.resetForgetsSpeaker = c.lastSpeaker === "";   // #235
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }
