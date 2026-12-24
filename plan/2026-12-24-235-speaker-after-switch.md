@@ -60,7 +60,8 @@ Revert the commit; nothing stored changes.
 
 ## Deviations
 
-None yet.
+- Design, a correction and no change to the code: a split is applied after the recording has ended, not while the call
+  goes on. The rejected option stays rejected: the last part belongs to the same call, so the name should stay.
 
 ## Evidence
 
@@ -72,3 +73,5 @@ None yet.
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted)
+- claude-diff r1: 1 finding
+- claude-diff r1 F1 the reason for the rejected option is wrong: a split changes the id after the recording, not during it => fixed (plan, Deviations)
