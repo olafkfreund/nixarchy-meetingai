@@ -300,6 +300,7 @@ Item {
     function resetSession() {
         root.rowsEpoch++;
         lines.clear();
+        root.lastSpeaker = "";
         root.quote = null;
         root.viewingPast = false; root.pastNew = 0;
         root.staleTurn = -1;
