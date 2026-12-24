@@ -88,6 +88,7 @@ Revert the commits; nothing stored changes.
 - 2 red: the lines part of `smoke.sh` on 3629533, with the checks added after the review → FAIL: reloadShowsEachLineOnce, reloadKeepsCorrection
 - 2: the lines part of `smoke.sh` → rc 0
 - O1: the full Rust suite, clippy and fmt on 3629533 → rc 0, 1142 library tests listed
+- O2: `lint.sh` and the whole `smoke.sh`, lines and drop parts included, on aaf6a56 → rc 0
 
 ## Review triage
 
@@ -97,3 +98,6 @@ Revert the commits; nothing stored changes.
 - claude-diff r1 F2 a correction, bookmark or rename during a fetch of several pages is lost => fixed (shell/Client.qml)
 - claude-diff r1 F3 the comment and the deviation claim too much for rows without an id => fixed (wording)
 - claude-diff r1 F4 a lasting error logs about 10 warnings per second => rejected: it stops with the cause, and it shows how long the daemon was unreachable
+- claude-diff r2: 2 findings
+- claude-diff r2 F1 the evidence lacks the whole smoke and lint results => fixed (plan)
+- claude-diff r2 F2 the name for "who asked" can be an older speaker after a reload in which someone speaks => rejected: older than this change and outside O2
