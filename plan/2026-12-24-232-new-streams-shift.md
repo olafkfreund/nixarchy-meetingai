@@ -61,9 +61,16 @@ Revert the commit; nothing stored changes.
 
 ## Deviations
 
-None yet.
+- Step 1: the test of O2 is in `system_audio.rs`, next to the fake recorder it needs. `listen.rs` only gets a test
+  helper that returns the backlog.
 
 ## Evidence
+
+- 1 red: `cargo test --lib -- new_streams` on the old code → 2 failed: paused 638 ms, 593 ms late
+- 1: `cargo test --lib -- audio::capture speech::session` → 93 passed
+- 1: `cargo test --lib -- the_start_of` → passes on the old code too, fails when a stream joins the mix only after its recorder settled
+- O1: `cargo test --lib -- new_streams_do_not_hold_up_the_mix` → ok
+- O2: `cargo test --lib -- new_streams_leave_the_system_side_level` → ok
 
 ## Review triage
 

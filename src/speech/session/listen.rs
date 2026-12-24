@@ -913,6 +913,15 @@ impl ListenSession {
     pub(crate) fn feed_at(&mut self, ms: u64, mic: &[f32]) -> Vec<SessionEvent> {
         self.feed(self.started_at + Duration::from_millis(ms), mic, &[])
     }
+
+    /// Both sides at the current time. Returns how much system audio waits to be sent on.
+    pub(crate) fn feed_both_now(&mut self, mic: &[f32], sys: &[f32]) -> usize {
+        if !self.assembler.sys_enabled {
+            self.assembler.configure_system(true);
+        }
+        self.feed(Instant::now(), mic, sys);
+        self.assembler.sys_queue.len()
+    }
 }
 
 /// Decode a base64 WAV recording and transcribe it with the given provider.

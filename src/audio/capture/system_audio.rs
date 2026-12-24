@@ -884,7 +884,8 @@ pub(crate) struct MixOps {
 const RESTART_WINDOW: Duration = Duration::from_secs(10);
 
 struct Stream {
-    recorder: Recorder,
+    /// None while it starts: its audio is mixed from the first sample on.
+    recorder: Option<Recorder>,
     queue: Arc<Mutex<SampleQueue>>,
     pending: std::collections::VecDeque<f32>,
     restarted_at: Option<Instant>,
@@ -909,10 +910,11 @@ struct MixShared {
 
 /// Per-stream capture: one recorder per non-excluded stream on the captured sink, mixed on the
 /// wall clock into the system queue. The lock on the shared state is never held while `pactl`
-/// runs or a recorder starts, so the session's pump never waits on the audio server.
+/// runs or a recorder starts, so neither the session's pump nor the mix waits on the audio server.
 struct Mix {
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    /// The watcher (streams and recorders) and the mixer.
+    threads: Vec<JoinHandle<()>>,
     shared: Arc<Mutex<MixShared>>,
     subscriber: Option<Child>,
     /// The echo gate's whole-sink reference queue, when the gate is on.
@@ -1097,7 +1099,7 @@ impl MixCtx {
             let dead: Vec<u32> = s
                 .streams
                 .iter_mut()
-                .filter_map(|(i, st)| (!st.recorder.running()).then_some(*i))
+                .filter_map(|(i, st)| (!st.recorder.as_mut()?.running()).then_some(*i))
                 .collect();
             (s.generation, dead)
         };
@@ -1158,31 +1160,69 @@ impl MixCtx {
                 }
             }
         }
-        let mut started = Vec::new();
         for (index, restarted_at) in to_start {
             let queue = Arc::new(Mutex::new(SampleQueue::new(
                 crate::audio::SAMPLE_RATE as usize * 2,
             )));
-            match spawn_stream_recorder(&self.program, index, Arc::clone(&queue)) {
-                Ok(recorder) => started.push((
+            // In the mix before the recorder settles: later, its first audio would be too old.
+            let replaced = {
+                let mut s = lock(shared);
+                if s.held || s.generation != generation {
+                    return;
+                }
+                s.streams.insert(
                     index,
                     Stream {
-                        recorder,
-                        queue,
+                        recorder: None,
+                        queue: Arc::clone(&queue),
                         pending: std::collections::VecDeque::new(),
                         restarted_at,
                     },
-                )),
+                )
+            };
+            drop(replaced);
+            let recorder = match spawn_stream_recorder(&self.program, index, queue) {
+                Ok(recorder) => Some(recorder),
                 // A short sound (a notification) can end before its recorder settles: only a
                 // stream that is still there is a failure.
-                Err(_) if !self.still_listed(index, sink.0) => {}
+                Err(_) if !self.still_listed(index, sink.0) => None,
                 Err(e) => return self.fall_back(shared, &format!("stream {index}: {e}")),
+            };
+            let mut s = lock(shared);
+            if s.held || s.generation != generation {
+                drop(s); // paused meanwhile: the recorder ends outside the lock
+                return;
+            }
+            match (recorder, s.streams.get_mut(&index)) {
+                (Some(recorder), Some(stream)) => stream.recorder = Some(recorder),
+                _ => drop(s.streams.remove(&index)),
             }
         }
-        let mut s = lock(shared);
-        if !s.held && s.generation == generation {
-            s.streams.extend(started);
-        }
+    }
+}
+
+/// One step of the mixer: what all streams recorded in `elapsed` seconds goes into the queue.
+/// `carry` keeps the fraction of a sample.
+fn mix(shared: &Mutex<MixShared>, out: &Mutex<SampleQueue>, elapsed: f64, carry: &mut f64) {
+    let mut s = lock(shared);
+    // The clock decides how much to emit; an empty set (only excluded apps playing), a pause
+    // or the fallback emits nothing from the mix.
+    if s.held || s.fell_back || s.streams.is_empty() {
+        *carry = 0.0;
+        return;
+    }
+    let exact = elapsed * f64::from(crate::audio::SAMPLE_RATE) + *carry;
+    let due = exact.floor() as usize;
+    *carry = exact - due as f64;
+    for st in s.streams.values_mut() {
+        let fresh = SampleQueue::take_from(&st.queue, usize::MAX);
+        st.pending.extend(fresh);
+    }
+    let mut pending: Vec<_> = s.streams.values_mut().map(|st| &mut st.pending).collect();
+    let mixed = mix_step(&mut pending, due);
+    // Still under the lock, so nothing is mixed after a pause or the fallback has begun.
+    if let Ok(mut queue) = out.lock() {
+        queue.push_live(&mixed);
     }
 }
 
@@ -1256,13 +1296,30 @@ impl Mix {
             reference: reference.clone(),
             dead: Arc::clone(&dead),
         };
-        let thread = {
+        let mixer = {
+            let (stop, shared) = (Arc::clone(&stop), Arc::clone(&shared));
+            let out = Arc::clone(&ctx.out);
+            thread::spawn(move || {
+                let mut last = Instant::now();
+                let mut carry = 0.0_f64;
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                    let now = Instant::now();
+                    mix(
+                        &shared,
+                        &out,
+                        now.duration_since(last).as_secs_f64(),
+                        &mut carry,
+                    );
+                    last = now;
+                }
+            })
+        };
+        let watcher = {
             let (stop, shared) = (Arc::clone(&stop), Arc::clone(&shared));
             thread::spawn(move || {
                 let mut sink = first;
                 let mut next_list = Instant::now() + ctx.ops.poll;
-                let mut last_tick = Instant::now();
-                let mut carry = 0.0_f64;
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(20));
                     let now = Instant::now();
@@ -1276,31 +1333,6 @@ impl Mix {
                         woke.swap(false, Ordering::AcqRel),
                         due_list,
                     );
-                    // The clock decides how much to emit; an empty set (only excluded apps
-                    // playing), a pause or the fallback emits nothing from the mix.
-                    let now = Instant::now();
-                    let elapsed = now.duration_since(last_tick).as_secs_f64();
-                    last_tick = now;
-                    let mixed = {
-                        let mut s = lock(&shared);
-                        if s.held || s.fell_back || s.streams.is_empty() {
-                            carry = 0.0;
-                            continue;
-                        }
-                        let exact = elapsed * f64::from(crate::audio::SAMPLE_RATE) + carry;
-                        let due = exact.floor() as usize;
-                        carry = exact - due as f64;
-                        for st in s.streams.values_mut() {
-                            let fresh = SampleQueue::take_from(&st.queue, usize::MAX);
-                            st.pending.extend(fresh);
-                        }
-                        let mut pending: Vec<_> =
-                            s.streams.values_mut().map(|st| &mut st.pending).collect();
-                        mix_step(&mut pending, due)
-                    };
-                    if let Ok(mut queue) = ctx.out.lock() {
-                        queue.push_live(&mixed);
-                    }
                 }
             })
         };
@@ -1308,7 +1340,7 @@ impl Mix {
         Ok((
             Self {
                 stop,
-                thread: Some(thread),
+                threads: vec![watcher, mixer],
                 shared,
                 subscriber,
                 reference,
@@ -1326,7 +1358,7 @@ impl Mix {
         if self.dead.load(Ordering::Acquire) {
             return false;
         }
-        lock(&self.shared).held || self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        lock(&self.shared).held || !self.threads.iter().any(JoinHandle::is_finished)
     }
 
     /// The reference queue, only while its recorder runs: otherwise the gate judges the mix.
@@ -1394,7 +1426,7 @@ impl Mix {
 impl Drop for Mix {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
         if let Some(child) = self.subscriber.as_mut() {
@@ -1969,7 +2001,7 @@ while :; do printf "$p" || exit; sleep 0.004; done"#,
 
     /// A fake `parec` for per-stream capture: records its arguments per target in `dir`, counts
     /// runs, and streams a constant per target (stream 1: 0.25, stream 2: 0.5, 5: 0.25, the
-    /// whole sink: 0.125). `die_now` exits at once; `die_late` exits after 0.4 s every run.
+    /// whole sink: 0.125; stream 6: one sample of 0.25, then silence, faster than real time). `die_now` exits at once; `die_late` exits after 0.4 s every run.
     fn fake_streams(name: &str, die_now: &str, die_late: &str) -> (PathBuf, PathBuf) {
         let stem = format!(
             "fake-streams-{name}-{}-{}",
@@ -1995,8 +2027,10 @@ echo "${{6:-$5}}" >> "$d/launches"
 [ -f "$d/refuse" ] && exit 1
 case "$n" in 1|5) v='\000\000\200\076';; 2) v='\000\000\000\077';; device) v='\000\000\000\076';; *) v='\000\000\000\000';; esac
 i=0
+[ "$n" = 6 ] && printf '\000\000\200\076' && v="$v$v$v$v$v$v$v$v$v$v$v$v$v$v$v$v"
 while :; do
   printf "$v$v$v$v$v$v$v$v$v$v$v$v$v$v$v$v"
+  [ "$n" = 6 ] && sleep 0.012
   sleep 0.002
   i=$((i + 1))
   [ "$n" = '{die_late}' ] && [ $i -gt 100 ] && exit 0
@@ -2094,6 +2128,62 @@ done
             (0, 0, 0)
         );
         assert!(audio.is_running() && audio.take_notice().is_none());
+    }
+
+    /// One playing stream, then three more at once, each with a recorder that takes 200 ms to settle.
+    fn three_more_streams(name: &str) -> SystemAudio {
+        let (script, dir) = fake_streams(name, "", "");
+        let list = listing(&[input(1, 7, "Zoom")]);
+        let audio = excluding(&script, &list, None, Duration::from_millis(100));
+        wait_until(|| runs_of(&dir, "1") == 1);
+        drain_for(&audio, Duration::from_millis(400));
+        let all = [1, 11, 12, 13].map(|i| input(i, 7, "Zoom"));
+        *list.lock().unwrap() = Ok(format!("[{}]", all.join(",")));
+        audio
+    }
+
+    #[test]
+    fn new_streams_do_not_hold_up_the_mix() {
+        let audio = three_more_streams("flow");
+        let end = Instant::now() + Duration::from_millis(1500);
+        let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+        while Instant::now() < end {
+            if !audio.take(usize::MAX).is_empty() {
+                longest = longest.max(last.elapsed());
+                last = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // 20 ms, or three times 200 ms when the mix waits for the recorders.
+        assert!(longest < Duration::from_millis(400), "paused {longest:?}");
+    }
+
+    #[test]
+    fn new_streams_leave_the_system_side_level() {
+        let audio = three_more_streams("level");
+        audio.take(usize::MAX);
+        let mut session = crate::speech::session::ListenSession::for_test(false);
+        let start = Instant::now();
+        let (mut spoken, mut waiting) = (0, 0);
+        while start.elapsed() < Duration::from_millis(1500) {
+            thread::sleep(Duration::from_millis(20));
+            let due = start.elapsed().as_millis() as usize * 16;
+            let mic = vec![0.1; due - spoken];
+            spoken = due;
+            waiting = session.feed_both_now(&mic, &audio.take(usize::MAX));
+        }
+        // 300 ms. A pause of the mix is filled with silence, and what waited stays behind it.
+        assert!(waiting < 4800, "{} ms late", waiting / 16);
+    }
+
+    #[test]
+    fn the_start_of_a_new_stream_reaches_the_mix() {
+        let (script, dir) = fake_streams("start", "", "");
+        let list = listing(&[input(6, 7, "Zoom")]);
+        let audio = excluding(&script, &list, None, Duration::from_millis(100));
+        wait_until(|| runs_of(&dir, "6") == 1);
+        let samples = drain_for(&audio, Duration::from_millis(600));
+        assert!(samples.contains(&0.25), "the first sample was dropped");
     }
 
     #[test]
