@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 230
 tiers:
   1: "standard — a few lines of error handling with a regression test"
