@@ -72,8 +72,16 @@ Revert the commits; nothing stored changes.
 
 ## Deviations
 
-None yet.
+- Step 2: the list is not cleared at the start of the fetch, but when the first page arrives. A reply that is
+  dropped because the session changed must leave the rows alone; three earlier checks failed otherwise. Lines
+  that arrived since the request are kept. The risk named in Design (an empty list for a moment) is
+  smaller: only between the first and the last page.
 
 ## Evidence
+
+- 1 red: `cargo test --lib server::` with the loop ending at the first error → 1 failed: the client was never served
+- 1: `cargo test --lib server::` → 1 passed
+- 2 red: the lines part of `smoke.sh` → FAIL: reloadShowsEachLineOnce
+- 2: the lines part of `smoke.sh` → rc 0
 
 ## Review triage

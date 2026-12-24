@@ -97,6 +97,7 @@ Item {
     onCurrentCandidateChanged: { root.viewId = ""; root.refreshCand(); }
 
     readonly property int maxLines: 500
+    property int pageLines: 500       // lines per transcript.get of a rebuild
     property int seq: 0
     property var pending: ({})
     property int delay: 500
@@ -314,14 +315,16 @@ Item {
     // the next delta says which turn it is. Pages of 500 lines; the cap keeps the newest.
     function rebuild() {
         root.viewingPast = false; root.pastNew = 0;
-        var epoch = root.rowsEpoch;
+        var epoch = root.rowsEpoch, stored = [], old = {};
+        for (let i = 0; i < lines.count; i++) old[lines.get(i).lineId] = true;
         var page = function(after, first) {
-            root.send("transcript.get", { after_line: after, limit: root.maxLines }, function(r) {
+            root.send("transcript.get", { after_line: after, limit: root.pageLines }, function(r) {
                 var rows = r.ok && r.data ? r.data.lines : undefined;
-                if (!Array.isArray(rows) || root.rowsEpoch !== epoch) return;
-                if (first) lines.clear();
-                root.addServerRows(rows);
-                if (rows.length >= root.maxLines) page(rows[rows.length - 1].line, false);
+                if (root.rowsEpoch !== epoch || root.viewingPast || (first && !Array.isArray(rows))) return;
+                // Only now: a reply that is dropped leaves the rows alone. Lines that came since the request stay.
+                if (first) for (let i = lines.count - 1; i >= 0; i--) if (lines.get(i).lineId === "" || old[lines.get(i).lineId]) lines.remove(i);
+                stored = stored.concat(rows || []);
+                if (rows && rows.length >= root.pageLines) page(rows[rows.length - 1].line, false); else root.showStored(stored);
             });
         };
         page(0, true);
@@ -333,6 +336,17 @@ Item {
             if (n.answer === "" && n.question === "") return;
             root.now = { turn: live ? -2 : n.turn, question: String(n.question || ""), automatic: false, asker: "You", provider: String(n.provider || ""), model: String(n.model || ""), body: String(n.answer || ""), error: "", sources: JSON.stringify(n.sources || []), citeMax: Number(n.cite_max) || 0, citeNotes: Number(n.cite_notes) || 0, draftable: !live && n.draftable === true };
         });
+    }
+
+    // The stored rows go before the ones that arrived while they were fetched, each line once.
+    function showStored(rows) {
+        const ids = {};
+        for (const row of rows) ids[String(row.id)] = true;
+        for (let i = lines.count - 1; i >= 0; i--) if (ids[lines.get(i).lineId]) lines.remove(i);
+        const live = lines.count, room = root.maxLines - live;
+        if (room <= 0) return;
+        root.addServerRows(rows.slice(-room));
+        lines.move(0, lines.count - live, live);
     }
 
     // transcript.get rows, as stored

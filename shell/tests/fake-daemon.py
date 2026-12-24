@@ -1212,7 +1212,7 @@ class Handler(socketserver.StreamRequestHandler):
                     m = hit["meeting"] if hit else m
                     rows = [r for r in LINE_ROWS if r["meeting"] == m] if hit else []
                 else:
-                    rows = [r for r in LINE_ROWS if r["meeting"] == m and r["line"] > (args.get("after_line") or 0)]
+                    rows = [r for r in LINE_ROWS if r["meeting"] == m and r["line"] > (args.get("after_line") or 0)][:args.get("limit") or None]
                 data = {"meeting": m, "lines": [{k: v for k, v in r.items() if k not in ("meeting", "shortened")} for r in rows]}
             elif lines_mode and cmd == "bookmarks.list":
                 m = str(req.get("args", {}).get("meeting") or state.get("meeting") or "1")
