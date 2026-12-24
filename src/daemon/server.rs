@@ -29,17 +29,30 @@ pub async fn serve(path: &Path, daemon: Arc<Daemon>) -> std::io::Result<()> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let result = loop {
-        tokio::select! {
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => { tokio::spawn(client(stream, daemon.clone())); }
-                Err(error) => break Err(error),
-            },
-            () = daemon.shutdown.notified() => break Ok(()),
-        }
-    };
+    let accept = || async { listener.accept().await.map(|(stream, _)| stream) };
+    accept_clients(accept, &daemon).await;
     let _ = std::fs::remove_file(path);
-    result
+    Ok(())
+}
+
+/// Serve every accepted client until the daemon shuts down.
+async fn accept_clients<F: Future<Output = std::io::Result<UnixStream>>>(
+    mut accept: impl FnMut() -> F,
+    daemon: &Arc<Daemon>,
+) {
+    loop {
+        tokio::select! {
+            accepted = accept() => match accepted {
+                Ok(stream) => { tokio::spawn(client(stream, daemon.clone())); }
+                // Too many open files, for example: ending here would end a running recording.
+                Err(error) => {
+                    tracing::warn!(%error, "could not accept a connection");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            },
+            () = daemon.shutdown.notified() => break,
+        }
+    }
 }
 
 pub(super) async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
@@ -150,4 +163,57 @@ pub(super) async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
     }
     forward.abort();
     writer.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_accept_does_not_end_the_daemon() {
+        let root = std::env::temp_dir().join(format!("nm-accept-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let daemon = Daemon::new(super::super::session::Options {
+            db_path: root.join("t.db"),
+            vault_dir: root.clone(),
+            capture: false,
+        })
+        .unwrap();
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let mut results = vec![
+            Ok(theirs),
+            Err(std::io::Error::other("too many open files")),
+            Err(std::io::Error::other("too many open files")),
+        ];
+        let accepting = accept_clients(
+            || {
+                let result = results.pop();
+                async move {
+                    match result {
+                        Some(result) => result,
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+            &daemon,
+        );
+        let asking = async {
+            ours.write_all(b"{\"id\":\"1\",\"cmd\":\"state.get\"}\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut ours)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            daemon.shutdown.notify_one();
+            line
+        };
+        let both = async { tokio::join!(accepting, asking).1 };
+        let line = tokio::time::timeout(std::time::Duration::from_secs(20), both)
+            .await
+            .expect("a client is served after two failed accepts");
+        assert!(!line.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
