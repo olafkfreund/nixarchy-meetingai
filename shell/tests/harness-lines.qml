@@ -7,6 +7,7 @@ ShellRoot {
     property int phase: 0
     property var out: ({})
     property string itemWas: ""   // #216: an item's text before the refused edit
+    property var stored: []
 
     function find(it, name, depth) {
         if (!it || !it.visible || (depth || 0) > 60) return null;
@@ -644,6 +645,26 @@ ShellRoot {
                 root.out.refusalKeepsAnswering = c.answering && c.awaitingStart && c.transcript.get(c.transcript.count - 1).body.indexOf("typed note") >= 0;
                 c.askReply(c.askSeq)({ ok: false, error: "this one failed" });
                 root.out.ownFailureInNow = c.now.error === "this one failed" && !c.answering;
+                c.send("session.restore", { id: "1" });   // three stored lines
+            } else if (root.phase === 94) {
+                c.pageLines = 2;
+                c.rebuild();
+                c.onEvent({ event: "transcript.final", who: "mic", text: "said before the first page", t0: 890, t1: 891, id: "line-early" });
+                // Answered between the first and the second page: a line that is stored already, and one that is not yet.
+                c.send("transcript.get", { after_line: 0 }, function(r) {
+                    root.stored = r.data.lines.map(l => l.id);
+                    const last = r.data.lines[r.data.lines.length - 1];
+                    c.onEvent({ event: "transcript.final", who: last.who, text: last.text, t0: last.t0, t1: last.t1, id: last.id });
+                    c.onEvent({ event: "transcript.final", who: "mic", text: "said during the reload", t0: 900, t1: 901, id: "line-live" });
+                    c.onEvent({ event: "transcript.edited", id: r.data.lines[0].id, text: "corrected during the reload", edited: true, heard: "" });
+                });
+            } else if (root.phase === 96) {
+                root.out.reloadKeepsCorrection = c.transcript.get(0).body === "corrected during the reload";
+                c.onEvent({ event: "transcript.final", who: "system", text: "late event", t0: 1, t1: 2, id: root.stored[0] });   // fetched already
+                const shown = [];
+                for (let i = 0; i < c.transcript.count; i++) shown.push(c.transcript.get(i).lineId);
+                root.out.reloadShowsEachLineOnce = root.stored.length > 2 && JSON.stringify(shown) === JSON.stringify(root.stored.concat("line-early", "line-live"));
+                if (!root.out.reloadShowsEachLineOnce) console.log("RELOAD " + JSON.stringify([root.stored, shown]));
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }
