@@ -12827,8 +12827,18 @@ async fn agent_writes_pass_the_guard_after_a_switch_to_interviewer_mode() {
         .await
         .unwrap_err();
     assert_eq!(err, guard::WITHHELD);
-    // Once it is not the running meeting, its saved mode (General) decides.
+    // The recording's end changes nothing: the meeting was saved as General (#226).
     d.inner.lock().meeting_id = None;
+    let after = d
+        .handle("items.create", create.clone(), Some("agent"))
+        .await;
+    assert_eq!(after.unwrap_err(), guard::WITHHELD);
+    let plain = json!({"meeting": create["meeting"], "kind": "action", "text": "send the agenda"});
+    d.handle("items.create", plain, Some("agent"))
+        .await
+        .unwrap();
+    // Only the user can leave the mode.
+    d.inner.lock().settings.meeting_mode = MeetingMode::General;
     d.handle("items.create", create, Some("agent"))
         .await
         .unwrap();

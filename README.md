@@ -1969,7 +1969,9 @@ Tools: `meeting_status`, `transcript_get`, `current_answer`, `ask`,
 - `items_update`, `items_create` and `speakers_rename` are refused unless you
   turn on "Let AI agents change items and speaker names". They never delete,
   and in an interview they cannot write an assessment of the candidate, not
-  even as a speaker name.
+  even as a speaker name. While Interviewer mode is on, or a
+  candidate is linked, this holds for every meeting, and a date such as 9/12
+  counts as a score; agents should write 2026-12-09.
 - Local-only interviews are invisible to agents. While one is open,
   `meeting_status` says only whether a recording is running.
 - The overlay shows a quiet notice when an agent records or asks something.

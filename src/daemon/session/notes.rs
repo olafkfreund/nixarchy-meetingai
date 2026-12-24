@@ -429,8 +429,9 @@ impl Daemon {
         {
             return Err(format!("Agents cannot set {key}."));
         }
-        let interview = (g.meeting_id.as_deref() == Some(meeting) && Self::guarded(g))
-            || candidates::is_interview(c, meeting).map_err(|e| e.to_string())?;
+        // For every meeting: an ended recording may still be stored in the mode it began in (#226).
+        let interview =
+            Self::guarded(g) || candidates::is_interview(c, meeting).map_err(|e| e.to_string())?;
         if interview {
             let said = candidates::said(c, meeting);
             if texts
