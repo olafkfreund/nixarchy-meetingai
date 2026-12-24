@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 235
 tiers:
   1: "standard — one line of display logic with a regression check, in three files"
@@ -65,3 +65,5 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: not obtained (quota_exhausted)
