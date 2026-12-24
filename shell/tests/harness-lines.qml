@@ -656,8 +656,11 @@ ShellRoot {
                     const last = r.data.lines[r.data.lines.length - 1];
                     c.onEvent({ event: "transcript.final", who: last.who, text: last.text, t0: last.t0, t1: last.t1, id: last.id });
                     c.onEvent({ event: "transcript.final", who: "mic", text: "said during the reload", t0: 900, t1: 901, id: "line-live" });
+                    c.onEvent({ event: "transcript.edited", id: r.data.lines[0].id, text: "corrected during the reload", edited: true, heard: "" });
                 });
             } else if (root.phase === 96) {
+                root.out.reloadKeepsCorrection = c.transcript.get(0).body === "corrected during the reload";
+                c.onEvent({ event: "transcript.final", who: "system", text: "late event", t0: 1, t1: 2, id: root.stored[0] });   // fetched already
                 const shown = [];
                 for (let i = 0; i < c.transcript.count; i++) shown.push(c.transcript.get(i).lineId);
                 root.out.reloadShowsEachLineOnce = root.stored.length > 2 && JSON.stringify(shown) === JSON.stringify(root.stored.concat("line-early", "line-live"));

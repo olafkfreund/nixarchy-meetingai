@@ -315,16 +315,16 @@ Item {
     // the next delta says which turn it is. Pages of 500 lines; the cap keeps the newest.
     function rebuild() {
         root.viewingPast = false; root.pastNew = 0;
-        var epoch = root.rowsEpoch, stored = [], old = {};
+        var epoch = root.rowsEpoch, shown = {}, old = {};
         for (let i = 0; i < lines.count; i++) old[lines.get(i).lineId] = true;
         var page = function(after, first) {
             root.send("transcript.get", { after_line: after, limit: root.pageLines }, function(r) {
                 var rows = r.ok && r.data ? r.data.lines : undefined;
-                if (root.rowsEpoch !== epoch || root.viewingPast || (first && !Array.isArray(rows))) return;
-                // Only now: a reply that is dropped leaves the rows alone. Lines that came since the request stay.
+                if (root.rowsEpoch !== epoch || root.viewingPast || !Array.isArray(rows)) return;
+                // Only now: a reply that is dropped leaves the rows alone. Spoken lines stored since the request stay.
                 if (first) for (let i = lines.count - 1; i >= 0; i--) if (lines.get(i).lineId === "" || old[lines.get(i).lineId]) lines.remove(i);
-                stored = stored.concat(rows || []);
-                if (rows && rows.length >= root.pageLines) page(rows[rows.length - 1].line, false); else root.showStored(stored);
+                root.showStored(rows, shown);
+                if (rows.length >= root.pageLines) page(rows[rows.length - 1].line, false);
             });
         };
         page(0, true);
@@ -338,15 +338,19 @@ Item {
         });
     }
 
-    // The stored rows go before the ones that arrived while they were fetched, each line once.
-    function showStored(rows) {
+    // Puts a page of stored rows before the lines that arrived during the fetch, each line once. shown: ids of the pages so far.
+    function showStored(rows, shown) {
         const ids = {};
         for (const row of rows) ids[String(row.id)] = true;
-        for (let i = lines.count - 1; i >= 0; i--) if (ids[lines.get(i).lineId]) lines.remove(i);
-        const live = lines.count, room = root.maxLines - live;
-        if (room <= 0) return;
-        root.addServerRows(rows.slice(-room));
-        lines.move(0, lines.count - live, live);
+        let live = 0;
+        for (let i = lines.count - 1; i >= 0 && !shown[lines.get(i).lineId]; i--) {
+            if (ids[lines.get(i).lineId]) lines.remove(i); else live++;
+        }
+        Object.assign(shown, ids);
+        if (live >= root.maxLines) return;
+        const page = rows.slice(live - root.maxLines);
+        root.addServerRows(page);
+        lines.move(lines.count - page.length - live, lines.count - live, live);
     }
 
     // transcript.get rows, as stored
@@ -409,6 +413,8 @@ Item {
                 break;
             }
         }
+        // A reload can have fetched this line before its event arrived.
+        if (!partial && ev.id) for (let i = lines.count - 1; i >= 0; i--) if (lines.get(i).lineId === String(ev.id)) return;
         root.addRow(String(ev.who || ""), String(ev.speaker || ""), String(ev.text || ""), partial, -1, ev.t0, ev.t1, { lineId: ev.id, speakerKey: ev.speaker_key, edited: ev.edited, heard: ev.heard, bookmarked: ev.bookmarked, shortened: ev.shortened });
     }
 

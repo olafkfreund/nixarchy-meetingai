@@ -73,15 +73,27 @@ Revert the commits; nothing stored changes.
 ## Deviations
 
 - Step 2: the list is not cleared at the start of the fetch, but when the first page arrives. A reply that is
-  dropped because the session changed must leave the rows alone; three earlier checks failed otherwise. Lines
-  that arrived since the request are kept. The risk named in Design (an empty list for a moment) is
-  smaller: only between the first and the last page.
+  dropped because the session changed must leave the rows alone; three earlier checks failed otherwise.
+  Spoken lines stored since the request are kept. Rows without an id (notices, errors, questions) are
+  cleared, as before.
+- Step 2, after the review: each page is shown as it arrives, before the lines spoken meanwhile, instead of
+  all pages at the end. Otherwise a correction made during the fetch is lost. A line whose event arrives
+  after the fetch already brought it is not added again.
 
 ## Evidence
 
 - 1 red: `cargo test --lib server::` with the loop ending at the first error → 1 failed: the client was never served
 - 1: `cargo test --lib server::` → 1 passed
 - 2 red: the lines part of `smoke.sh` → FAIL: reloadShowsEachLineOnce
+- 2 red: the lines part of `smoke.sh` on 3629533, with the checks added after the review → FAIL: reloadShowsEachLineOnce, reloadKeepsCorrection
 - 2: the lines part of `smoke.sh` → rc 0
+- O1: the full Rust suite, clippy and fmt on 3629533 → rc 0, 1142 library tests listed
 
 ## Review triage
+
+- codex-diff: not obtained (out of quota)
+- claude-diff r1: 4 findings
+- claude-diff r1 F1 a line can still be shown twice when its event follows the reply that has it => fixed (shell/Client.qml)
+- claude-diff r1 F2 a correction, bookmark or rename during a fetch of several pages is lost => fixed (shell/Client.qml)
+- claude-diff r1 F3 the comment and the deviation claim too much for rows without an id => fixed (wording)
+- claude-diff r1 F4 a lasting error logs about 10 warnings per second => rejected: it stops with the cause, and it shows how long the daemon was unreachable
