@@ -66,7 +66,7 @@ Revert the commit; nothing stored changes.
 
 ## Deviations
 
-None yet.
+- Step 1, after the review: the lines part of `smoke.sh` may take 90 s instead of 60. The new checks bring it to 50 s.
 
 ## Evidence
 
@@ -79,3 +79,6 @@ None yet.
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted)
+- claude-diff r1: 2 findings
+- claude-diff r1 F1 the lines part needs 50 s under a limit of 60, too little slack on a slow host => fixed (shell/tests/smoke.sh)
+- claude-diff r1 F2 after a switch to a meeting without a named remote line the name can be from the previous meeting => rejected: older than this change and outside O1 and O2
