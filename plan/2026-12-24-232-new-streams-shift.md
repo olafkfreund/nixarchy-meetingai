@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 232
 spec: spec/2026-12-24-232-new-streams-shift.md
 tiers:
@@ -66,3 +66,5 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: not obtained (quota_exhausted)
