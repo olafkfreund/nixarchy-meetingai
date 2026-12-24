@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 232
 intent: intent/2026-12-24-232-new-streams-shift.md
 ---
