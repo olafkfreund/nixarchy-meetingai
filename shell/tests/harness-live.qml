@@ -213,7 +213,21 @@ ShellRoot {
     }
     Timer {
         interval: 4600; running: root.scenario === "show-prompt"
-        onTriggered: Qt.quit()
+        onTriggered: {   // after the screenshot: the shield, Escape and closing the Library
+            var card = overlay.geometryRoot(), dlg = root.find(card, "promptPreviewDialog"), shield = root.find(card, "promptPreviewShield");
+            var out = { shield: !!shield && !!dlg && dlg.children[0] === shield && shield.width === dlg.width && shield.height === dlg.height };
+            overlay.escapePressed();
+            out.first = { preview: overlay.promptPreviewOpen, library: overlay.library };
+            overlay.escapePressed();
+            out.second = { library: overlay.library };
+            overlay.showLibrary("settings");
+            root.click(root.find(card, "showLivePrompt"));
+            out.reopened = overlay.promptPreviewOpen;
+            overlay.library = false;
+            out.closedWithLibrary = !overlay.promptPreviewOpen;
+            console.log("SHOW_PROMPT_ESC " + JSON.stringify(out));
+            Qt.quit();
+        }
     }
     Timer {   // fallback-toast: capture transcriptCount before inject, then assert toast + unchanged count
         interval: 2500; running: root.scenario === "fallback-toast"

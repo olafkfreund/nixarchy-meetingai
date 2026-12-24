@@ -44,9 +44,9 @@ Item {
     // Scrolls to a line (Client.lineRequested) and outlines it for 2 s; no animation, so reduceMotion needs nothing.
     function jumpTo(id) {
         var m = root.daemon.transcript;
-        for (var i = 0; i < m.count; i++) {
+        for (let i = 0; i < m.count; i++) {
             if (m.get(i).lineId !== id) continue;
-            var at = i;
+            const at = i;
             if (!root.open) root.toggled();
             tlist.follow = false;
             m.setProperty(at, "flash", true);
@@ -59,7 +59,7 @@ Item {
     Timer {
         id: flashTimer
         interval: 2000
-        onTriggered: { var m = root.daemon.transcript; for (var i = 0; i < m.count; i++) if (m.get(i).flash) m.setProperty(i, "flash", false); }
+        onTriggered: { var m = root.daemon.transcript; for (let i = 0; i < m.count; i++) if (m.get(i).flash) m.setProperty(i, "flash", false); }
     }
 
     Item {
@@ -316,7 +316,7 @@ Item {
                             linkColor: Commons.Color.accent
                             font.pixelSize: root.theme.bodySmall
                             lineHeight: root.theme.leading
-                            onLinkActivated: function(link) { Qt.openUrlExternally(link); }
+                            onLinkActivated: function(link) { root.daemon.openAnswerLink(link); }
                         }
                         Sources {
                             objectName: "answerSources"

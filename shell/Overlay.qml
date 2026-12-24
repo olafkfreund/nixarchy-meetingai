@@ -25,7 +25,7 @@ Item {
     property string seriesError: ""
     property bool autoShotsAsked: false   // the privacy confirmation is shown once per shell session
     property string autoShotsNotice: ""
-    onLibraryChanged: { backend.libraryOpen = root.library; if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); }); }
+    onLibraryChanged: { backend.libraryOpen = root.library; if (!root.library) root.promptPreviewOpen = false; if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); }); }
     property string previewText: ""
 
     // MarkdownText ignores linkColor and paints links web-blue; inline HTML keeps the theme accent.
@@ -278,7 +278,8 @@ Item {
     function addChip(chip) { composer.addChip(chip); }
     function send() { composer.send(); }
     function escapePressed() {
-        if (root.previewText !== "") root.previewText = "";
+        if (root.promptPreviewOpen && !root.compact) root.promptPreviewOpen = false;
+        else if (root.previewText !== "") root.previewText = "";
         else if (root.library) { if (!lib.back()) root.library = false; }
         else if (root.lastOpen) root.lastOpen = false;
         else root.close();
@@ -358,8 +359,8 @@ Item {
         if (clear) { if (live) { root.liveModels = []; root.liveModelsError = ""; } else { root.models = []; root.modelsError = ""; } }
         if (p === "") return;
         if (p.indexOf("custom-") === 0) {   // a custom endpoint has no model list: show the provider's own model
-            var row = root.providers.filter(function(x) { return x.id === p; })[0];
-            var own = row && row.model ? [String(row.model)] : [];
+            const row = root.providers.filter(function(x) { return x.id === p; })[0];
+            const own = row && row.model ? [String(row.model)] : [];
             if (live) { root.liveModels = own; root.resetLive = ""; } else { root.models = own; root.resetChat = ""; }
             return;
         }
@@ -374,7 +375,7 @@ Item {
     }
     function refreshStatus() {
         var request = ++root.pstatusRequest;
-        backend.send("providers.status", {}, function(s) { if (s.ok && root.pstatusRequest === request) { var m = {}; (s.data || []).forEach(function(row) { m[row.id] = row; }); root.pstatus = m; } });
+        backend.send("providers.status", {}, function(s) { if (s.ok && root.pstatusRequest === request) { const m = {}; (s.data || []).forEach(function(row) { m[row.id] = row; }); root.pstatus = m; } });
     }
     function fix(id) { var s = root.pstatus[id]; return s && s.state !== "ready" && s.login ? " Fix: " + s.login + "." : ""; }
     function setProvider(live, id) {   // the provider pickers, and tests/harness-providers.qml
@@ -459,7 +460,7 @@ Item {
         onWidthChanged: syncArea()
         onHeightChanged: syncArea()
         onScreenChanged: syncArea()
-        Connections { target: win.screen; ignoreUnknownSignals: true; function onWidthChanged() { win.syncArea(); } function onHeightChanged() { win.syncArea(); } }
+        Connections { target: win.screen; ignoreUnknownSignals: true; function onWidthChanged() { win.syncArea(); } function onHeightChanged() { win.syncArea(); } }   // qmllint disable incompatible-type
         mask: Region { item: backend.recording || root.compact ? card : full }
         Item { id: full; anchors.fill: parent }
         Rectangle { objectName: "scrim"; visible: !backend.recording && !root.compact; anchors.fill: parent; color: Commons.Color.menu.scrim }
@@ -1284,6 +1285,7 @@ Item {
                 border.color: Commons.Color.popups.border
                 border.width: Style.normalBorderWidth
                 radius: metrics.radius
+                MouseArea { objectName: "promptPreviewShield"; anchors.fill: parent }   // no click reaches the page below
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: Style.spacing.md

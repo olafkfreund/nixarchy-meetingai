@@ -171,6 +171,7 @@
               autostart = false;
               logLevel = "debug";
               extraEnvironment.FOO = "bar";
+              extraEnvironment.SPACED = "a b%20c\"d";
               ollamaCloud.keyFile = "/run/agenix/ollama-cloud";
               deepgram.keyFile = "/run/agenix/deepgram";
               deepgram.region = "eu";
@@ -472,7 +473,8 @@
           hm-service-options = assertThat "hm-service-options" (
             builtins.elem "NIXARCHY_MEETINGAI_PARAKEET_DIR=${full.programs.nixarchy-meetingai.parakeet.model}" fullDaemon.Environment
             && builtins.elem "RUST_LOG=nixarchy_meetingai=debug" fullDaemon.Environment
-            && builtins.elem "FOO=bar" fullDaemon.Environment
+            && builtins.elem ''"FOO=bar"'' fullDaemon.Environment
+            && builtins.elem ''"SPACED=a b%%20c\"d"'' fullDaemon.Environment
             && builtins.elem "NIXARCHY_MEETINGAI_OLLAMA_KEY_FILE=/run/agenix/ollama-cloud" fullDaemon.Environment
             && builtins.elem "NIXARCHY_MEETINGAI_DEEPGRAM_KEY_FILE=/run/agenix/deepgram" fullDaemon.Environment
             && !(lib.hasInfix "DEEPGRAM_KEY=" (toString fullDaemon.Environment))

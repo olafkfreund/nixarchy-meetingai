@@ -545,9 +545,9 @@ Item {
     onSelectedIdChanged: root.recipesOpen = false
     function capHeadings(md) {
         var lines = String(md).split("\n"), out = [], fence = "";   // the open fence's marker: only the same marker closes it
-        for (var i = 0; i < lines.length; i++) {
-            var line = lines[i], heading = fence ? null : line.match(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
-            var mark = line.match(/^ {0,3}(```|~~~)/);
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i], heading = fence ? null : line.match(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
+            const mark = line.match(/^ {0,3}(```|~~~)/);
             if (mark && (!fence || mark[1] === fence)) { fence = fence ? "" : mark[1]; out.push(line); }
             else if (heading && heading[1].replace(/\*\*/g, "").trim() !== "") out.push("", "**" + heading[1].replace(/\*\*/g, "") + "**", "");
             else out.push(line);
@@ -682,8 +682,8 @@ Item {
         root.reload();
         root.client.send("providers.list", {}, function(r) { if (r.ok) root.providers = r.data || []; });
         if (root.tab === "providers") {
-            var request = ++root.statusRequest;
-            root.client.send("providers.status", {}, function(r) { if (r.ok && root.statusRequest === request) { var m = {}; (r.data || []).forEach(function(row) { m[row.id] = row; }); root.status = m; } });
+            const request = ++root.statusRequest;
+            root.client.send("providers.status", {}, function(r) { if (r.ok && root.statusRequest === request) { const m = {}; (r.data || []).forEach(function(row) { m[row.id] = row; }); root.status = m; } });
             root.client.send("presets.list", {}, function(r) { if (r.ok) root.presets = r.data || []; });
         }
         if (root.tab === "settings") root.client.refreshVoice();
@@ -719,11 +719,13 @@ Item {
     }
     function resetPrompt() {
         var mode = root.promptMode, kind = root.promptKind;
-        root.error = "";
-        root.client.send("prompts.reset", { mode: mode, kind: kind }, function(r) {
-            if (!r.ok) { root.error = String(r.error); return; }
-            if (mode === root.promptMode && kind === root.promptKind) root.loadPrompt(true);
-        });
+        root.confirmRequested("Replace this prompt with the default text? Your text is removed.", "Reset", function() {
+            root.error = "";
+            root.client.send("prompts.reset", { mode: mode, kind: kind }, function(r) {
+                if (!r.ok) { root.error = String(r.error); return; }
+                if (mode === root.promptMode && kind === root.promptKind) root.loadPrompt(true);
+            });
+        }, null);
     }
 
     property string error: ""   // the last failed request made from here, shown under the search field
@@ -908,7 +910,7 @@ Item {
                         textFormat: Text.MarkdownText; wrapMode: Text.Wrap
                         text: root.askCard ? root.client.safeMarkdown(root.askCard.answer || "") : ""
                         color: Commons.Color.popups.text; font.pixelSize: root.theme.body
-                        onLinkActivated: function(link) { Qt.openUrlExternally(link); }
+                        onLinkActivated: function(link) { root.client.openAnswerLink(link); }
                     }
                     Flow {
                         objectName: "askSources"
@@ -2053,8 +2055,8 @@ Item {
                         spacing: Style.spacing.xs
                         IconButton { objectName: "recipeSave"; ts: root.theme.ts; text: "Save"; onClicked: root.recipeSend("recipes.save", root.recipeSel >= 0 ? { id: root.recipeSel, name: recipeName.text, prompt: recipePrompt.text } : { name: recipeName.text, prompt: recipePrompt.text }, function(d) { if (d && d.id !== undefined) root.recipeSel = d.id; }) }
                         IconButton { objectName: "recipeShowPrompt"; ts: root.theme.ts; text: "Show prompt"; visible: root.recipeSel >= 0; onClicked: root.showPromptRequested("recipe", root.recipeSel) }
-                        IconButton { objectName: "recipeDelete"; ts: root.theme.ts; text: "Delete"; visible: root.recipeSel >= 0; onClicked: root.recipeSend("recipes.delete", { id: root.recipeSel }, function() { root.editRecipe(null); }) }
-                        IconButton { objectName: "recipesReset"; ts: root.theme.ts; text: "Restore defaults"; tooltipText: "Put back the shipped recipes; your own stay"; onClicked: root.recipeSend("recipes.reset", {}, function() { root.editRecipe(null); }) }   // the editor may hold text the reset replaced
+                        IconButton { objectName: "recipeDelete"; ts: root.theme.ts; text: "Delete"; visible: root.recipeSel >= 0; onClicked: { var id = root.recipeSel; var r = root.recipes.find(function(x) { return x.id === id; }); root.confirmRequested("Delete the recipe \"" + (r ? r.name : recipeName.text) + "\"?", "Delete", function() { root.recipeSend("recipes.delete", { id: id }, function() { root.editRecipe(null); }); }, null); } }
+                        IconButton { objectName: "recipesReset"; ts: root.theme.ts; text: "Restore defaults"; tooltipText: "Put back the shipped recipes; your own stay, your changes to the shipped ones do not"; onClicked: root.confirmRequested("Put back the shipped recipes? Your changes to them are replaced; your own recipes stay. Text in the editor that is not saved is removed.", "Restore", function() { root.recipeSend("recipes.reset", {}, function() { root.editRecipe(null); }); }, null) }   // the editor may hold text the reset replaced
                     }
                     UiText { objectName: "recipeError"; visible: root.recipeError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + root.recipeError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
                 }
@@ -2551,6 +2553,7 @@ Item {
                         }
                     }
                     Input {
+                        id: settingField
                         objectName: "settingField"
                         accessibleName: String(srow.modelData.label || srow.modelData.key)
                         ts: root.theme.ts
@@ -2558,7 +2561,15 @@ Item {
                         visible: typeof srow.modelData.value !== "boolean" && srow.modelData.key !== "export_folder"
                         anchors.fill: parent
                         text: String(srow.modelData.value)
-                        onEditingFinished: root.client.setSetting(srow.modelData.key, typeof srow.modelData.value === "number" ? Number(text) : text)
+                        onEditingFinished: {
+                            const row = srow.modelData, typed = text, value = typeof row.value === "number" ? Number(typed) : typed;
+                            const stored = function() { const v = root.client.settings[row.key]; return v === undefined ? row.value : v; };   // the row is old after a save
+                            if (value === stored()) return;
+                            root.client.setSetting(row.key, value, function(r) {
+                                if (root.client.refused(r, typed)) settingField.text = String(stored());
+                                else root.error = "";
+                            });
+                        }
                     }
                 }
             }

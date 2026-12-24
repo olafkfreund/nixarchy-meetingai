@@ -176,6 +176,7 @@ Rectangle {
                                 }
                                 TextInput {   // inline edit; a draft is shown italic
                                     id: itext
+                                    objectName: "itemText"
                                     anchors.left: glyph.right; anchors.leftMargin: Style.spacing.md
                                     anchors.right: meta.left; anchors.rightMargin: Style.spacing.md
                                     anchors.verticalCenter: parent.verticalCenter
@@ -189,6 +190,9 @@ Rectangle {
                                     font.strikeout: irow.modelData.status !== "open"
                                     onEditingFinished: { if (text.trim() !== "" && text !== irow.modelData.text) root.daemon.updateItem(irow.modelData.id, { text: text.trim() }); }
                                     onActiveFocusChanged: root.daemon.itemEditing = activeFocus
+                                    // Leaving the field sends the text, once (onEditingFinished).
+                                    Keys.onReturnPressed: focus = false
+                                    Keys.onEnterPressed: focus = false
                                     Keys.onEscapePressed: function(event) { text = irow.modelData.text; focus = false; event.accepted = true; }
                                 }
                             }

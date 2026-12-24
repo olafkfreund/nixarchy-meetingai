@@ -26,7 +26,7 @@ Item {
     onMeetingIdChanged: {
         root.meetingProcessing = false;
         if (root.meetingId !== "") {
-            var m = root.meetingId;
+            const m = root.meetingId;
             root.client.send("notes.get", { meeting: m }, function(r) {
                 if (root.meetingId === m) root.meetingProcessing = !!(r.ok && r.data && r.data.processing === true);
             });

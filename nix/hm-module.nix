@@ -95,7 +95,9 @@ let
   ++ lib.optional (
     cfg.deepgram.keyFile != null
   ) "NIXARCHY_MEETINGAI_DEEPGRAM_KEY_FILE=${cfg.deepgram.keyFile}"
-  ++ lib.mapAttrsToList (n: v: "${n}=${v}") cfg.extraEnvironment;
+  ++ lib.mapAttrsToList (
+    n: v: lib.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON "${n}=${v}")
+  ) cfg.extraEnvironment;
 
   defaultKeybindings = {
     overlay = "SUPER + ALT + M";

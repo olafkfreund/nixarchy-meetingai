@@ -68,9 +68,9 @@ FocusScope {
         if (!root.opened) return;
         if (e.key === Qt.Key_Escape) { if (!root.busy) root.close(); e.accepted = true; }
         else if (e.key === Qt.Key_Tab || e.key === Qt.Key_Backtab || e.key === Qt.Key_Left || e.key === Qt.Key_Right) {
-            var btns = altBtn.visible ? [cancel, ok, altBtn] : [cancel, ok];
-            var idx = btns.indexOf(btns.filter(function(b) { return b.activeFocus; })[0]);
-            var step = (e.key === Qt.Key_Backtab || e.key === Qt.Key_Left) ? -1 : 1;
+            const btns = altBtn.visible ? [cancel, ok, altBtn] : [cancel, ok];
+            const idx = btns.indexOf(btns.filter(function(b) { return b.activeFocus; })[0]);
+            const step = (e.key === Qt.Key_Backtab || e.key === Qt.Key_Left) ? -1 : 1;
             btns[(idx < 0 ? 0 : (idx + step + btns.length) % btns.length)].forceActiveFocus();
             e.accepted = true;
         }

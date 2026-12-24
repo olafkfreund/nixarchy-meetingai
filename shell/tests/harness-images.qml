@@ -26,8 +26,14 @@ ShellRoot {
         return null;
     }
     function named(name) { return root.walk(overlay.geometryRoot(), function(it) { return it.objectName === name; }); }
+    function shownText(view) { return root.walk(overlay.geometryRoot(), function(it) { return it.visible && typeof it.linkAt === "function" && it.textFormat === Text.MarkdownText && String(it.text).indexOf("VIEW-" + view) >= 0; }); }
+    // #216: click links in an answer; the client's opener below collects what would open, nothing does.
+    function clickLinks(view) {
+        const t = root.shownText(view);
+        if (t) ["file:///etc/hostname", "obsidian://new?name=x", "mailto:a@example.com", "//example.com/x", "https://example.com/ok"].forEach(function(l) { t.linkActivated(l); });
+    }
     function record(view) {
-        var t = root.walk(overlay.geometryRoot(), function(it) { return it.visible && typeof it.linkAt === "function" && it.textFormat === Text.MarkdownText && String(it.text).indexOf("VIEW-" + view) >= 0; });
+        var t = root.shownText(view);
         var links = {};
         if (t) for (var y = 6; y < Math.min(t.height, 90); y += 10) for (var x = 4; x < t.width; x += 12) { var l = t.linkAt(x, y); if (l) links[l] = true; }
         root.out[view] = { shown: !!t && t.height > 0, links: Object.keys(links).sort() };
@@ -46,6 +52,8 @@ ShellRoot {
             var lib = root.walk(overlay.geometryRoot(), function(it) { return typeof it.selectById === "function" && it.askCard !== undefined; });
             var panel = root.named("itemsPanel");
             if (root.phase === 3) {
+                root.out.opened = [];
+                c.opener = function(url) { root.out.opened.push(url); };
                 c.addRow("answer", "", root.md("row"), false, 3);
                 c.now = { turn: 4, question: "q", automatic: false, asker: "", provider: "claude-sub", model: "m", body: root.md("now") };
                 panel.lastTime = { meeting: "m1", title: "Earlier", started_at: "2026-10-20 10:00:00", recap: root.md("recap"), items: [] };
@@ -56,6 +64,7 @@ ShellRoot {
                 if (toggle) toggle.clicked();
             } else if (root.phase === 6) {
                 root.record("now"); root.record("row"); root.record("recap");
+                root.clickLinks("now"); root.clickLinks("row");
                 overlay.geometryRoot().grabToImage(function(r) { r.saveToFile(Quickshell.env("MEETINGAI_IMAGES_SHOT") + "-1.png"); });
             } else if (root.phase === 7) {
                 overlay.showLibrary("restore");
@@ -67,6 +76,7 @@ ShellRoot {
                 lib.askCard = { question: "q", answer: root.md("ask"), sources: [], searched: 1, provider: "claude-sub", cloud: true, error: "" };
             } else if (root.phase === 14) {
                 root.record("notes"); root.record("ask");
+                root.clickLinks("ask");
                 overlay.geometryRoot().grabToImage(function(r) { r.saveToFile(Quickshell.env("MEETINGAI_IMAGES_SHOT") + "-2.png"); });
             } else if (root.phase === 16) {
                 console.log("IMAGES " + JSON.stringify(root.out));

@@ -245,12 +245,14 @@ for view in ("now", "row", "recap", "notes", "ask"):
     want = {f"https://example.com/{view}", f"https://example.com/auto-{view}"}
     if not want <= set(d[view]["links"]):
         sys.exit(f"FAIL (images): links in {view}: {d[view]['links']}")
+if d.get("opened") != ["https://example.com/ok"] * 3:   # #216: once in each of now, row and ask
+    sys.exit(f"FAIL (images): links opened from answers: {d.get('opened')}")
 paths = sorted(set(open(sys.argv[2]).read().split()))
 if "/control" not in paths:
     sys.exit(f"FAIL (images): the unprotected control did not load, so this proves nothing: {paths}")
 if paths != ["/control"]:
     sys.exit(f"FAIL (images): model text loaded {paths}")
-print("images: five views load nothing and keep their links")
+print("images: five views load nothing and keep their links; an answer opens only web addresses")
 PY
 
 # Library: selection, notes column states, late-reply guard, row menu, metadata, capHeadings and "no results".
@@ -281,7 +283,7 @@ for key in ("rows", "recapShown", "recapNoHash", "selectedBar", "beforeBump", "r
 for key in ("wide@w759u@100", "wide@n520x420@100", "wide@l520x420@100", "wide@w759u@150", "wide@n520x420@150", "wide@l520x420@150"):
     want(key, False)   # the wide threshold is 760 units of content width, times the text size
 for key in ("aboutKept", "briefUpdated", "duplicateRefused", "otherReplaced", "renameKept", "saveRefused", "typedOnKept",   # #207
-            "promptKept", "switchEmptied", "recapArrived", "lateIgnored", "savedThenUpdated", "promptSaveRefused", "resetReplaced", "failedGetNotSavable",
+            "promptKept", "switchEmptied", "recapArrived", "lateIgnored", "savedThenUpdated", "promptSaveRefused", "resetAsks", "resetCancelKept", "resetReplaced", "failedGetNotSavable",
             "errorCleared", "failedGetShown", "resetOtherKept"):
     want(key, True)
 want("recapStored", "default recap prompt")
@@ -466,9 +468,9 @@ expect = [
     open_only + ["Notes ready: Fake standup"],   # no local flag
     both + ["Notes ready"],                      # Open, outside session.list
     both + ["Notes ready: Fake standup"],        # Open, Library already open
-    app + ["-A", "keep=Keep recording", "nixarchy-meetingai", "Keep test"],
-    app + ["-A", "keep_together=Keep as one", "-A", "no=Not now", "nixarchy-meetingai", "Design review started. It will be saved as a separate meeting."],
-    app + ["-A", "keep_together=Keep as one", "-A", "no=Not now", "nixarchy-meetingai", "Planning started. It will be saved as a separate meeting."],
+    app + ["-A", "keep=Keep recording", "--", "nixarchy-meetingai", "Keep test"],
+    app + ["-A", "keep_together=Keep as one", "-A", "no=Not now", "--", "nixarchy-meetingai", "Design review started. It will be saved as a separate meeting."],
+    app + ["-A", "keep_together=Keep as one", "-A", "no=Not now", "--", "nixarchy-meetingai", "- Planning started. It will be saved as a separate meeting."],
 ]
 import re
 brief_calls = calls[len(expect):]
@@ -1140,13 +1142,20 @@ if line is None:
     sys.exit("FAIL (lines): no harness dump")
 d = json.loads(line[line.index("LINES ") + 6:])
 bad = []
-for key in ("regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting", "editorShowsMarkdown", "cleanCancelNoAsk", "escapeAsks", "dirtyCancelAsks", "declineKeepsDraft", "switchAsks", "editedMarkShown", "regenerateShownWhenEdited", "revertShown", "regenerateAsks", "undoShown", "undoRestored", "retranscribeShown", "retranscribeWarns", "progressShown", "doneShown", "deleteAudioAsks", "audioDeleted", "incompleteNote", "audioChip", "splitShown", "keepAudioOn", "keepOffAsks", "cancelKeepsOn", "confirmTurnsOff", "researchListed", "folderShown", "folderCleared", "otherMeetingKept", "replacedKeepsNow", "splitShowsLastPart", "lateReplyIgnored", "askCancelStopsWaiting", "libraryStatusLatest", "overlayStatusLatest"):
+for key in ("recipeDeleteAsks", "recipesResetAsks", "regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting", "editorShowsMarkdown", "cleanCancelNoAsk", "escapeAsks", "dirtyCancelAsks", "declineKeepsDraft", "switchAsks", "editedMarkShown", "regenerateShownWhenEdited", "revertShown", "regenerateAsks", "undoShown", "undoRestored", "retranscribeShown", "retranscribeWarns", "progressShown", "doneShown", "deleteAudioAsks", "audioDeleted", "incompleteNote", "audioChip", "splitShown", "keepAudioOn", "keepOffAsks", "cancelKeepsOn", "confirmTurnsOff", "researchListed", "folderShown", "folderCleared", "otherMeetingKept", "replacedKeepsNow", "splitShowsLastPart", "lateReplyIgnored", "askCancelStopsWaiting", "libraryStatusLatest", "overlayStatusLatest"):
+    if d.get(key) is not True:
+        bad.append(f"{key}: want True, got {d.get(key)!r}")
+for key in ("refusedSettingBack", "settingFocusMoved", "refusedFieldBack", "unchangedFieldKeepsError", "refusedItemBack", "olderFailureApart", "ownFailureInNow"):   # #216
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 if d.get("replacedRows") != "asked:asked before|answer:answered before|system:new one|system:new two|system:new three":
     bad.append(f"rows after transcribing again: {d.get('replacedRows')!r}")
 cmds = open(sys.argv[2]).read()
 log_lines = cmds.splitlines()
+# Refused changes (#216): each goes out once, and a field left unchanged sends nothing.
+for cmd, want in (("settings.set audio_keep_hours", 1), ("settings.set capture_exclude_apps", 0), ("items.update", 1)):
+    if log_lines.count(cmd) != want:
+        bad.append(f"{cmd!r}: want {want} times, got {log_lines.count(cmd)}")
 # Project folder (#180): Clear sends one profiles.folder with an empty path for the selected profile.
 folders = [l for l in log_lines if l.startswith("payload profiles.folder ")]
 if folders != ['payload profiles.folder {"name": "Backend interview", "path": ""}']:
@@ -1173,9 +1182,11 @@ if "restore id=refused" not in log_lines:
     bad.append("the refused restore was never attempted")
 elif any(l.startswith("recipe run") and '"cancel"' not in l for l in log_lines[log_lines.index("restore id=refused"):]):
     bad.append("a recipe ran after a refused restore")
-for cmd in ('recipe save {"name": "Risks", "prompt": "List the risks."}', 'recipe delete {"id": 1}', "recipe reset {}"):
-    if cmd not in log_lines:
-        bad.append(f"daemon never received {cmd!r}")
+if 'recipe save {"name": "Risks", "prompt": "List the risks."}' not in log_lines:
+    bad.append("daemon never received the recipe save")
+for cmd in ('recipe delete {"id": 1}', "recipe reset {}"):   # once: Cancel sends nothing
+    if log_lines.count(cmd) != 1:
+        bad.append(f"want {cmd!r} once, got {log_lines.count(cmd)}")
 for cmd in ("chat.catch_up", "chat.send text=/zzz not a recipe", "typed add text=noted by key"):
     if cmd not in log_lines:
         bad.append(f"daemon never received {cmd!r}")
@@ -1223,7 +1234,7 @@ python3 - "$work/delete-export.out" <<'CHECK'
 import json, sys
 line = next((line for line in open(sys.argv[1]) if "DELETE_EXPORT " in line), "")
 observed = json.loads(line.split("DELETE_EXPORT ", 1)[1]) if line else {}
-expected = {"meetingChoice": True, "meetingKept": True, "candidateKeptEdit": True}
+expected = {"meetingChoice": True, "meetingKept": True, "candidateKeptEdit": True, "refusedNoteBack": True}
 if observed != expected:
     sys.exit(f"FAIL (delete export): {observed}")
 print("delete export: database-only default and candidate cleanup outcome passed")

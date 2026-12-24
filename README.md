@@ -177,8 +177,8 @@ text. A meeting's page in the Library has **Recipes** too: it opens that
 meeting and runs one on it. A recipe sends the meeting's notes, open action
 items and typed notes with its prompt, to the provider an ask would use.
 Add, edit or delete recipes in the Library's **Prompts** tab under
-**Recipes**; **Restore defaults** brings the built-in ones back and keeps
-yours.
+**Recipes**; **Restore defaults** asks first, then brings the built-in ones
+back. Your changes to those are replaced; your own recipes stay.
 
 **Draft in Gmail.** With "Offer to save follow-up emails as Gmail drafts" on
 (off by default; `settings.gmailDrafts`) and `gog` signed in, a finished
@@ -496,7 +496,7 @@ them locked with "Set in Nix". Profiles and prompts stay in the app.
 - **Auto-record calls:** start notes by itself when a call is detected
   (never in Interview someone mode).
 - **Let AI agents start recording:** off by default.
-- **Prompts:** every prompt per mode, editable, with a reset.
+- **Prompts:** every prompt per mode, editable, with a reset that asks first.
 - **Profiles:** your role, context, documents and a project folder, reused
   across meetings (see below).
 - **Research tools:** off by default (see below).
@@ -1980,6 +1980,9 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
 
 - Audio is transcribed locally and not stored; transcripts, notes and keys are
   kept in an encrypted database in your data directory.
+- **Links in answers.** A link in an answer opens only when it is a web
+  address (`http` or `https`). Links to files or other apps do nothing,
+  because the text comes from a model.
 - **Apps left out of system audio.** The apps in "Leave out these apps' audio"
   (default `Nixi`, the voice assistant; `settings.captureExcludeApps`) are not
   recorded as the other side: system audio then records each other app's

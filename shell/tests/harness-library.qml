@@ -55,6 +55,7 @@ ShellRoot {
     property var lib: null
     property var card: null
     function box(name) { return root.find(root.card, name); }
+    function tap(name) { var b = root.box(name); if (b) b.clicked(); }
     function cur() { return root.lib.cur ? root.lib.cur.name : ""; }
     property var textSteps: [
         function() { overlay.showLibrary("profiles"); },
@@ -146,6 +147,13 @@ ShellRoot {
         function() {
             root.out.promptSaveRefused = root.lib.error !== "" && root.box("promptText").text === "bad [refuse]";
             root.box("promptReset").clicked();
+            root.out.resetAsks = !!root.box("confirmOk") && root.box("promptText").text === "bad [refuse]";
+            root.tap("confirmCancel");
+        },
+        function() {
+            root.out.resetCancelKept = root.box("promptText").text === "bad [refuse]";
+            root.box("promptReset").clicked();
+            root.tap("confirmOk");
         },
         function() {},
         function() {
@@ -162,6 +170,7 @@ ShellRoot {
         function() {   // a reset answered after a switch leaves the other prompt's text alone
             root.lib.client.send("test.prompt_delay", { ms: [0, 900] });
             root.box("promptReset").clicked();
+            root.tap("confirmOk");   // before the switch, so that the late answer is still tested
             root.lib.promptKind = "follow_up";
         },
         function() { root.box("promptText").text = "typed after the switch"; },

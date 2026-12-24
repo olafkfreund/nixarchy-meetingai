@@ -34,7 +34,7 @@ Item {
     function optionValue(o) { return (o && typeof o === "object") ? String(o.value) : String(o); }
     function optionLabel(o) { return (o && typeof o === "object") ? String(o.label) : String(o); }
     function currentLabel() {
-        for (var i = 0; i < root.options.length; i++)
+        for (let i = 0; i < root.options.length; i++)
             if (root.optionValue(root.options[i]) === root.value) return root.optionLabel(root.options[i]);
         return root.value !== "" ? root.value : root.triggerLabel;
     }

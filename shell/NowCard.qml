@@ -113,7 +113,7 @@ Rectangle {
                 linkColor: Commons.Color.accent
                 font.pixelSize: root.theme.nowBody
                 lineHeight: root.theme.leading
-                onLinkActivated: function(link) { Qt.openUrlExternally(link); }
+                onLinkActivated: function(link) { root.daemon.openAnswerLink(link); }
             }
         }
         IconButton {   // shown once the answer has text, while it streams too
