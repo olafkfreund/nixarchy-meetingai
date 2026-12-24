@@ -551,7 +551,6 @@ Item {
     }
 
     function failed(msg) {
-        root.answering = false;
         if (root.libraryOpen) root.libraryError(String(msg.error || "request failed"));
         else root.addRow("error", "", String(msg.error || "request failed"), false);
     }
