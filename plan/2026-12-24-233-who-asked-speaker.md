@@ -1,11 +1,11 @@
 ---
-status: draft
+status: approved
 issue: 233
 tiers:
   1: "standard — local display logic with a regression check"
 reviewers:
   - codex (plan) # default plan review
-  - codex (diff) # default diff review; a fresh Claude agent if Codex is out of quota
+  - claude (diff) # Codex is out of quota; a fresh agent with only the plan, the diff and the reviewer contract
 files:
   - plan/2026-12-24-233-who-asked-speaker.md
   - shell/Client.qml
@@ -71,3 +71,5 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: not obtained (quota_exhausted)
