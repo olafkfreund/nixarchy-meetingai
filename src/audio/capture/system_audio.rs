@@ -2130,22 +2130,28 @@ done
         assert!(audio.is_running() && audio.take_notice().is_none());
     }
 
-    /// One playing stream, then three more at once, each with a recorder that takes 200 ms to settle.
-    fn three_more_streams(name: &str) -> SystemAudio {
+    /// One playing stream, then five more at once, each with a recorder that takes 200 ms to settle.
+    fn five_more_streams(name: &str) -> (SystemAudio, PathBuf) {
         let (script, dir) = fake_streams(name, "", "");
         let list = listing(&[input(1, 7, "Zoom")]);
         let audio = excluding(&script, &list, None, Duration::from_millis(100));
         wait_until(|| runs_of(&dir, "1") == 1);
         drain_for(&audio, Duration::from_millis(400));
-        let all = [1, 11, 12, 13].map(|i| input(i, 7, "Zoom"));
+        let all = [1, 11, 12, 13, 14, 15].map(|i| input(i, 7, "Zoom"));
         *list.lock().unwrap() = Ok(format!("[{}]", all.join(",")));
-        audio
+        (audio, dir)
+    }
+
+    /// All five were recorded, and not by falling back to the whole sink.
+    fn assert_five_more(audio: &SystemAudio, dir: &std::path::Path) {
+        wait_until(|| (11..=15).all(|i| runs_of(dir, &i.to_string()) == 1));
+        assert!(audio.take_notice().is_none() && runs_of(dir, "device") == 0);
     }
 
     #[test]
     fn new_streams_do_not_hold_up_the_mix() {
-        let audio = three_more_streams("flow");
-        let end = Instant::now() + Duration::from_millis(1500);
+        let (audio, dir) = five_more_streams("flow");
+        let end = Instant::now() + Duration::from_millis(2000);
         let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
         while Instant::now() < end {
             if !audio.take(usize::MAX).is_empty() {
@@ -2154,26 +2160,56 @@ done
             }
             thread::sleep(Duration::from_millis(5));
         }
-        // 20 ms, or three times 200 ms when the mix waits for the recorders.
-        assert!(longest < Duration::from_millis(400), "paused {longest:?}");
+        // 20 ms, or five times 200 ms when the mix waits for the recorders.
+        assert!(longest < Duration::from_millis(700), "paused {longest:?}");
+        assert_five_more(&audio, &dir);
     }
 
     #[test]
     fn new_streams_leave_the_system_side_level() {
-        let audio = three_more_streams("level");
+        let (audio, dir) = five_more_streams("level");
         audio.take(usize::MAX);
         let mut session = crate::speech::session::ListenSession::for_test(false);
         let start = Instant::now();
         let (mut spoken, mut waiting) = (0, 0);
-        while start.elapsed() < Duration::from_millis(1500) {
+        while start.elapsed() < Duration::from_millis(2000) {
             thread::sleep(Duration::from_millis(20));
             let due = start.elapsed().as_millis() as usize * 16;
             let mic = vec![0.1; due - spoken];
             spoken = due;
             waiting = session.feed_both_now(&mic, &audio.take(usize::MAX));
         }
-        // 300 ms. A pause of the mix is filled with silence, and what waited stays behind it.
-        assert!(waiting < 4800, "{} ms late", waiting / 16);
+        // 700 ms. A pause of the mix is filled with silence, and what waited stays behind it.
+        assert!(waiting < 11_200, "{} ms late", waiting / 16);
+        assert_five_more(&audio, &dir);
+    }
+
+    #[test]
+    fn mixed_audio_is_handed_on_under_the_shared_lock() {
+        let shared = Arc::new(Mutex::new(MixShared::default()));
+        let queue = || Arc::new(Mutex::new(SampleQueue::new(16_000)));
+        lock(&shared).streams.insert(
+            1,
+            Stream {
+                recorder: None,
+                queue: queue(),
+                pending: std::collections::VecDeque::new(),
+                restarted_at: None,
+            },
+        );
+        let out = queue();
+        let blocked = out.lock().unwrap();
+        let mixer = {
+            let (shared, out) = (Arc::clone(&shared), Arc::clone(&out));
+            thread::spawn(move || mix(&shared, &out, 0.02, &mut 0.0))
+        };
+        // While the hand-over waits, a pause (which takes this lock) must wait too.
+        wait_until(|| shared.try_lock().is_err());
+        thread::sleep(Duration::from_millis(100));
+        assert!(shared.try_lock().is_err());
+        drop(blocked);
+        mixer.join().unwrap();
+        assert_eq!(out.lock().unwrap().take(usize::MAX).len(), 320);
     }
 
     #[test]
