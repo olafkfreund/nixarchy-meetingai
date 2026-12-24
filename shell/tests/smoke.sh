@@ -1131,7 +1131,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 python3 "$here/tests/fake-daemon.py" "$XDG_RUNTIME_DIR/nixarchy-meetingai/daemon.sock" "$work/lines.log" --lines &
 fake=$!
 sleep 0.5
-timeout 60 quickshell -p "$work/cfg" > "$work/lines.out" 2> "$work/lines.err" || true
+timeout 90 quickshell -p "$work/cfg" > "$work/lines.out" 2> "$work/lines.err" || true
 kill "$fake" 2>/dev/null || true
 if grep -aE "$qml_bad" "$work/lines.err" "$work/lines.out" | grep -av 'GEO {'; then echo "FAIL (lines): QML errors above" >&2; exit 1; fi
 python3 "$here/tests/check-geometry.py" "$work/lines.out"
@@ -1145,7 +1145,7 @@ bad = []
 for key in ("recipeDeleteAsks", "recipesResetAsks", "regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting", "editorShowsMarkdown", "cleanCancelNoAsk", "escapeAsks", "dirtyCancelAsks", "declineKeepsDraft", "switchAsks", "editedMarkShown", "regenerateShownWhenEdited", "revertShown", "regenerateAsks", "undoShown", "undoRestored", "retranscribeShown", "retranscribeWarns", "progressShown", "doneShown", "deleteAudioAsks", "audioDeleted", "incompleteNote", "audioChip", "splitShown", "keepAudioOn", "keepOffAsks", "cancelKeepsOn", "confirmTurnsOff", "researchListed", "folderShown", "folderCleared", "otherMeetingKept", "replacedKeepsNow", "splitShowsLastPart", "lateReplyIgnored", "askCancelStopsWaiting", "libraryStatusLatest", "overlayStatusLatest"):
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
-for key in ("refusedSettingBack", "settingFocusMoved", "refusedFieldBack", "unchangedFieldKeepsError", "refusedItemBack", "olderFailureApart", "refusalKeepsAnswering", "ownFailureInNow", "reloadShowsEachLineOnce", "reloadKeepsCorrection"):   # #216, #223
+for key in ("refusedSettingBack", "settingFocusMoved", "refusedFieldBack", "unchangedFieldKeepsError", "refusedItemBack", "olderFailureApart", "refusalKeepsAnswering", "ownFailureInNow", "reloadShowsEachLineOnce", "reloadKeepsCorrection", "reloadKeepsLiveSpeaker", "jumpKeepsSpeaker", "reloadFindsStoredSpeaker"):   # #216, #223, #233
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 if d.get("replacedRows") != "asked:asked before|answer:answered before|system:new one|system:new two|system:new three":
