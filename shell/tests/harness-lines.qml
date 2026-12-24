@@ -649,7 +649,7 @@ ShellRoot {
             } else if (root.phase === 94) {
                 c.pageLines = 2;
                 c.rebuild();
-                c.onEvent({ event: "transcript.final", who: "mic", text: "said before the first page", t0: 890, t1: 891, id: "line-early" });
+                c.onEvent({ event: "transcript.final", who: "system", speaker: "Dana", text: "said before the first page", t0: 890, t1: 891, id: "line-early" });
                 // Answered between the first and the second page: a line that is stored already, and one that is not yet.
                 c.send("transcript.get", { after_line: 0 }, function(r) {
                     root.stored = r.data.lines.map(l => l.id);
@@ -659,12 +659,21 @@ ShellRoot {
                     c.onEvent({ event: "transcript.edited", id: r.data.lines[0].id, text: "corrected during the reload", edited: true, heard: "" });
                 });
             } else if (root.phase === 96) {
+                root.out.reloadKeepsLiveSpeaker = c.lastSpeaker === "Dana";   // #233: the stored lines are Alex's
                 root.out.reloadKeepsCorrection = c.transcript.get(0).body === "corrected during the reload";
                 c.onEvent({ event: "transcript.final", who: "system", text: "late event", t0: 1, t1: 2, id: root.stored[0] });   // fetched already
                 const shown = [];
                 for (let i = 0; i < c.transcript.count; i++) shown.push(c.transcript.get(i).lineId);
                 root.out.reloadShowsEachLineOnce = root.stored.length > 2 && JSON.stringify(shown) === JSON.stringify(root.stored.concat("line-early", "line-live"));
                 if (!root.out.reloadShowsEachLineOnce) console.log("RELOAD " + JSON.stringify([root.stored, shown]));
+                c.transcript.clear();
+                c.openLine("past-chunk");
+            } else if (root.phase === 98) {
+                root.out.jumpKeepsSpeaker = c.viewingPast && c.transcript.count > 0 && c.lastSpeaker === "Dana";
+                c.lastSpeaker = "";
+                c.backToLatest();
+            } else if (root.phase === 100) {
+                root.out.reloadFindsStoredSpeaker = c.lastSpeaker === "Alex";
                 console.log("LINES " + JSON.stringify(root.out));
                 Qt.quit();
             }

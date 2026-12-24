@@ -70,6 +70,12 @@ None yet.
 
 ## Evidence
 
+- 1 red: the lines part of `smoke.sh` → FAIL: reloadKeepsLiveSpeaker, jumpKeepsSpeaker
+- 1: the lines part of `smoke.sh` → rc 0
+- 1: `lint.sh` → rc 0
+- O1: the lines part of `smoke.sh`, reloadKeepsLiveSpeaker and reloadFindsStoredSpeaker → rc 0
+- O2: the lines part of `smoke.sh`, jumpKeepsSpeaker → rc 0
+
 ## Review triage
 
 - codex-plan r1: not obtained (quota_exhausted)

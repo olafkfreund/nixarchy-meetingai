@@ -351,12 +351,16 @@ Item {
         const page = rows.slice(live - root.maxLines);
         root.addServerRows(page);
         lines.move(lines.count - page.length - live, lines.count - live, live);
+        // Not in addServerRows: a jump to an old line shows its rows too, and does not change who spoke last.
+        for (let i = lines.count - 1; i >= 0; i--) {
+            const l = lines.get(i);
+            if (l.who === "system" && l.speaker !== "" && !l.partial) { root.lastSpeaker = l.speaker; break; }
+        }
     }
 
     // transcript.get rows, as stored
     function addServerRows(rows) {
         for (let i = 0; i < rows.length; i++) {
-            if (rows[i].who === "system" && rows[i].speaker) root.lastSpeaker = String(rows[i].speaker);
             root.addRow(String(rows[i].who), String(rows[i].speaker || ""), String(rows[i].text), false, -1, rows[i].t0, rows[i].t1, { lineId: rows[i].id, speakerKey: rows[i].speaker_key, edited: rows[i].edited, heard: rows[i].heard, bookmarked: rows[i].bookmarked, shortened: rows[i].shortened });
         }
     }
