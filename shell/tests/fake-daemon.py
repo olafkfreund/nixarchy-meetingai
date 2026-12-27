@@ -85,10 +85,11 @@ watch_alert_sc = "--watch-alert" in sys.argv
 speakers_sc = "--speakers" in sys.argv
 show_prompt_sc = "--show-prompt" in sys.argv
 fallback_toast_sc = "--fallback-toast" in sys.argv
+showcase = "--showcase" in sys.argv   # the invented meeting in the README pictures (tests/showcase.sh)
 call_win_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--call-window=")), "bound:Zoom" if window_states or stopping_arg else "")
 paused_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--autoshots-paused=")), "countdown" if stopping_arg else None)
 for_call = "--for-call" in sys.argv or bool(stopping_arg)
-live = "--live" in sys.argv or compact_arg or k8s or team or iv or err or drop or bool(stopping_arg) or inactivity_arg is not None or window_states or voice_command_sc or watch_alert_sc or speakers_sc or show_prompt_sc or fallback_toast_sc
+live = "--live" in sys.argv or compact_arg or k8s or team or iv or err or drop or bool(stopping_arg) or inactivity_arg is not None or window_states or voice_command_sc or watch_alert_sc or speakers_sc or show_prompt_sc or fallback_toast_sc or showcase
 scale = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--scale=")), 100)
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 live_ago = next((int(a.split("=")[1]) for a in sys.argv if a.startswith("--live-since=")), 754_000)   # --live-since=<ms-ago>: where the recording started
@@ -498,6 +499,31 @@ if team or voice_command_sc:
                 i["minor"] = True
     DATA["items.list"] = ITEMS
     DATA["last_time.get"] = {"meeting": "m1", "title": "Platform sync, 20 Oct", "started_at": "2026-10-20 10:00:00", "recap": "## Recap\nAgreed to **review the Kafka migration** this week.", "items": [{"id": "e1", "kind": "action", "text": "Write the migration runbook", "status": "open"}]}
+if showcase:   # invented people and product: these pictures are public
+    settings["meeting_mode"] = "team_meeting"
+    state.update(series="s1", meeting="m2")
+    profiles[:] = [{**profiles[0], "name": "Release planning", "personal_context": "", "meeting_context": "", "selected": True}]
+    DATA["series.list"] = [{"id": "s1", "name": "Release planning", "created_at": "2026-12-01 09:00:00"}]
+    SHOW_ITEM = {"meeting_id": "m2", "series_id": "s1", "owner": None, "due": None, "status": "open", "source_line": None, "origin_item": None, "draft": 0, "created_at": "2026-12-15 10:05:00"}
+    DATA["items.list"] = [
+        {**SHOW_ITEM, "id": "i1", "kind": "action", "text": "Test the update on two older phones", "owner": "Jonas", "due": "Wednesday", "t0": 312.0},
+        {**SHOW_ITEM, "id": "i2", "kind": "action", "text": "Write the release notes", "owner": "Maya", "due": "Thursday", "t0": 405.0},
+        {**SHOW_ITEM, "id": "i3", "kind": "action", "text": "Update the help page", "owner": "Maya", "status": "done", "t0": 448.0},
+        {**SHOW_ITEM, "id": "i4", "kind": "decision", "text": "Ship to 10% of users first", "t0": 521.0},
+        {**SHOW_ITEM, "id": "i5", "kind": "question", "text": "Who watches the error rate over the weekend?", "t0": 640.0},
+    ]
+    SHOW_PAST_ITEMS = [
+        {**SHOW_ITEM, "id": "p1", "meeting_id": "1", "kind": "action", "text": "Test the update on two older phones", "owner": "Jonas", "t0": 372.0},
+        {**SHOW_ITEM, "id": "p2", "meeting_id": "1", "kind": "decision", "text": "Move the release to Thursday", "t0": 834.0},
+    ]
+    DATA["last_time.get"] = {"meeting": "1", "title": "Release planning, 8 Dec", "started_at": "2026-12-08 10:00:00", "recap": "## Recap\nThe offline mode is ready. The update still needed a test on older phones.", "items": [{"id": "e1", "kind": "action", "text": "Test the update on two older phones", "status": "open"}]}
+    DATA["session.list"] = [
+        {"id": 1, "kind": "meeting", "title": "Release planning", "started_at": "2026-12-08 10:00:00", "duration_seconds": 1860, "line_count": 214},
+        {"id": 3, "kind": "meeting", "title": "Design review: offline mode", "started_at": "2026-12-04 13:30:00", "duration_seconds": 2700, "line_count": 337},
+        {"id": 4, "kind": "meeting", "title": "Customer call: Northwind Bikes", "started_at": "2026-12-02 15:00:00", "duration_seconds": 1500, "line_count": 176},
+        {"id": 5, "kind": "meeting", "title": "Release planning", "started_at": "2026-12-01 10:00:00", "duration_seconds": 1740, "line_count": 198},
+    ]
+    DATA["notes.get"] = {"stale": False, "status": "ready", "text": "## Summary\nThe offline mode is ready to ship. The team wants one more test on older phones before the release.\n\n## Decisions\n- Offline mode goes into the next release.\n- The release moves from Tuesday to Thursday.\n\n## Action items\n- **Jonas:** test the update on two older phones.\n- **Maya:** write the release notes.\n\n## Open questions\n- Do we ship to everyone at once?"}
 SERIES = {
     "1": {"series": None, "suggestion": {"existing": None, "name": "Fake standup", "earlier": 2}},
     "3": {"series": None, "suggestion": {"existing": {"id": "s9", "name": "Quick sync series"}, "name": "Quick sync", "earlier": 0}},
@@ -700,6 +726,8 @@ class Handler(socketserver.StreamRequestHandler):
         threading.Thread(target=self.levels, daemon=True).start()
         if k8s:
             return self.stream_k8s()
+        if showcase:
+            return self.stream_showcase()
         if team:
             return self.stream_team()
         if iv:
@@ -766,6 +794,23 @@ class Handler(socketserver.StreamRequestHandler):
             return   # no callout: the item list alone decides the scroll bar
         self.send({"event": "earlier_item", "item": {"id": "e1", "kind": "action", "text": "Write the migration runbook", "created_at": "2026-10-20 10:00:00", "status": "open"}, "quote": "I will send it today.", "line": 2, "meeting": "m2", "new_item": "i1"})
 
+    def stream_showcase(self):   # a team meeting answers only when asked: the harness presses "What should I say?"
+        self.send({"event": "items.updated", "meeting": "m2"})
+        time.sleep(1)
+        self.say("mic", "", "The help page is done, so only the tests and the notes are left.", 731, 0.06)
+        time.sleep(0.8)
+        self.say("system", "Maya", "Good. What is still open before we can ship on Thursday?", 742, 0.16)
+
+    def showcase_answer(self, turn, provider):
+        answer = "**Two tasks and one question are open.**\n\n- Jonas tests the update on two older phones by Wednesday.\n- Maya writes the release notes by Thursday.\n- Nobody has the weekend watch on the error rate yet.\n"
+        for i in range(0, len(answer), 9):
+            self.send({"event": "answer.delta", "turn": turn, "text": answer[i:i + 9], **provider})
+            time.sleep(0.12)
+        self.send({"event": "answer.done", "turn": turn, **provider})
+        for text in ["Who can watch the error rate this weekend?", "What would make us stop the rollout?", "When do the other 90% get the update?"]:
+            time.sleep(0.3)
+            self.send({"event": "suggestion", "turn": turn, "text": text})
+
     def stream_k8s(self):
         question = "Explain k8s and how it is working?"
         self.say("system", "Priya", question, 740, 0.12)
@@ -787,6 +832,8 @@ class Handler(socketserver.StreamRequestHandler):
         turn = next(TURNS)   # like the daemon: every question is a new turn
         qrow = next((r for r in LINE_ROWS if r["id"] == line_id), None) if line_id else None
         self.send({"event": "answer.started", "turn": turn, "question": question, "automatic": False, "cite_max": 1 if qrow else 0, "cite_notes": 0, **typed_provider})
+        if showcase:
+            return self.showcase_answer(turn, typed_provider)
         if err:
             time.sleep(4)
             return self.send({"event": "answer.error", "turn": turn, "message": "claude: the provider did not answer within 30 s", **typed_provider})
@@ -1222,6 +1269,8 @@ class Handler(socketserver.StreamRequestHandler):
             elif lines_mode and cmd == "items.list":
                 m = str(req.get("args", {}).get("meeting") or state.get("meeting") or "1")
                 data = [dict(i) for i in LINE_ITEMS if i["meeting_id"] == m]
+            elif showcase and cmd == "items.list" and str(req.get("args", {}).get("meeting")) == "1":
+                data = SHOW_PAST_ITEMS
             elif library and cmd == "items.list":
                 data = [dict(i) for i in LIB_ITEMS if str(i["meeting_id"]) == str(req.get("args", {}).get("meeting"))]
             elif library and cmd == "notes.get":
@@ -1303,7 +1352,13 @@ class Handler(socketserver.StreamRequestHandler):
             if cmd == "meetings.speaker_stats":
                 m = str(req.get("args", {}).get("meeting", ""))
                 log(f"speaker_stats {time.monotonic():.3f} {m}")
-                if m in ("2", "m2"):
+                if showcase:
+                    stats = [
+                        {"label": "Maya", "speaker_key": "0", "seconds": 742.0, "turns": 41},
+                        {"label": "You", "speaker_key": "me", "seconds": 518.0, "turns": 36},
+                        {"label": "Jonas", "speaker_key": "1", "seconds": 405.0, "turns": 28},
+                    ]
+                elif m in ("2", "m2"):
                     stats = [
                         {"label": "You", "speaker_key": "me", "seconds": 95.0, "turns": 4},
                         {"label": "Alex", "speaker_key": "0", "seconds": 62.0, "turns": 3},
