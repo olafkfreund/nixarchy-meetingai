@@ -30,7 +30,7 @@ or from local models.
 ```nix
 {
   inputs.nixarchy-meetingai = {
-    url = "github:olafkfreund/nixarchy-meetingai/refactor/omarchy-quickshell-rewrite";
+    url = "github:olafkfreund/nixarchy-meetingai";
     inputs.nixpkgs.follows = "nixpkgs";
     # Optional: only if you already have this input, so both share one copy.
     inputs.nixarchy-meeting-mode.follows = "nixarchy-meeting-mode";
