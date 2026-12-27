@@ -9,6 +9,8 @@ or from local models.
 
 ![A team meeting: Maya asks what is still open, and the answer appears while the call goes on](docs/images/demo.gif)
 
+*An invented meeting, played by a test program.*
+
 - **Daemon:** `nixarchy-meetingai`, a Rust user service that records,
   transcribes, talks to the AI providers and keeps an encrypted local database.
 - **UI:** the Omarchy shell plugin `nixarchy.meetingai` (an overlay and a bar
@@ -18,12 +20,12 @@ or from local models.
 ## What it does
 
 **During the call** it writes down what is said. Press **What should I say?** or type a question, and the answer uses
-what the meeting has covered so far. Three follow-up questions come with it. In a [team meeting](#team-meetings) it also
+what the meeting has covered so far. Up to three follow-up questions come with it. In a [team meeting](#team-meetings) it also
 collects the actions, decisions and open questions as they come up:
 
 ![Actions with an owner and a day, a decision and an open question, listed under the transcript](docs/images/items.png)
 
-**When you need the screen**, the compact view keeps only the answer:
+**When you need the screen**, the compact view keeps the latest question and its answer:
 
 ![The compact view: a small card with the last answer](docs/images/compact.png)
 
@@ -32,7 +34,7 @@ how long each person spoke:
 
 ![The library: past meetings on the left, the notes of one of them on the right](docs/images/notes.png)
 
-The meeting in these pictures is invented. The app is real, but a test program plays the meeting and its answers, so they
+The app in these pictures is real, but the meeting and its answers are invented, so they
 show how it looks and not how good the answers of your AI provider will be. `shell/tests/showcase.sh` makes them again.
 
 ## Getting started

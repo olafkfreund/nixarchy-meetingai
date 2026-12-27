@@ -15,7 +15,7 @@ trap 'kill $(jobs -p) 2>/dev/null || true; chmod -R u+w "$work"; rm -rf "$work"'
 . "$here/tests/headless.sh"
 [ "$HEADLESS" = 1 ] || { echo "FAIL: not on the headless screen" >&2; exit 1; }
 
-mkdir -p "$out" "$work/cfg" "$work/home/.local/state/omarchy/current"
+mkdir -p "$out" "$work/shots" "$work/cfg" "$work/home/.local/state/omarchy/current"
 ln -s "$theme" "$work/home/.local/state/omarchy/current/theme"
 cp -rs "$tree"/* "$work/cfg/"
 rm -f "$work/cfg/shell.qml"
@@ -41,12 +41,13 @@ ready() {   # wait until the harness says this state is on the screen
 ready start
 wf-recorder -g "$card" -c libx264 -r 15 -f "$work/demo.mp4" > "$work/rec.log" 2>&1 &
 rec=$!
-ready items; grim -g "$card" "$out/items.png"
+ready items; grim -g "$card" "$work/shots/items.png"
 ready live-answer
 sleep 1; kill -INT "$rec"; wait "$rec" || true
-ready notes; grim -g "$card" "$out/notes.png"
-ready compact; grim -g "1460,40 420x212" "$out/compact.png"
+ready notes; grim -g "$card" "$work/shots/notes.png"
+ready compact; grim -g "1460,40 420x212" "$work/shots/compact.png"
 wait "$qs" || true
 if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.out"; then echo "FAIL: QML errors above" >&2; exit 1; fi
-ffmpeg -loglevel error -y -i "$work/demo.mp4" -vf "fps=8,scale=720:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=160[p];[b][p]paletteuse=dither=none" "$out/demo.gif"
+ffmpeg -loglevel error -y -i "$work/demo.mp4" -vf "fps=8,scale=720:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=160[p];[b][p]paletteuse=dither=none" "$work/shots/demo.gif"
+cp "$work"/shots/* "$out/"   # only a run without errors replaces the pictures
 ls -l "$out"
