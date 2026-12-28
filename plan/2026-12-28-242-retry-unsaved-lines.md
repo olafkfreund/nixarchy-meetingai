@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 242
 spec: spec/2026-12-28-242-retry-unsaved-lines.md
 tiers:
