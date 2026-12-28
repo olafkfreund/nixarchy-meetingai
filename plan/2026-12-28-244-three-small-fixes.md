@@ -122,3 +122,4 @@ None yet.
 - codex r1 F2 [blocker] the calendar test can pass while two other places still take the defaults => fixed (plan/2026-12-28-244-three-small-fixes.md)
 - codex r1 F3 the second-try claim needs an entry point and exact checks => fixed (plan/2026-12-28-244-three-small-fixes.md)
 - codex r1 F4 wrong reason for leaving the startup read alone => fixed (plan/2026-12-28-244-three-small-fixes.md)
+- codex-diff r1: 0 findings
