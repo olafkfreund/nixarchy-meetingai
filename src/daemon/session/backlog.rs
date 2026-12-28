@@ -15,9 +15,9 @@ const RATE: usize = SAMPLE_RATE as usize;
 
 /// Most audio kept, in seconds, with what waits to be sent as files.
 #[cfg(not(test))]
-pub(super) const KEEP: usize = 5 * 60;
+const KEEP: usize = 5 * 60;
 #[cfg(test)]
-pub(super) const KEEP: usize = 12;
+const KEEP: usize = 12;
 /// Audio over the limit goes in steps this long, so speech in it can be recognised as such.
 const STEP: usize = RATE * KEEP / 30;
 /// Most audio handed to a connection at once: 100 ms.
@@ -138,12 +138,19 @@ impl Backlog {
         missed
     }
 
-    /// The oldest audio when there is more than may be kept beside `waiting` samples of one side
-    /// that wait as pieces. It is lost; call again until there is nothing.
-    pub fn over(&mut self, waiting: usize) -> Option<Missed> {
-        let room = (RATE * KEEP).saturating_sub(waiting / 2);
-        let length = self.pcm.len() / 2;
-        (length >= room + STEP).then(|| self.take(self.start + STEP))
+    /// The start of the audio without text, in seconds.
+    pub fn uncovered(&self) -> f64 {
+        seconds(self.start)
+    }
+
+    /// Whether there is more than may be kept, with `waiting` samples of one side in pieces.
+    pub fn is_over(&self, waiting: usize) -> bool {
+        (self.pcm.len() + waiting) / 2 >= RATE * KEEP + STEP
+    }
+
+    /// Give up the oldest audio.
+    pub fn drop_oldest(&mut self) -> Missed {
+        self.take(self.end().min(self.start + STEP))
     }
 }
 
@@ -277,20 +284,23 @@ mod tests {
     fn only_the_oldest_goes_at_the_limit() {
         let mut b = Backlog::new();
         b.push(&sound(KEEP as f64, true, false));
-        assert!(b.over(0).is_none());
+        assert!(!b.is_over(0));
         b.push(&sound(1.0, true, false));
-        let lost = b.over(0).unwrap();
+        assert!(b.is_over(0));
+        let lost = b.drop_oldest();
         assert_eq!((lost.start, lost.pcm.len()), (0, STEP * 2));
         assert_eq!(lost.pieces().len(), 1, "speech, so the user is told");
-        while b.over(0).is_some() {}
+        while b.is_over(0) {
+            b.drop_oldest();
+        }
         assert!(b.pcm.len() / 2 < RATE * KEEP + STEP);
         assert!(b.pcm.len() / 2 > RATE * KEEP - STEP);
         // Pieces that wait take up room.
-        assert!(b.over(RATE * 4).is_some());
+        assert!(b.is_over(RATE * 4));
         // A silent side is nothing to tell.
         let mut quiet = Backlog::new();
         quiet.push(&sound(KEEP as f64 + 1.0, false, false));
-        assert!(quiet.over(0).unwrap().pieces().is_empty());
+        assert!(quiet.drop_oldest().pieces().is_empty());
     }
 
     #[test]

@@ -183,11 +183,21 @@ Revert the merge. Nothing about the stored data changes.
 
 ## Deviations
 
+- Steps 3 and 4: the reconnecting is in its own file, `src/daemon/session/stream.rs`, with its tests in `stream_tests.rs`. The recording
+  loop is long already, and this way the path of Parakeet stays as it was. Both steps are in one commit, because step 3 cannot be tested without late lines.
+- Step 3: over the limit, pieces that wait go before audio of the present connection, because they are older.
+- Step 3: when local-only is turned on during a recording, no new connection is opened and no file is sent.
+- Step 3: a word that is spoken at the moment the new connection opens can be cut in two, one half in each part.
+- Step 3: a queue that stays full is tested in the client only; a service that stops reading is tested with a real connection.
 - Step 1: an error message that the service itself sends (`"type":"Error"`) is a drop, not a final error: what it means is not documented,
   and only close code 1008 is known to be final.
 
 ## Evidence
 
+- 3 red: `cargo test --lib connection_does_not_end` with the new path switched off → FAILED, "the recording ended"
+- 3: `cargo test --lib dropped_connection` → 14 passed, three more times at once with no failure
+- 4 red: `cargo test --lib late_line_takes` with the placing switched off → FAILED, the late line came last
+- 4: `cargo test --lib late_line` → 2 passed
 - 2: `cargo test --lib backlog::` → 5 passed
 - 1: `cargo test --lib transcription::` → 42 passed; `live_speech` 7, `provider_flow` 15, `network_resilience` 3 passed
 

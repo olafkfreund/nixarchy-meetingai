@@ -3391,7 +3391,7 @@ async fn preset_auth_survives_add_and_follows_the_endpoint_scheme() {
     }
 }
 
-fn daemon() -> Arc<Daemon> {
+pub(super) fn daemon() -> Arc<Daemon> {
     let root = std::env::temp_dir().join(format!("nm-unit-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     Daemon::new(Options {
@@ -15684,9 +15684,7 @@ async fn a_slow_speech_connection_applies_mute_from_the_moment_it_is_set() {
         c.speak(11..=20).await;
         c.d.inner.lock().mic = true;
         c.speak(21..=30).await;
-        if behaviour == Peer::Listens {
-            c.stop.store(true, Ordering::Relaxed);
-        }
+        c.stop.store(true, Ordering::Relaxed);
         c.end().await
     };
     let (accepted, refused) = tokio::join!(run(Peer::Listens), run(Peer::Refuses));
@@ -15726,10 +15724,10 @@ async fn a_slow_speech_connection_applies_pause_and_stop_while_it_waits() {
 async fn a_slow_speech_connection_that_hangs_up_loses_no_kept_audio() {
     let c = Connecting::start(Duration::from_millis(2000), Peer::HangsUp).await;
     c.speak(1..=60).await;
+    // The recording goes on after the hang-up at two seconds (#251).
+    c.stop.store(true, Ordering::Relaxed);
     let (kept, _) = c.end().await;
-    // Everything up to the hang-up at two seconds, in order.
-    assert!(kept.len() >= 36, "{kept:?}");
-    assert_eq!(kept, (1..=kept.len() as u32).collect::<Vec<_>>());
+    assert_eq!(kept, (1..=60).collect::<Vec<_>>());
 }
 
 /// A local speech engine that answers nothing until `open`, then one request per `every`.
