@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 251
 spec: spec/2026-12-28-251-keep-recording-on-drop.md
 tiers:
