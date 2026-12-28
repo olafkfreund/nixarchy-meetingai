@@ -73,6 +73,10 @@ None yet.
 
 ## Evidence
 
+- 1: `nix-store -q --requisites` on the `shell` check's derivation, searched for the app → 0 matches (1 before); `shell-real` has 1
+- 1: `bash shell/tests/lint.sh` → exit 0
+- O1: `nix-store -q --requisites` on the `shell` check's derivation, searched for the app → 0 matches
+
 ## Review triage
 
 - codex r1: 4 findings
