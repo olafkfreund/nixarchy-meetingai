@@ -10,6 +10,13 @@ impl Daemon {
         CalendarRunning(self.clone())
     }
 
+    /// Whether the calendar tool answers with an event list; for `doctor`. Changes nothing.
+    pub(super) async fn calendar_works(&self) -> bool {
+        super::calendar::fetch(&self.gog_program, now_ms())
+            .await
+            .is_some_and(|out| super::calendar::starts(&out).is_some())
+    }
+
     pub async fn calendar_refresh(self: &Arc<Self>, idle_only: bool) {
         let _running = self.calendar_running();
         if let Some(spans) = self.calendar_lookup(idle_only).await {
