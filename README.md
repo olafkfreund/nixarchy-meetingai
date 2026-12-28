@@ -2129,6 +2129,14 @@ the complete original database and matching key with their original sidecars.
 ## Troubleshooting
 
 ```bash
+nixarchy-meetingai doctor
+```
+
+This checks the daemon, speech, the chosen AI providers, the calendar, the
+overlay plugin and the keys, and says what to do about each problem. It changes
+nothing, and ends with exit code 1 when it finds a problem. To look yourself:
+
+```bash
 systemctl --user status nixarchy-meetingai
 journalctl --user -u nixarchy-meetingai -e
 nixarchy-meetingai ctl providers.status

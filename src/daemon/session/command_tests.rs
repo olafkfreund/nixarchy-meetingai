@@ -18835,3 +18835,56 @@ async fn quitting_with_unsaved_lines_counts_them() {
 async fn quitting_twice_still_notifies() {
     quit_with_two_unsaved(2).await;
 }
+
+/// `doctor` asks whether the calendar tool works: only an event list counts, nothing changes and
+/// agents cannot run it (#248).
+#[tokio::test]
+async fn calendar_check_only_accepts_an_event_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut d = daemon();
+    let gog = d.db_path.parent().unwrap().join("check-gog");
+    std::fs::write(
+        &gog,
+        "#!/bin/sh\necho call >> \"$0.calls\"\ncat \"$0.json\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gog, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let program = gog.to_str().unwrap().to_owned();
+    Arc::get_mut(&mut d).unwrap().gog_program = program.clone();
+    for origin in ["mcp", "agent"] {
+        let refused = d.handle("calendar.check", json!({}), Some(origin)).await;
+        assert!(refused.is_err(), "{origin}");
+    }
+    assert!(!std::path::Path::new(&format!("{program}.calls")).exists());
+
+    d.inner.lock().calendar = Some(crate::daemon::calendar::Event {
+        title: "Held".into(),
+        ..Default::default()
+    });
+    // No file yet: `cat` fails, and so does the tool.
+    let check = |works: bool, case: &'static str| {
+        let d = d.clone();
+        async move {
+            let reply = d.handle("calendar.check", json!({}), None).await.unwrap();
+            assert_eq!(reply, json!({"works": works}), "{case}");
+            let g = d.inner.lock();
+            assert_eq!(g.calendar.as_ref().unwrap().title, "Held", "{case}");
+        }
+    };
+    check(false, "the tool fails").await;
+    for (output, works) in [
+        ("[]", true),
+        (r#"[{"summary":"Invented title"}]"#, true),
+        ("", false),
+        ("{}", false),
+        ("not json", false),
+    ] {
+        std::fs::write(format!("{program}.json"), output).unwrap();
+        check(works, output).await;
+    }
+
+    let mut missing = daemon();
+    Arc::get_mut(&mut missing).unwrap().gog_program = "/nonexistent/gog".into();
+    let reply = missing.handle("calendar.check", json!({}), None).await;
+    assert_eq!(reply.unwrap(), json!({"works": false}));
+}
