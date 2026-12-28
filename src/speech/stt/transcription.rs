@@ -748,7 +748,9 @@ fn event_lines(text: &str) -> Vec<LiveEvent> {
         return Vec::new();
     };
     let mut events = message_events(&value);
+    // An answer that cannot be read is no answer: its speech must not count as recognised.
     if value["is_final"] == true
+        && value["channel"]["alternatives"].is_array()
         && let (Some(start), Some(duration)) = (value["start"].as_f64(), value["duration"].as_f64())
     {
         events.push(LiveEvent::Covered {
@@ -1718,6 +1720,7 @@ mod tests {
             event_lines(r#"{"type":"Error","message":"oops"}"#),
             vec![LiveEvent::Dropped("oops".into())]
         );
+        assert!(event_lines(r#"{"is_final":true,"start":4.0,"duration":0.5}"#).is_empty());
         // An empty final result still says how far recognition is.
         assert_eq!(
             event_lines(

@@ -187,6 +187,9 @@ Revert the merge. Nothing about the stored data changes.
   loop is long already, and this way the path of Parakeet stays as it was. Both steps are in one commit, because step 3 cannot be tested without late lines.
 - Step 5: the sign is in `shell/Header.qml`, where the other recording signs are, not in `Overlay.qml`. It reads "No transcript".
 - Step 3: a third daemon test used a hang-up to end the recording (`a_failed_speech_stream_tears_capture_down_through_the_gate`). It now uses a final error.
+- Step 3: a piece that fails while the connection is away waits for it and gets three new tries, at most three times over. The outage is no
+  reason to give the speech up, and a broken file address cannot cost more than nine requests a piece.
+- Step 5: after a reload of a view with more than 500 lines, which lines are shown still goes by when they were saved; only their order goes by time.
 - Step 3: over the limit, pieces that wait go before audio of the present connection, because they are older.
 - Step 3: when local-only is turned on during a recording, no new connection is opened and no file is sent.
 - Step 3: a word that is spoken at the moment the new connection opens can be cut in two, one half in each part.
@@ -196,6 +199,8 @@ Revert the merge. Nothing about the stored data changes.
 
 ## Evidence
 
+- 5 note: `shell/tests/smoke.sh` → "FAIL (locked): the free setting was not sent": a 6-second limit on a machine with load 75; the same code passed next time
+- 5: `shell/tests/lint.sh` → exit 0; `shell/tests/smoke.sh` → "smoke ok"
 - 6: `README.md` read again after the change → text as planned
 - 3 red: `cargo test --lib connection_does_not_end` with the new path switched off → FAILED, "the recording ended"
 - 3: `cargo test --lib dropped_connection` → 14 passed, three more times at once with no failure
@@ -217,3 +222,13 @@ Revert the merge. Nothing about the stored data changes.
 - codex-plan r1 F8 The fake service cannot prove times, both sides or pause privacy => fixed (plan/2026-12-28-251-keep-recording-on-drop.md): it is extended
 - codex-plan r1 F9 A resumed meeting is needed to check times and speakers => fixed (plan/2026-12-28-251-keep-recording-on-drop.md)
 - codex-plan r1 F10 Two tests and the replay example expect a drop to end the recording => fixed (plan/2026-12-28-251-keep-recording-on-drop.md)
+- codex-diff r1: 9 findings
+- codex-diff r1 F1 [blocker] Giving up audio that was not sent yet moves the clock of the connection => fixed (src/daemon/session/stream.rs): it is dropped first
+- codex-diff r1 F2 [blocker] After a final error nothing stops the recording when keeping audio ends too => fixed (src/daemon/session/stream.rs)
+- codex-diff r1 F3 [blocker] An unreadable final answer counts as recognised => fixed (src/speech/stt/transcription.rs)
+- codex-diff r1 F4 Text that comes after the limit is still called a gap => fixed (src/daemon/session/stream.rs)
+- codex-diff r1 F5 Pieces are counted at half their size, and those on their way not at all => fixed (src/daemon/session/backlog.rs)
+- codex-diff r1 F6 A piece that waits for the connection gets new tries without end => fixed (src/daemon/session/stream.rs): bounded
+- codex-diff r1 F7 A full overlay drops a newer line for an older one => fixed (shell/Client.qml): not for the choice of lines after a reload, see Deviations
+- codex-diff r1 F8 No test for the time limit after Stop in the real loop => fixed (src/daemon/session/stream_tests.rs)
+- codex-diff r1 F9 The tests accept a line twice => fixed (src/daemon/session/stream_tests.rs): only where a connection began within the sound

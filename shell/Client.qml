@@ -96,7 +96,7 @@ Item {
     readonly property string shownCandidate: viewId !== "" ? viewId : currentCandidate
     onCurrentCandidateChanged: { root.viewId = ""; root.refreshCand(); }
 
-    readonly property int maxLines: 500
+    property int maxLines: 500
     property int rebuildSeq: 0        // the latest rebuild; an earlier one stops
     property bool rebuilding: false
     // A sentence whose connection dropped is never finished as it stands (#251).
@@ -467,8 +467,11 @@ Item {
         // A reload can have fetched this line before its event arrived.
         const key = String(ev.id || ev.unsaved || "");
         if (!partial && key !== "") for (let i = lines.count - 1; i >= 0; i--) if (root.lineKey(lines.get(i)) === key) return;
-        root.addRow(String(ev.who || ""), String(ev.speaker || ""), String(ev.text || ""), partial, -1, ev.t0, ev.t1, { lineId: ev.id, unsaved: ev.unsaved, speakerKey: ev.speaker_key, edited: ev.edited, heard: ev.heard, bookmarked: ev.bookmarked, shortened: ev.shortened });
-        if (ev.late === true && !root.rebuilding) root.placeRow(lines.count - 1);   // a rebuild orders the rows at its end
+        root.addRow(String(ev.who || ""), String(ev.speaker || ""), String(ev.text || ""), partial, -1, ev.t0, ev.t1, { lineId: ev.id, unsaved: ev.unsaved, speakerKey: ev.speaker_key, edited: ev.edited, heard: ev.heard, bookmarked: ev.bookmarked, shortened: ev.shortened, late: ev.late });
+        if (ev.late === true) {
+            if (!root.rebuilding) root.placeRow(lines.count - 1);   // a rebuild orders the rows at its end
+            root.trimRows();   // only now: the oldest by time goes, not the oldest to arrive
+        }
     }
 
     // Answers and errors share the transcript model: one virtualized list.
@@ -478,8 +481,9 @@ Item {
         lines.append({ who: who, speaker: speaker, body: body, partial: partial, turn: turn === undefined ? -1 : turn, t0: t0 === undefined ? -1 : Number(t0), t1: t1 === undefined ? -1 : Number(t1),
             lineId: String(x.lineId || ""), unsaved: String(x.unsaved || ""), speakerKey: String(x.speakerKey || ""), sources: String(x.sources || ""), citeMax: Number(x.citeMax) || 0, citeNotes: Number(x.citeNotes) || 0, changedAfter: x.changedAfter === true,
             edited: x.edited === true, heard: String(x.heard || ""), bookmarked: x.bookmarked === true, shortened: x.shortened === true, flash: false });
-        while (lines.count > root.maxLines) lines.remove(0);
+        if (x.late !== true) root.trimRows();
     }
+    function trimRows() { while (lines.count > root.maxLines) lines.remove(0); }
 
     function onEvent(ev) {
         // the tail of a turn that was superseded by a new question must not touch the new one

@@ -32,6 +32,8 @@ enum Conn {
     Until(u32, CloseCode),
     /// Take audio, answer pings, give no text.
     Mute,
+    /// Give no text until this number is heard, then all of it.
+    Slow(u32),
     /// Give text, but at the end close without the last of it.
     Curt,
     /// Open it and never read or answer again.
@@ -172,6 +174,7 @@ async fn talk(mut tcp: TcpStream, conn: Conn, heard: Arc<Mutex<Heard>>) {
         )
     };
     let (mut at, mut open) = (0, [(0, 0); 2]);
+    let (mut held, mut slow) = (Vec::new(), matches!(conn, Conn::Slow(_)));
     while let Some(Ok(message)) = ws.next().await {
         match message {
             Frame::Binary(pcm) => {
@@ -185,6 +188,14 @@ async fn talk(mut tcp: TcpStream, conn: Conn, heard: Arc<Mutex<Heard>>) {
                         open[side] = (n, at);
                         if n > 0 {
                             heard.lock().live.push(n);
+                        }
+                        slow &= !matches!(conn, Conn::Slow(last) if n >= last);
+                        if slow {
+                            held.push(result(side, was, from, at));
+                            continue;
+                        }
+                        for frame in held.drain(..) {
+                            let _ = ws.send(frame).await;
                         }
                         if !matches!(conn, Conn::Mute)
                             && ws.send(result(side, was, from, at)).await.is_err()
@@ -291,6 +302,8 @@ struct Bench {
     at: usize,
     /// Number, side and start of what was said.
     said: Vec<(u32, usize, f64)>,
+    /// Where connections began: only there may a sound be cut in two.
+    cuts: Vec<f64>,
     events: broadcast::Receiver<Value>,
     told: Vec<Value>,
 }
@@ -315,6 +328,7 @@ impl Bench {
             offset,
             at: 0,
             said: Vec::new(),
+            cuts: Vec::new(),
             events,
             told: Vec::new(),
         }
@@ -322,7 +336,10 @@ impl Bench {
 
     async fn step(&mut self) {
         let closing = self.stop.load(Ordering::Relaxed);
-        self.d.run_stream(self.s.as_mut().unwrap(), closing).await;
+        let s = self.s.as_mut().unwrap();
+        self.d.run_stream(s, closing).await;
+        self.cuts.push(s.origin() + self.offset);
+        self.cuts.dedup();
         while let Ok(event) = self.events.try_recv() {
             self.told.push(event);
         }
@@ -393,7 +410,7 @@ impl Bench {
     }
 
     /// The numbers with a line; each once, on its side and at its time. Only a sound that a new
-    /// connection or the limit cut in two may have a line for each part.
+    /// connection cut in two may have a line for each part.
     fn lines(&self) -> Vec<u32> {
         let mut all: Vec<u32> = Vec::new();
         for (who, _, text, start) in stored(&self.d, &self.meeting) {
@@ -408,11 +425,13 @@ impl Bench {
                 (-0.15..0.4).contains(&late),
                 "{numbers:?}: {start} {said:?}"
             );
-            let new: Vec<u32> = numbers
-                .into_iter()
-                .filter(|n| late < 0.05 || !all.contains(n))
-                .collect();
-            all.extend(new);
+            for n in numbers {
+                let from = self.said.iter().find(|s| s.0 == n).unwrap().2;
+                let cut = self.cuts.iter().any(|c| *c > from && *c < from + 0.4);
+                if !(cut && all.contains(&n)) {
+                    all.push(n);
+                }
+            }
         }
         all.sort_unstable();
         all
@@ -592,6 +611,15 @@ async fn dropped_connection_is_not_needed_to_report_a_service_without_text() {
 }
 
 #[tokio::test]
+async fn dropped_connection_is_not_what_late_text_means() {
+    let mut b = Bench::start(vec![Conn::Slow(33)]).await;
+    b.say(1..=36).await;
+    b.end().await;
+    b.assert_complete();
+    assert_eq!(b.messages("gives no text").len(), 1);
+}
+
+#[tokio::test]
 async fn dropped_connection_ends_in_time_when_no_file_is_answered() {
     let mut script = vec![Conn::Until(3, CloseCode::Error)];
     script.extend([Conn::Status(503); 40]);
@@ -653,6 +681,16 @@ async fn dropped_connection_with_a_final_error_goes_on_only_with_kept_audio() {
     assert_eq!(b.messages("cannot read this audio").len(), 1);
     assert_eq!(b.service.heard.lock().dials, 1);
     b.end().await;
+
+    // Once the audio cannot be kept either, nothing is left to record for.
+    let mut b = Bench::start(script()).await;
+    b.say(1..=8).await;
+    assert!(!b.stop.load(Ordering::Relaxed));
+    b.d.inner.lock().audio_writer = None;
+    b.step().await;
+    assert!(b.stop.load(Ordering::Relaxed));
+    b.end().await;
+    assert_eq!(b.messages("Recording stopped").len(), 1);
 
     // At the start the recording ends, kept or not.
     let mut b = Bench::start(vec![Conn::Status(401)]).await;
@@ -761,6 +799,33 @@ async fn dropped_connection_does_not_end_the_recording() {
     assert!(!r.stop.load(Ordering::Relaxed), "the recording ended");
     let (lines, _) = r.end().await;
     assert_eq!(lines, (1..=8).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn dropped_connection_does_not_hold_up_the_end_of_the_recording() {
+    let mut script = vec![Conn::Until(3, CloseCode::Error)];
+    script.extend([Conn::Status(503); 60]);
+    let r = Room::start(script).await;
+    r.service.files_answer.store(false, Ordering::Relaxed);
+    *r.d.drain.lock() = DrainLimits {
+        total: Duration::from_secs(60),
+        stalled: Duration::from_secs(1),
+        quitting: Duration::from_secs(60),
+        waiting: Duration::from_secs(60),
+    };
+    let mut events = r.d.subscribe();
+    r.say(1..=5).await;
+    let (lines, _) = r.end().await;
+    assert_eq!(lines, [1, 2]);
+    let mut gaps = 0;
+    while let Ok(e) = events.try_recv() {
+        gaps += usize::from(
+            e["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("No transcript")),
+        );
+    }
+    assert_eq!(gaps, 1);
 }
 
 #[tokio::test]

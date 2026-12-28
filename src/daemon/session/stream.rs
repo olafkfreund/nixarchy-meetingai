@@ -3,15 +3,16 @@
 //! never kept waiting by the network.
 
 use super::{
-    backlog::{Backlog, Missed, Retry, wait},
+    backlog::{Backlog, Piece, Retry, wait},
     *,
 };
-use crate::{ai::recap::mmss, speech::stt::transcription::BatchChunk};
+use crate::ai::recap::mmss;
 use std::{collections::HashMap, collections::VecDeque, pin::Pin, task::Poll};
 
 type Connection = Pin<Box<dyn Future<Output = Result<LiveTranscriber, SttError>> + Send>>;
 
-/// How often a piece is sent before its speech counts as lost.
+/// How often a piece is sent before its speech counts as lost; how often it may wait for the
+/// connection to come back when that failed.
 const TRIES: usize = 3;
 /// Pieces on their way at the same time.
 const AT_ONCE: usize = 2;
@@ -52,12 +53,14 @@ pub(super) struct Stream {
     full: Option<Instant>,
     /// Speaker numbers of this connection start here; the next free one.
     speakers: (i64, i64),
-    waiting: VecDeque<BatchChunk>,
+    waiting: VecDeque<Piece>,
     files: tokio::task::JoinSet<Result<String, String>>,
-    flying: HashMap<tokio::task::Id, BatchChunk>,
+    flying: HashMap<tokio::task::Id, Piece>,
     finished: u64,
     /// Lost speech, in seconds of the recording, that the user is still to be told of.
     gaps: Vec<(f64, f64)>,
+    /// Speech given up while this connection still had it: its text can come yet.
+    pending: Vec<(u8, f64, f64)>,
     /// The service answers but gives no text; the user knows.
     mute: bool,
 }
@@ -83,6 +86,7 @@ impl Stream {
             flying: HashMap::new(),
             finished: 0,
             gaps: Vec::new(),
+            pending: Vec::new(),
             mute: false,
         };
         stream.connect();
@@ -115,17 +119,31 @@ impl Stream {
             && self.flying.is_empty()
     }
 
-    fn lost(&mut self, pieces: impl IntoIterator<Item = BatchChunk>) {
-        self.gaps.extend(pieces.into_iter().map(|p| (p.1, p.2)));
+    fn lost(&mut self, pieces: impl IntoIterator<Item = Piece>) {
+        self.gaps
+            .extend(pieces.into_iter().map(|p| (p.start, p.end)));
     }
 
     /// The parts without text since the last connection worked, as files to send.
     fn miss(&mut self) {
-        let missed: Missed = self.backlog.reconnect();
+        self.settle();
+        let missed = self.backlog.reconnect();
         self.waiting.extend(missed.pieces());
         self.waiting
             .make_contiguous()
-            .sort_by(|a, b| a.1.total_cmp(&b.1));
+            .sort_by(|a, b| a.start.total_cmp(&b.start));
+    }
+
+    /// The connection is gone: what it still owed is lost.
+    fn settle(&mut self) {
+        let pending = self.pending.drain(..).map(|p| (p.1, p.2));
+        self.gaps.extend(pending);
+    }
+
+    /// Where the current connection began, in seconds of the recording.
+    #[cfg(test)]
+    pub fn origin(&self) -> f64 {
+        self.backlog.origin()
     }
 }
 
@@ -160,6 +178,11 @@ impl Daemon {
             let waiting = std::mem::take(&mut s.waiting);
             s.lost(waiting);
         }
+        // Without recognition the kept audio is all there is.
+        if s.over && !closing && self.inner.lock().audio_writer.is_none() {
+            self.error("Recording stopped: there is no speech recognition, and its audio is not kept any more.");
+            self.stop_recording_of(&s.meeting);
+        }
         if let Some(connection) = &mut s.connecting {
             // The first connection is worth waiting for after Stop; it gets all the audio.
             if closing && !s.first {
@@ -184,11 +207,11 @@ impl Daemon {
         }
         self.feed_stream(s, closing);
         self.drain_stream(s, closing);
+        self.keep_to_limit(s, closing);
         // After Stop there is no other connection: what this one left goes as files.
         if closing && s.live.is_none() && s.connecting.is_none() && !s.over {
             s.miss();
         }
-        self.keep_to_limit(s);
         self.send_files(s, closing);
         if !s.away && s.waiting.is_empty() && s.flying.is_empty() {
             self.tell_gaps(s);
@@ -243,6 +266,7 @@ impl Daemon {
         // Not known to be lost before now; the end is open when the recording goes on.
         let from = s.backlog.uncovered();
         let missed = s.backlog.reconnect();
+        s.settle();
         self.end_turns();
         let (kept, recoverable, stopping) = {
             let g = self.inner.lock();
@@ -355,6 +379,8 @@ impl Daemon {
             LiveEvent::Covered { channel, until } => {
                 s.backlog.cover(channel, until);
                 s.mute = false;
+                s.pending
+                    .retain(|p| p.0 != channel || p.2 > until + origin + 0.1);
                 return;
             }
             LiveEvent::Transcript(mut line) => {
@@ -384,9 +410,10 @@ impl Daemon {
     }
 
     /// Drop the oldest audio over the limit: first what waits as pieces, then what has no text.
-    fn keep_to_limit(self: &Arc<Self>, s: &mut Stream) {
+    fn keep_to_limit(self: &Arc<Self>, s: &mut Stream, closing: bool) {
         loop {
-            let waiting = s.waiting.iter().map(|p| p.3.len()).sum::<usize>();
+            let pieces = s.waiting.iter().chain(s.flying.values());
+            let waiting = pieces.map(|p| p.pcm.len()).sum::<usize>();
             if !s.backlog.is_over(waiting) {
                 return;
             }
@@ -394,14 +421,22 @@ impl Daemon {
                 s.lost([piece]);
                 continue;
             }
+            if s.live.is_some() && s.backlog.oldest_is_unsent() {
+                self.last_events(s, closing, "Speech service is far behind");
+            }
             let pieces = s.backlog.drop_oldest().pieces();
-            if s.live.is_some() && !pieces.is_empty() && !std::mem::replace(&mut s.mute, true) {
+            if s.live.is_none() {
+                s.lost(pieces);
+                continue;
+            }
+            let speech = pieces.iter().map(|p| (p.channel, p.start, p.end));
+            s.pending.extend(speech);
+            if !pieces.is_empty() && !std::mem::replace(&mut s.mute, true) {
                 self.emit(
                     "notice",
                     json!({"text": "The speech service is connected but gives no text."}),
                 );
             }
-            s.lost(pieces);
         }
     }
 
@@ -412,7 +447,7 @@ impl Daemon {
                 Ok((id, text)) => (id, text),
                 Err(error) => (error.id(), Err(error.to_string())),
             };
-            let Some(piece) = s.flying.remove(&id) else {
+            let Some(mut piece) = s.flying.remove(&id) else {
                 continue;
             };
             match text {
@@ -420,12 +455,15 @@ impl Daemon {
                     s.finished += 1;
                     let text = text.trim();
                     if !text.is_empty() {
-                        let times = (piece.1 + s.offset, piece.2 + s.offset);
-                        self.push_late(&s.meeting, piece.0, times, text);
+                        let times = (piece.start + s.offset, piece.end + s.offset);
+                        self.push_late(&s.meeting, piece.channel, times, text);
                     }
                 }
                 // The network is gone again: wait for it like the rest.
-                Err(_) if s.away && !closing => s.waiting.push_front(piece),
+                Err(_) if s.away && !closing && piece.failed + 1 < TRIES => {
+                    piece.failed += 1;
+                    s.waiting.push_front(piece);
+                }
                 Err(error) => {
                     tracing::warn!(event = "speech_piece_lost", error);
                     s.finished += 1;
@@ -438,7 +476,8 @@ impl Daemon {
             && (!s.away || closing)
             && let Some(piece) = s.waiting.pop_front()
         {
-            let (me, config, samples) = (self.clone(), s.config.clone(), piece.3.clone());
+            let (me, config) = (self.clone(), s.config.clone());
+            let samples: Vec<f32> = piece.pcm.iter().map(|x| f32::from(*x) / 32767.0).collect();
             let task = s.files.spawn(async move {
                 let mut tried = 0;
                 loop {
@@ -456,10 +495,6 @@ impl Daemon {
     }
 
     fn tell_gaps(&self, s: &mut Stream) {
-        // While the service gives no text there is a new gap every few seconds: one message then.
-        if s.mute && s.live.is_some() {
-            return;
-        }
         if let Some(spans) = spans(&mut s.gaps, s.offset) {
             tracing::warn!(event = "transcript_gap", spans);
             self.emit(

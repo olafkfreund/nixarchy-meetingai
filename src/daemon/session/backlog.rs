@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     audio::SAMPLE_RATE,
-    speech::stt::transcription::{BatchChunk, BatchChunks},
+    speech::stt::transcription::{BatchChunks, pcm16},
 };
 
 const RATE: usize = SAMPLE_RATE as usize;
@@ -41,18 +41,32 @@ pub(super) struct Missed {
     pcm: Vec<i16>,
 }
 
+/// Speech of one side to send as a file, with its time in the recording.
+pub(super) struct Piece {
+    pub channel: u8,
+    pub start: f64,
+    pub end: f64,
+    /// 16-bit like the backlog: one second of one side is half a second of it in memory.
+    pub pcm: Vec<i16>,
+    /// How often it came back unrecognised.
+    pub failed: usize,
+}
+
 impl Missed {
-    /// The speech in it, in pieces with their time in the recording.
-    pub fn pieces(&self) -> Vec<BatchChunk> {
+    /// The speech in it.
+    pub fn pieces(&self) -> Vec<Piece> {
         let mut splitter = BatchChunks::default();
         let mut pieces = splitter.push(&self.pcm);
         pieces.extend(splitter.finish());
         let at = seconds(self.start);
-        for (_, start, end, _) in &mut pieces {
-            *start += at;
-            *end += at;
-        }
-        pieces
+        let piece = |(channel, start, end, samples): (u8, f64, f64, Vec<f32>)| Piece {
+            channel,
+            start: start + at,
+            end: end + at,
+            pcm: pcm16(&samples).collect(),
+            failed: 0,
+        };
+        pieces.into_iter().map(piece).collect()
     }
 }
 
@@ -81,8 +95,7 @@ impl Backlog {
     }
 
     pub fn push(&mut self, samples: &[f32]) {
-        self.pcm
-            .extend(crate::speech::stt::transcription::pcm16(samples));
+        self.pcm.extend(pcm16(samples));
     }
 
     /// What the current connection gets next; [`Self::sent`] once it has taken it.
@@ -146,6 +159,12 @@ impl Backlog {
     /// Whether there is more than may be kept, with `waiting` samples of one side in pieces.
     pub fn is_over(&self, waiting: usize) -> bool {
         (self.pcm.len() + waiting) / 2 >= RATE * KEEP + STEP
+    }
+
+    /// Whether the oldest audio reaches into what the current connection was not sent. Its clock
+    /// would be wrong after that.
+    pub fn oldest_is_unsent(&self) -> bool {
+        self.next < self.start + STEP
     }
 
     /// Give up the oldest audio.
@@ -220,7 +239,7 @@ mod tests {
         let pieces = missed.pieces();
         pieces
             .iter()
-            .map(|p| (p.0, round(p.1), round(p.2)))
+            .map(|p| (p.channel, round(p.start), round(p.end)))
             .collect()
     }
 
@@ -286,7 +305,9 @@ mod tests {
         b.push(&sound(KEEP as f64, true, false));
         assert!(!b.is_over(0));
         b.push(&sound(1.0, true, false));
-        assert!(b.is_over(0));
+        assert!(b.is_over(0) && b.oldest_is_unsent());
+        send_all(&mut b);
+        assert!(!b.oldest_is_unsent());
         let lost = b.drop_oldest();
         assert_eq!((lost.start, lost.pcm.len()), (0, STEP * 2));
         assert_eq!(lost.pieces().len(), 1, "speech, so the user is told");

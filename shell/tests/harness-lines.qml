@@ -767,6 +767,12 @@ ShellRoot {
                 root.out.speechAwayShown = !was && !!sign && /recording goes on/.test(sign.tooltipText) && root.unfinished(c) === 0;
                 c.onEvent({ event: "state", speech_away: false });
                 root.out.speechAwayGone = !root.find(card, "speechAway");
+                // A full view does not give up a newer line for an older one.
+                const first = c.lineKey(c.transcript.get(0)), old = root.waiting("late-2", "too old to show", false);
+                c.maxLines = c.transcript.count;
+                old.t0 = 0; old.t1 = 0; old.late = true;
+                c.onEvent(old);
+                root.out.lateKeepsNewer = c.lineKey(c.transcript.get(0)) === first && c.transcript.count === c.maxLines;
                 c.onEvent({ event: "session.reset" });
                 root.out.resetForgetsSpeaker = c.lastSpeaker === "";   // #235
                 console.log("LINES " + JSON.stringify(root.out));

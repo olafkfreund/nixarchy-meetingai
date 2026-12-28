@@ -1146,7 +1146,7 @@ for key in ("recipeDeleteAsks", "recipesResetAsks", "regenerateHiddenWhenFresh",
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 for key in ("refusedSettingBack", "settingFocusMoved", "refusedFieldBack", "unchangedFieldKeepsError", "refusedItemBack", "olderFailureApart", "refusalKeepsAnswering", "ownFailureInNow", "reloadShowsEachLineOnce", "reloadKeepsCorrection", "reloadKeepsLiveSpeaker", "jumpKeepsSpeaker", "reloadFindsStoredSpeaker", "resetForgetsSpeaker",
-            "unsavedMarked", "unsavedNotInPast", "unsavedBackAfterJump", "otherMeetingSavedIgnored", "savedInPlace", "savedHasActions", "savedDuringRebuild", "savedBetweenPages", "latePlaced", "lateUnsavedReload", "lateStoredReload", "speechAwayShown", "speechAwayGone"):   # #216, #223, #233, #235, #242
+            "unsavedMarked", "unsavedNotInPast", "unsavedBackAfterJump", "otherMeetingSavedIgnored", "savedInPlace", "savedHasActions", "savedDuringRebuild", "savedBetweenPages", "latePlaced", "lateUnsavedReload", "lateStoredReload", "speechAwayShown", "speechAwayGone", "lateKeepsNewer"):   # #216, #223, #233, #235, #242
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 if d.get("replacedRows") != "asked:asked before|answer:answered before|system:new one|system:new two|system:new three":
