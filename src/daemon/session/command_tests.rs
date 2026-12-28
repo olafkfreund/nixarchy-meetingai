@@ -9393,6 +9393,64 @@ async fn a_candidate_means_consent_and_late_local_only_is_refused() {
 }
 
 #[tokio::test]
+async fn a_failed_settings_read_refuses_the_start_and_a_second_try_asks_for_consent() {
+    let d = daemon();
+    d.handle(
+        "settings.set",
+        json!({"key": "meeting_mode", "value": "interviewer"}),
+        None,
+    )
+    .await
+    .unwrap();
+    let sql = |sql: &str| d.inner.lock().db.connection().execute_batch(sql).unwrap();
+    sql("ALTER TABLE app_settings RENAME TO app_settings_away");
+    let err = d.handle("record.start", json!({}), None).await.unwrap_err();
+    assert!(err.starts_with("Could not read the settings"), "{err}");
+    {
+        let g = d.inner.lock();
+        assert!(g.recording.is_none());
+        let meetings: i64 =
+            g.db.connection()
+                .query_row("SELECT count(*) FROM meetings", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(meetings, 0);
+    }
+    sql("ALTER TABLE app_settings_away RENAME TO app_settings");
+    let err = d.handle("record.start", json!({}), None).await.unwrap_err();
+    assert!(err.starts_with("consent_required: "), "{err}");
+}
+
+#[tokio::test]
+async fn a_failed_settings_read_keeps_the_settings_in_use() {
+    let d = daemon();
+    d.handle(
+        "settings.set",
+        json!({"key": "text_scale", "value": 120}),
+        None,
+    )
+    .await
+    .unwrap();
+    // One value that is not text: reading all settings fails, writing one still works.
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch("INSERT INTO app_settings(key,value) VALUES('broken',x'00ff')")
+        .unwrap();
+    d.calendar_refresh(false).await;
+    assert_eq!(d.inner.lock().settings.text_scale, 120, "calendar check");
+    d.inner.lock().settings.text_scale = 120;
+    d.handle(
+        "prompts.set",
+        json!({"mode": "general", "kind": "follow_up", "text": "x"}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(d.inner.lock().settings.text_scale, 120, "saving a prompt");
+}
+
+#[tokio::test]
 async fn interviewer_mode_alone_needs_consent_and_a_candidate_blocks_team_series() {
     let d = daemon();
     let call = |cmd: &'static str, args: Value| {

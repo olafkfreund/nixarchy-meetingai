@@ -141,7 +141,9 @@ impl Daemon {
             {
                 return Err("This meeting is being deleted.".into());
             }
-            g.settings = Settings::load(&g.db).unwrap_or_default();
+            g.settings = Settings::load(&g.db).map_err(|e| {
+                format!("Could not read the settings, so recording did not start: {e}")
+            })?;
             let chosen = if new && g.resume_meeting.is_some() {
                 None
             } else {

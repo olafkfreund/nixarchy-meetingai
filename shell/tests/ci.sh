@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The whole shell suite, headless: what the `shell` flake check and the CI fallback run.
+# The shell suite, headless: what the `shell` flake check and the CI fallback run.
+# Not here: smoke-real.sh, which needs the app (the `shell-real` flake check).
 # usage: ci.sh [OUT_DIR]   (crops land in OUT_DIR/<scenario>-<scale>). Needs the tools and
 # variables of `nix develop .#shell`; the scripts it calls must never get MEETINGAI_ON_DESKTOP.
 set -euo pipefail
@@ -14,7 +15,6 @@ export MEETINGAI_GEOMETRY=1
 step() { echo "=== $*"; }
 step lint;       bash "$here/lint.sh"
 step smoke;      bash "$here/smoke.sh"
-step smoke-real; bash "$here/smoke-real.sh"
 step call-state; bash "$here/call-state.sh"
 step keys;       bash "$here/keys.sh"
 for scale in 100 150; do
