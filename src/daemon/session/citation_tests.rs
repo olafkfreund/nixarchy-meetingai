@@ -49,6 +49,7 @@ fn window_keeps_newest_notes_and_maps_labels_to_saved_lines() {
         who: "them",
         speaker: Some(0),
         id: Some(first),
+        pending: None,
         t0: 2.0,
     });
     g.transcript.push(Entry {
@@ -56,6 +57,7 @@ fn window_keeps_newest_notes_and_maps_labels_to_saved_lines() {
         who: "them",
         speaker: Some(0),
         id: None,
+        pending: None,
         t0: 8.0,
     });
     g.transcript.push(Entry {
@@ -63,6 +65,7 @@ fn window_keeps_newest_notes_and_maps_labels_to_saved_lines() {
         who: "them",
         speaker: Some(0),
         id: Some(next.clone()),
+        pending: None,
         t0: 12.0,
     });
     let (sources, notes, transcript) = d.cite_window(&g, None);
@@ -114,6 +117,7 @@ fn quoted_line_is_first_citation_without_duplicating_recent_speech() {
                 who: "them",
                 speaker: None,
                 id: Some(id),
+                pending: None,
                 t0: i as f64,
             });
         }

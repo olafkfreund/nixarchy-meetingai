@@ -169,7 +169,15 @@ Revert the merge commit. Nothing stored changes form, so no data needs to be con
 
 ## Deviations
 
-None yet.
+- Files not in the list: `src/db/mod.rs` and `src/db/encryption.rs` (the usual 5 s wait has a name now, so it can be put
+  back after a try), and `src/daemon/session/citation_tests.rs` (its entries need the new field).
+- `transcript.saved` also has `meeting`, one event for each. Without it, a save for an earlier meeting would act on the
+  meeting that is shown.
+- Step 4: a save that arrives while a rebuild runs starts the rebuild again, whether or not the line is shown, because the
+  event can overtake a reply that still calls the line unsaved. Without a running rebuild an unknown id does nothing, as
+  the overlay may have dropped its oldest rows. Rebuilds have their own counter, not `rowsEpoch`, so that they do not
+  cancel a jump to a line.
+- The bound's test is called `the_unsaved_queue_is_bounded`.
 
 ## Evidence
 

@@ -67,6 +67,13 @@ ShellRoot {
         for (var i = 0; i < kids.length; i++) allByLabel(kids[i], needle, acc, (depth || 0) + 1);
         return acc;
     }
+    // Rows of a line, stored or waiting (#242)
+    function withKey(c, key) {
+        const r = [];
+        for (let i = 0; i < c.transcript.count; i++) if (c.lineKey(c.transcript.get(i)) === key) r.push(c.transcript.get(i));
+        return r;
+    }
+    function waiting(id, text, short) { return { event: "transcript.final", who: "system", speaker: "Alex", speaker_key: "0", text: text, t0: 950, t1: 951, id: null, unsaved: id, edited: false, bookmarked: false, shortened: short }; }
     function rowItem(it, lineId, depth) {
         if (!it || !it.visible || (depth || 0) > 60) return null;
         if (it.lineId === lineId) return it;
@@ -674,6 +681,43 @@ ShellRoot {
                 c.backToLatest();
             } else if (root.phase === 100) {
                 root.out.reloadFindsStoredSpeaker = c.lastSpeaker === "Alex";
+                // #242: a line that waits to be saved
+                const w = root.waiting("wait-1", "a long line\n[Line shortened in the live view; the complete original is not saved yet.]", true);
+                c.send("test.unsaved", { rows: [w] });
+                c.onEvent(w);
+            } else if (root.phase === 102) {
+                let mark = root.find(card, "unsavedMark"), at = mark;
+                while (at && at.unsaved === undefined) at = at.parent;
+                root.out.unsavedMarked = !!mark && !!at && at.unsaved === "wait-1" && !at.actionable && !root.find(at, "lineMore");
+                c.transcript.clear();   // a line that is shown needs no fetch
+                c.openLine("past-chunk");
+            } else if (root.phase === 104) {
+                c.onEvent(root.waiting("wait-1", "again", false));
+                root.out.unsavedNotInPast = c.viewingPast && root.withKey(c, "wait-1").length === 0;
+                c.backToLatest();
+            } else if (root.phase === 106) {
+                const back = root.withKey(c, "wait-1");
+                root.out.unsavedBackAfterJump = back.length === 1 && back[0].unsaved === "wait-1" && c.lineKey(c.transcript.get(c.transcript.count - 1)) === "wait-1";
+                c.onEvent({ event: "transcript.saved", meeting: "another", ids: ["wait-1"] });
+                root.out.otherMeetingSavedIgnored = root.withKey(c, "wait-1")[0].unsaved === "wait-1";
+                c.send("test.store", {});
+                c.onEvent({ event: "transcript.saved", meeting: "1", ids: ["wait-1"] });
+                const now = root.withKey(c, "wait-1");
+                root.out.savedInPlace = now.length === 1 && now[0].lineId === "wait-1" && now[0].unsaved === "" && /original is saved\.\]$/.test(now[0].body);
+            } else if (root.phase === 108) {
+                const item = root.rowItem(card, "wait-1");
+                root.out.savedHasActions = !!item && item.actionable && !root.find(card, "unsavedMark");
+                // Saved while a rebuild runs: its first reply still calls the line unsaved.
+                const w2 = root.waiting("wait-2", "second wait", false);
+                c.onEvent(w2);
+                c.send("test.unsaved", { rows: [w2] });
+                c.pageLines = 500;
+                c.rebuild();
+                c.send("test.store", {});
+                c.onEvent({ event: "transcript.saved", meeting: "1", ids: ["wait-2"] });
+            } else if (root.phase === 110) {
+                const both = root.withKey(c, "wait-1").concat(root.withKey(c, "wait-2"));
+                root.out.savedDuringRebuild = both.length === 2 && both.every(r => r.unsaved === "" && r.lineId !== "");
                 c.onEvent({ event: "session.reset" });
                 root.out.resetForgetsSpeaker = c.lastSpeaker === "";   // #235
                 console.log("LINES " + JSON.stringify(root.out));

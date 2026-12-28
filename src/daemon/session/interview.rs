@@ -267,6 +267,7 @@ impl Daemon {
         let id = &candidate.id;
         candidates::delete_all(g.db.connection(), id).map_err(|e| e.to_string())?;
         if let Some(meeting) = &candidate.meeting_id {
+            g.unsaved.forget(meeting);
             self.drop_audio(g, meeting);
         }
         // The session may hold the interview's sources and chat (or its question bank in prompts).

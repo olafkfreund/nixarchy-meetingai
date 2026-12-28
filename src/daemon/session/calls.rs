@@ -784,6 +784,11 @@ impl Daemon {
         let _serial = self.notes.lock().await;
         let mut guard = self.inner.lock();
         let g = &mut *guard;
+        // A split moves stored lines only. The marks stay, for when it is next recorded and stopped.
+        if g.unsaved.waiting(meeting) {
+            tracing::warn!(event = "split_skipped", reason = "unsaved lines");
+            return Vec::new();
+        }
         let c = g.db.connection();
         // Keep as one may have removed one while the events were fetched.
         let now = meetings::boundaries(c, meeting).unwrap_or_default();
@@ -1016,7 +1021,10 @@ impl Daemon {
 
     /// Stop recording (finishing the meeting), then ask the server to exit.
     pub fn quit(self: &Arc<Self>) {
-        self.quitting.store(true, Ordering::Release);
+        // Only the first call: a second one would exit before the first has told what was lost.
+        if self.quitting.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let me = self.clone();
         tokio::spawn(async move {
             {
@@ -1037,6 +1045,7 @@ impl Daemon {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            me.quit_unsaved().await;
             me.shutdown.notify_one();
         });
     }

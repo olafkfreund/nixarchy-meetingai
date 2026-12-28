@@ -639,7 +639,15 @@ impl Daemon {
                 limit,
             )?,
         };
-        Ok(json!({"meeting": meeting, "lines": lines}))
+        let mut reply = json!({"meeting": meeting, "lines": lines});
+        if target.is_none() {
+            reply["unsaved"] = g
+                .unsaved
+                .of(&meeting)
+                .map(|line| Self::unsaved_row(&names, line))
+                .collect();
+        }
+        Ok(reply)
     }
 
     /// Lines matching `query` across meetings, newest meeting first.

@@ -30,6 +30,9 @@ pub enum DbError {
 }
 pub type Result<T> = std::result::Result<T, DbError>;
 
+/// How long a statement waits for a busy database.
+pub(crate) const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Lets one thread finish the start-up of SQLite and SQLCipher; call it before opening a connection.
 /// SQLite calls itself ready before SQLCipher is, and a key set in between is refused (#57).
 pub(crate) fn ready() {

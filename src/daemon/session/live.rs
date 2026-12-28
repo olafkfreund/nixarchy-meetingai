@@ -187,7 +187,7 @@ impl Daemon {
     }
 
     pub(super) fn push_transcript(
-        &self,
+        self: &Arc<Self>,
         g: &mut Inner,
         text: &str,
         start: f64,
@@ -196,38 +196,39 @@ impl Daemon {
         speaker: Option<i64>,
     ) -> Option<String> {
         let who = if channel == 0 { "me" } else { "them" };
-        let mut row = None;
-        if let Some(id) = &g.meeting_id {
-            match meetings::add_line(g.db.connection(), id, who, speaker, text, start, end) {
-                Ok(line) => row = Some(line),
-                Err(error) => {
-                    tracing::warn!(%error, "could not save a transcript line");
-                    self.error("Could not save the transcript. Check available disk space and local storage access.");
-                }
-            }
+        let id = g
+            .meeting_id
+            .as_ref()
+            .map(|_| uuid::Uuid::new_v4().to_string());
+        let mut saved = false;
+        if let (Some(meeting), Some(id)) = (g.meeting_id.clone(), id.clone()) {
+            let line = unsaved::NewLine {
+                id,
+                meeting,
+                who,
+                speaker,
+                text: text.to_owned(),
+                start,
+                end,
+            };
+            saved = self.save_line(g, line);
         }
+        let (row, pending) = if saved { (id, None) } else { (None, id) };
         if g.transcript.len() >= 500 {
             g.transcript.drain(..100);
         }
-        let shortened = text.len() > 32_000;
-        let shown = if shortened {
-            format!(
-                "{}\n[Line shortened in the live view; the complete original is saved.]",
-                text.chars().take(8000).collect::<String>()
-            )
-        } else {
-            text.to_owned()
-        };
+        let (shown, shortened) = unsaved::shown(text, saved);
         let (label, name, key) = Self::who(&g.speaker_names, who, speaker);
         self.emit(
             "transcript.final",
-            json!({"who": label, "speaker": name, "speaker_key": key, "text": shown, "t0": start, "t1": end, "id": row, "edited": false, "bookmarked": false, "shortened": shortened}),
+            json!({"who": label, "speaker": name, "speaker_key": key, "text": shown, "t0": start, "t1": end, "id": row, "unsaved": pending, "edited": false, "bookmarked": false, "shortened": shortened}),
         );
         g.transcript.push(Entry {
             text: shown,
             who,
             speaker,
             id: row.clone(),
+            pending,
             t0: start,
         });
         row

@@ -35,6 +35,7 @@ mod notes;
 mod owner_voice;
 mod recording;
 mod settings;
+mod unsaved;
 
 use super::{
     ask, calendar,
@@ -256,6 +257,8 @@ struct Entry {
     speaker: Option<i64>,
     /// Stored row, to find the line again when it is relabelled.
     id: Option<String>,
+    /// The id it gets once it is saved (#242). Apart from `id`, because answers cite any row with one.
+    pending: Option<String>,
     /// Start time in the meeting, in seconds. Read by the citation window (plan step 4).
     t0: f64,
 }
@@ -784,6 +787,7 @@ struct Inner {
     /// The last boundary marked in the recording, for the shell's Keep as one (#112).
     split_pending: Option<SplitPending>,
     split_seq: u64,
+    unsaved: unsaved::Unsaved,
     deleting_meeting: Option<String>,
     /// Keep only the latest confirmation and its pinned filesystem handles.
     delete_preview: Option<DeletePreview>,
@@ -964,6 +968,7 @@ pub struct Daemon {
     /// Serialises calendar lookups so an older `gog` result never overwrites a newer one.
     calendar_gate: tokio::sync::Mutex<()>,
     gog_program: String,
+    notify_program: String,
     voice: VoiceCheck,
     enrolling: AtomicBool,
     inner: Mutex<Inner>,
@@ -2111,6 +2116,7 @@ impl Daemon {
             exporting: Arc::new(tokio::sync::Mutex::new(())),
             calendar_gate: tokio::sync::Mutex::new(()),
             gog_program: "gog".into(),
+            notify_program: "notify-send".into(),
             voice: {
                 let v = VoiceCheck::default();
                 if let Some(path) = std::env::var_os("MEETINGAI_SPEAKER_MODEL").map(PathBuf::from) {
@@ -2158,6 +2164,7 @@ impl Daemon {
                 boundary_gen: 0,
                 split_pending: None,
                 split_seq: 0,
+                unsaved: Default::default(),
                 deleting_meeting: None,
                 delete_preview: None,
                 artifacts: BTreeMap::new(),
