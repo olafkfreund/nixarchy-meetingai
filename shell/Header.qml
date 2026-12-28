@@ -99,6 +99,8 @@ Item {
             font.pixelSize: root.theme.body
             leftPadding: Style.spacing.xs; rightPadding: Style.spacing.xs
         }
+        // The connection to the speech service dropped; the recording goes on (#251).
+        IconButton { objectName: "speechAway"; ts: root.theme.ts; visible: root.live && root.daemon.speechAway; text: "No transcript"; tooltipText: "Speech recognition is away, recording goes on" }
         // Brightness follows the live level; a struck-out glyph means muted.
         IconButton { objectName: "mic"; ts: root.theme.ts; visible: root.live; iconText: root.daemon.state.mic !== false ? root.iMic : root.iMicOff; opacity: root.daemon.state.mic !== false ? 0.4 + 0.6 * root.daemon.micLevel : 0.5; tooltipText: root.daemon.state.mic !== false ? "Mute microphone" : "Unmute microphone"; onClicked: root.daemon.send("record.toggle_mic", {}) }
         // This recording's audio is kept, encrypted, to transcribe again (#131).

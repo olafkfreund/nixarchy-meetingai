@@ -99,6 +99,9 @@ Item {
     readonly property int maxLines: 500
     property int rebuildSeq: 0        // the latest rebuild; an earlier one stops
     property bool rebuilding: false
+    // A sentence whose connection dropped is never finished as it stands (#251).
+    readonly property bool speechAway: root.state.speech_away === true
+    onSpeechAwayChanged: if (root.speechAway) for (let i = lines.count - 1; i >= 0; i--) if (lines.get(i).partial) lines.remove(i);
     property int pageLines: 500       // lines per transcript.get of a rebuild
     property int seq: 0
     property var pending: ({})
@@ -331,7 +334,10 @@ Item {
                 if (first) for (let i = lines.count - 1; i >= 0; i--) if (root.lineKey(lines.get(i)) === "" || old[root.lineKey(lines.get(i))]) lines.remove(i);
                 root.showStored(rows, shown);
                 if (rows.length >= root.pageLines) { root.rebuilding = true; page(rows[rows.length - 1].line, false); }
-                else if (r.data.unsaved && r.data.unsaved.length > 0) root.showStored(r.data.unsaved, shown);
+                else {
+                    if (r.data.unsaved && r.data.unsaved.length > 0) root.showStored(r.data.unsaved, shown);
+                    root.orderRows();
+                }
             });
         };
         page(0, true);
@@ -372,6 +378,22 @@ Item {
         }
     }
 
+    // Moves a line up to its place by time: speech from a dropped connection is stored later than it was spoken (#251).
+    // Answers have no time and stay where they are.
+    function placeRow(i) {
+        const t0 = lines.get(i).t0;
+        if (t0 < 0 || lines.get(i).partial) return;
+        let at = i;
+        for (let j = i - 1; j >= 0; j--) {
+            const row = lines.get(j);
+            if (row.partial) at = j;
+            else if (row.t0 > t0) at = j;
+            else if (row.t0 >= 0) break;
+        }
+        if (at < i) lines.move(i, at, 1);
+    }
+    function orderRows() { for (let i = 1; i < lines.count; i++) root.placeRow(i); }
+
     // Jump to a line: in the loaded rows, or in a window of 200 rows around it.
     function openLine(id) {
         for (let i = 0; i < lines.count; i++) if (lines.get(i).lineId === id) { root.lineRequested(id); return; }
@@ -381,6 +403,7 @@ Item {
             if (!Array.isArray(rows) || root.currentMeeting !== m || root.rowsEpoch !== epoch) return;
             lines.clear();
             root.addServerRows(rows);
+            root.orderRows();
             root.viewingPast = true;
             root.pastNew = 0;
             Qt.callLater(function() { root.lineRequested(id); });   // after the list has seen the new rows
@@ -435,7 +458,7 @@ Item {
     function pushLine(ev, partial) {
         if (!partial && ev.who === "system" && ev.speaker) root.lastSpeaker = String(ev.speaker);
         if (root.viewingPast) { if (!partial) root.pastNew++; return; }
-        for (let i = lines.count - 1; i >= 0 && i >= lines.count - 4; i--) {
+        for (let i = lines.count - 1; ev.late !== true && i >= 0 && i >= lines.count - 4; i--) {
             if (lines.get(i).partial && (lines.get(i).who === ev.who || (ev.who === "room" && lines.get(i).who === "mic"))) {
                 lines.remove(i);
                 break;
@@ -445,6 +468,7 @@ Item {
         const key = String(ev.id || ev.unsaved || "");
         if (!partial && key !== "") for (let i = lines.count - 1; i >= 0; i--) if (root.lineKey(lines.get(i)) === key) return;
         root.addRow(String(ev.who || ""), String(ev.speaker || ""), String(ev.text || ""), partial, -1, ev.t0, ev.t1, { lineId: ev.id, unsaved: ev.unsaved, speakerKey: ev.speaker_key, edited: ev.edited, heard: ev.heard, bookmarked: ev.bookmarked, shortened: ev.shortened });
+        if (ev.late === true && !root.rebuilding) root.placeRow(lines.count - 1);   // a rebuild orders the rows at its end
     }
 
     // Answers and errors share the transcript model: one virtualized list.

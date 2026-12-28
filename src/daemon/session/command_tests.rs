@@ -15264,9 +15264,14 @@ async fn a_failed_speech_stream_tears_capture_down_through_the_gate() {
     let address = listener.local_addr().unwrap();
     let peer = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        drop(ws); // the speech service goes away mid-recording
+        // The service cannot read the audio; nothing is kept, so the recording ends.
+        let reason = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+            reason: "".into(),
+        };
+        ws.close(Some(reason)).await.unwrap();
     });
     let d = daemon();
     let stop = Arc::new(AtomicBool::new(false));

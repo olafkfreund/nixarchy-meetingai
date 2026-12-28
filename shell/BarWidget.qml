@@ -141,7 +141,7 @@ BarWidget {
             text: "\u{F0C46}"   // nf-md-calendar_text_outline: meeting notes (the microphone_message glyph read as a bug at bar size)
             active: client.recording
             dimmed: !client.connected
-            tooltipText: !client.connected ? "Meeting AI: daemon not running" : (client.recording ? "Taking notes · " + root.timer + " · " + root.windowTip : root.finishing ? "Meeting AI: finishing the recording" : root.calls.call !== "none" ? root.callTip : "Meeting AI")
+            tooltipText: !client.connected ? "Meeting AI: daemon not running" : (client.recording ? "Taking notes · " + root.timer + " · " + (client.speechAway ? "speech recognition is away, recording goes on" : root.windowTip) : root.finishing ? "Meeting AI: finishing the recording" : root.calls.call !== "none" ? root.callTip : "Meeting AI")
             onPressed: function(b) {
                 if (b === Qt.RightButton) root.run("omarchy-shell meetingai toggle");
                 else { root.menuOpen = !root.menuOpen; root.confirmQuit = false; }

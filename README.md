@@ -438,6 +438,23 @@ Deepgram can do Norwegian, but it sends the audio to the cloud. If you use it,
 set `deepgram.region = "eu"` to keep processing in the EU. Every request opts
 out of model improvement.
 
+**When the connection to Deepgram drops,** the recording goes on. **No transcript**
+in the header shows that recognition is away. The app connects again by itself, and
+speech from the time without a connection is added in its place, up to 5 minutes
+of it. What could not be recognised is named with its times, for example "No
+transcript from 12:40 to 13:55"; the message is not stored, and the notes do not
+know about it. Good to know:
+
+- After a drop Deepgram numbers the speakers anew, so give names again. Added
+  speech has no speaker number.
+- Deepgram may bill the seconds around a drop twice.
+- After an error that trying again cannot solve, such as a refused key, the
+  recording goes on only if **Keep meeting audio** is on. Otherwise it stops. At
+  the start of a recording it always stops.
+
+An own streaming service works the same way. If it takes no files at its address,
+the time without a connection stays without a transcript.
+
 The local Norwegian engine (NB-Whisper) was removed. A saved `whisper-nb-local`
 choice becomes `parakeet-local` once, with a notice, and a saved Norwegian speech
 language is cleared on Parakeet; it stays on Deepgram and other engines that accept

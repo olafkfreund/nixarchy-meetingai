@@ -185,6 +185,8 @@ Revert the merge. Nothing about the stored data changes.
 
 - Steps 3 and 4: the reconnecting is in its own file, `src/daemon/session/stream.rs`, with its tests in `stream_tests.rs`. The recording
   loop is long already, and this way the path of Parakeet stays as it was. Both steps are in one commit, because step 3 cannot be tested without late lines.
+- Step 5: the sign is in `shell/Header.qml`, where the other recording signs are, not in `Overlay.qml`. It reads "No transcript".
+- Step 3: a third daemon test used a hang-up to end the recording (`a_failed_speech_stream_tears_capture_down_through_the_gate`). It now uses a final error.
 - Step 3: over the limit, pieces that wait go before audio of the present connection, because they are older.
 - Step 3: when local-only is turned on during a recording, no new connection is opened and no file is sent.
 - Step 3: a word that is spoken at the moment the new connection opens can be cut in two, one half in each part.
@@ -194,6 +196,7 @@ Revert the merge. Nothing about the stored data changes.
 
 ## Evidence
 
+- 6: `README.md` read again after the change → text as planned
 - 3 red: `cargo test --lib connection_does_not_end` with the new path switched off → FAILED, "the recording ended"
 - 3: `cargo test --lib dropped_connection` → 14 passed, three more times at once with no failure
 - 4 red: `cargo test --lib late_line_takes` with the placing switched off → FAILED, the late line came last
