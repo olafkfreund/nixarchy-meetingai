@@ -234,7 +234,7 @@ async fn transcribe_deepgram(
     let text = response_text(response).await?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| SttError::Protocol("Speech service sent malformed JSON".into()))?;
-    Ok(extract_transcript(provider, &value).unwrap_or_default())
+    extract_transcript(provider, &value)
 }
 /// JSON body of the `json-wav` request format.
 #[derive(serde::Serialize)]
@@ -353,15 +353,28 @@ async fn transcribe_custom(
     let text = response_text(reply).await?;
     custom.text(&text).map_err(SttError::Protocol)
 }
-fn extract_transcript(provider: &SttProvider, value: &Value) -> Option<String> {
-    let text = match provider.wire {
-        SttWire::RawAudio => value.pointer("/results/channels/0/alternatives/0/transcript"),
+/// The text of a finished-recording reply; empty is silence, a reply without the field is a fault.
+fn extract_transcript(provider: &SttProvider, value: &Value) -> Result<String, SttError> {
+    let field = match provider.wire {
+        SttWire::RawAudio => {
+            match value
+                .pointer("/results/channels/0/alternatives")
+                .and_then(Value::as_array)
+            {
+                Some(list) if list.is_empty() => return Ok(String::new()),
+                list => list.and_then(|list| list[0].get("transcript")),
+            }
+        }
         SttWire::OpenAiMultipart => value.get("text"),
         SttWire::InProcess => None,
-    }?
-    .as_str()?
-    .trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    };
+    match field {
+        Some(Value::String(text)) => Ok(text.trim().to_owned()),
+        Some(Value::Null) => Ok(String::new()),
+        _ => Err(SttError::Protocol(
+            "the reply has no transcript text".into(),
+        )),
+    }
 }
 fn to_wav(samples: &[f32]) -> Result<Vec<u8>, SttError> {
     encode_wav(samples).map_err(|e| SttError::Encode(e.to_string()))
@@ -526,7 +539,7 @@ async fn transcribe_openai(
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| SttError::Protocol("response was not JSON".into()))?;
     // Empty text is silence (a cough), not a failure.
-    Ok(extract_transcript(provider, &value).unwrap_or_default())
+    extract_transcript(provider, &value)
 }
 
 /// Quiet samples (0.6 s) that end an utterance.
@@ -1614,24 +1627,29 @@ mod tests {
         }
         let deepgram = SttProvider::by_id("deepgram-stt").unwrap();
         let openai = SttProvider::by_id("openai-compatible-stt").unwrap();
-        assert_eq!(
-            extract_transcript(
-                deepgram,
-                &json!({"results":{"channels":[{"alternatives":[{"transcript":"  line  "}]}]}})
-            ),
-            Some("line".into())
-        );
-        assert_eq!(
-            extract_transcript(
-                deepgram,
-                &json!({"results":{"channels":[{"alternatives":[{"transcript":"  "}]}]}})
-            ),
-            None
-        );
-        assert_eq!(
-            extract_transcript(openai, &json!({"text":"answer"})),
-            Some("answer".into())
-        );
+        let text = |provider, value| extract_transcript(provider, &value).ok();
+        let alternatives = |list: Value| json!({"results": {"channels": [{"alternatives": list}]}});
+        for (field, want) in [
+            (json!("  line  "), Some("line")),
+            (json!(""), Some("")),
+            (json!("  "), Some("")),
+            (Value::Null, Some("")),
+            (json!(7), None),
+        ] {
+            let want = want.map(str::to_owned);
+            assert_eq!(text(openai, json!({"text": field})), want, "{field}");
+            assert_eq!(
+                text(deepgram, alternatives(json!([{"transcript": field}]))),
+                want,
+                "{field}"
+            );
+        }
+        // A reply without the field is a fault, not silence (#244).
+        assert_eq!(text(openai, json!({"status": "processing"})), None);
+        assert_eq!(text(deepgram, alternatives(json!([{}]))), None);
+        assert_eq!(text(deepgram, alternatives(Value::Null)), None);
+        assert_eq!(text(deepgram, json!({"results": {}})), None);
+        assert_eq!(text(deepgram, alternatives(json!([]))), Some(String::new()));
     }
 
     #[test]

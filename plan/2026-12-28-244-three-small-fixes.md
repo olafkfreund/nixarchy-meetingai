@@ -104,6 +104,17 @@ None yet.
 
 ## Evidence
 
+- 1: README.md
+- 2 red: `cargo test --lib -- a_failed_settings_read` with the old behaviour → 2 failed; recording started in interviewer mode without the consent question, and `text_scale` went from 120 to 100
+- 2: `cargo test --lib -- a_failed_settings_read` → 2 passed
+- 3 red: `cargo test --lib -- catalog_and_reply_paths` with the old behaviour → failed, a wrong reply counted as empty text
+- 3: `cargo test --lib -- catalog_and_reply_paths` → passed
+- O1: README.md
+- O2: `cargo test --lib -- a_failed_settings_read` → 2 passed
+- O3: `cargo test --lib -- a_failed_settings_read` → 2 passed
+- O3: `grep -rn 'g.settings = .*unwrap_or_default' src` → no match
+- O4: `cargo test --lib -- catalog_and_reply_paths` → passed
+
 ## Review triage
 
 - codex r1: 4 findings

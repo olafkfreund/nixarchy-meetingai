@@ -116,7 +116,7 @@ impl Daemon {
         let now = now_ms();
         let (enabled, lookup) = {
             let mut g = self.inner.lock();
-            g.settings = Settings::load(&g.db).unwrap_or_default();
+            g.reload_settings();
             if idle_only && g.recording.is_some() {
                 return None;
             }
