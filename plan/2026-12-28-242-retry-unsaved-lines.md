@@ -185,6 +185,27 @@ Revert the merge commit. Nothing stored changes form, so no data needs to be con
 
 ## Evidence
 
+- 1: cf502fd
+- 1: `cargo test --lib -- a_line_added_twice` → 1 passed
+- 2: cf502fd
+- 2: 211d638
+- 2 red: `cargo test --lib -- unsaved` with the old code → 3 of 3 failed: "the lines were not saved", 10 errors where 1 was wanted, no error with a count
+- 3: cf502fd
+- 3 red: `cargo test --lib -- finishing_with_unsaved_lines` with the old code → failed, no error on the meeting
+- 3: `cargo test --lib -- split retranscribe finish quit delet discard resum restor transcript citation` → 200 passed, 1 ignored
+- 4: cf502fd
+- 4: 211d638
+- 4: `shell/tests/smoke.sh` → smoke ok, with 8 new checks in the lines part; `shell/tests/lint.sh` → exit 0
+- 5: README.md
+- O1: `cargo test --lib -- unsaved_lines_are_saved_in_full_and_in_order` → passed
+- O2: `cargo test --lib -- unsaved_lines_stay_in_their_meeting a_stored_line_is_not_stored_twice` → 2 passed
+- O3: `cargo test --lib -- unsaved_lines_go_with_their_meeting replacing_the_transcript` → 2 passed
+- O4: `cargo test --lib -- unsaved_lines_say_so an_unsaved_line_is_not_cited` → 2 passed, and `smoke.sh` as above
+- O5: `cargo test --lib -- finishing_with_unsaved quitting_` → passed
+- O6: `cargo test --lib -- ten_unsaved_lines` → passed
+- All: `cargo test --workspace -- --test-threads=8` → library 1159 passed, 6 ignored, no failures anywhere; clippy with `-D warnings` and `cargo fmt --check` clean
+- Two runs on a busy machine (load 45 to 55) failed on time limits, in tests this change does not touch: 11 scan and wait tests, and `duplicateRefused` in `smoke.sh`. All passed when run again.
+
 ## Review triage
 
 - codex-plan r1: 8 findings
@@ -196,3 +217,8 @@ Revert the merge commit. Nothing stored changes form, so no data needs to be con
 - codex-plan r1 F6 one oversized line breaks the 8 MB bound, and lost counts can vanish before quit => fixed (plan/2026-12-28-242-retry-unsaved-lines.md)
 - codex-plan r1 F7 an unsaved line with an id would be cited in answers => fixed (plan/2026-12-28-242-retry-unsaved-lines.md)
 - codex-plan r1 F8 a meeting whose lines wait can be offered for discard => fixed (plan/2026-12-28-242-retry-unsaved-lines.md)
+- codex-diff r1: 4 findings
+- codex-diff r1 F1 [blocker] a line dropped because the queue is full is marked as waiting => fixed (211d638)
+- codex-diff r1 F2 agents get every waiting line with each transcript call => fixed (211d638)
+- codex-diff r1 F3 reopening a meeting with many waiting lines goes over the live window and the event channel => fixed (211d638)
+- codex-diff r1 F4 no test saves a line between two real pages => fixed (211d638)
