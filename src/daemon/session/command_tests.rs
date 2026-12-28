@@ -3120,6 +3120,7 @@ async fn app_request_reaches_the_provider_only_from_the_real_paths() {
                 who: "them",
                 speaker: None,
                 id: None,
+                pending: None,
                 t0: 0.0,
             });
         }
@@ -3150,6 +3151,7 @@ async fn follow_ups_use_app_request_language_rule() {
             who: "them",
             speaker: None,
             id: None,
+            pending: None,
             t0: 0.0,
         });
     }
@@ -5138,6 +5140,7 @@ async fn another_displayed_meeting_is_not_relabelled_on_screen() {
             who: "me",
             speaker: None,
             id: Some(row.clone()),
+            pending: None,
             t0: 0.0,
         });
         drop(g);
@@ -13093,6 +13096,7 @@ async fn a_speaker_name_cannot_close_the_transcript_block() {
         who: "them",
         speaker: Some(0),
         id: None,
+        pending: None,
         t0: 0.0,
     });
     d.handle(
@@ -18337,4 +18341,497 @@ async fn split_leaves_a_chat_that_an_earlier_split_emptied() {
     assert!(before.is_some());
     d.finish_recording(&m).await;
     assert_eq!(open_chat(&d).0, None);
+}
+
+/// Refuse (or allow again) new transcript lines, as a full disk does (#242).
+fn refuse_lines(d: &Daemon, refuse: bool) {
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch(if refuse {
+            "CREATE TRIGGER no_lines BEFORE INSERT ON meeting_lines
+             BEGIN SELECT RAISE(ABORT,'full'); END"
+        } else {
+            "DROP TRIGGER no_lines"
+        })
+        .unwrap();
+}
+
+fn stored_lines(d: &Daemon, m: &str) -> Vec<(String, f64, f64)> {
+    let g = d.inner.lock();
+    meetings::lines(g.db.connection(), m)
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.text, l.start_time, l.end_time))
+        .collect()
+}
+
+/// Wait for the background task (50 ms in tests) to store `count` lines.
+async fn lines_stored(d: &Daemon, m: &str, count: usize) -> bool {
+    for _ in 0..200 {
+        if stored_lines(d, m).len() >= count {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+fn sent(events: &mut broadcast::Receiver<Value>, name: &str) -> Vec<Value> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|e| e["event"] == name)
+        .collect()
+}
+
+#[tokio::test]
+async fn unsaved_lines_are_saved_in_full_and_in_order() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    d.handle_live_event(spoken("before", 1.0, true));
+    refuse_lines(&d, true);
+    let long = "long words ".repeat(4000);
+    d.handle_live_event(spoken(&long, 3.0, true));
+    d.handle_live_event(spoken("second", 2.0, true));
+    assert_eq!(stored_lines(&d, &m).len(), 1);
+    refuse_lines(&d, false);
+    d.handle_live_event(spoken("after", 9.0, true));
+    assert!(lines_stored(&d, &m, 4).await, "the lines were not saved");
+    let texts: Vec<String> = {
+        let g = d.inner.lock();
+        let mut s =
+            g.db.connection()
+                .prepare("SELECT text FROM meeting_lines ORDER BY rowid")
+                .unwrap();
+        let rows = s.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert_eq!(texts, ["before", long.as_str(), "second", "after"]);
+}
+
+#[tokio::test]
+async fn finishing_with_unsaved_lines_counts_them() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    d.handle_live_event(spoken("one", 1.0, true));
+    d.handle_live_event(spoken("two", 3.0, true));
+    let mut events = d.subscribe();
+    d.finish_recording(&m).await;
+    let told: Vec<Value> = sent(&mut events, "error")
+        .into_iter()
+        .filter(|e| e["meeting"] == m.as_str())
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    let text = told[0]["message"].as_str().unwrap();
+    assert!(text.starts_with("2 lines were not saved"), "{text}");
+}
+
+#[tokio::test]
+async fn ten_unsaved_lines_give_one_error_and_one_notice() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    let mut events = d.subscribe();
+    for i in 0..10 {
+        d.handle_live_event(spoken("words", f64::from(i), true));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(sent(&mut events, "error").len(), 1);
+    refuse_lines(&d, false);
+    assert!(lines_stored(&d, &m, 10).await, "the lines were not saved");
+    let notices = sent(&mut events, "notice");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+}
+
+#[tokio::test]
+async fn unsaved_lines_stay_in_their_meeting() {
+    let d = daemon();
+    let first = start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    d.handle_live_event(spoken("one", 1.0, true));
+    d.handle_live_event(spoken("two", 3.0, true));
+    finish_and_settle(&d, &first).await;
+    d.handle("session.new", json!({}), None).await.unwrap();
+    let second = start_meeting(&d, json!({"new": true})).await;
+    assert_ne!(first, second);
+    d.handle_live_event(spoken("other", 5.0, true));
+    refuse_lines(&d, false);
+    assert!(lines_stored(&d, &second, 1).await);
+    assert_eq!(
+        stored_lines(&d, &first),
+        [("one".into(), 1.0, 2.0), ("two".into(), 3.0, 4.0)]
+    );
+    assert_eq!(stored_lines(&d, &second), [("other".into(), 5.0, 6.0)]);
+}
+
+/// A try that worked but reported an error: the row is there, with the line's own id.
+#[tokio::test]
+async fn a_stored_line_is_not_stored_twice() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    let mut events = d.subscribe();
+    d.handle_live_event(spoken("once", 1.0, true));
+    let id = sent(&mut events, "transcript.final")[0]["unsaved"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    refuse_lines(&d, false);
+    meetings::add_line_as(
+        d.inner.lock().db.connection(),
+        &id,
+        &m,
+        "them",
+        None,
+        "once",
+        1.0,
+        2.0,
+    )
+    .unwrap();
+    d.save_all_unsaved().await;
+    assert_eq!(stored_lines(&d, &m).len(), 1);
+    assert!(!d.inner.lock().unsaved.waiting(&m));
+    let saved = sent(&mut events, "transcript.saved").remove(0);
+    assert_eq!(saved["ids"], json!([id]));
+    assert_eq!(saved["meeting"], m.as_str());
+}
+
+#[tokio::test]
+async fn unsaved_lines_go_with_their_meeting() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    d.handle_live_event(spoken("deleted by the user", 1.0, true));
+    finish_and_settle(&d, &m).await;
+    d.handle("session.delete", json!({"id": m}), None)
+        .await
+        .unwrap();
+    assert_eq!(d.inner.lock().unsaved.count(&m), 0);
+
+    // A meeting that went another way: the lines behind it are still saved.
+    let gone = start_meeting(&d, json!({"new": true})).await;
+    d.handle_live_event(spoken("no meeting left", 1.0, true));
+    finish_and_settle(&d, &gone).await;
+    d.handle("session.new", json!({}), None).await.unwrap();
+    let kept = start_meeting(&d, json!({"new": true})).await;
+    d.handle_live_event(spoken("kept", 1.0, true));
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute("DELETE FROM meetings WHERE id=?1", [&gone])
+        .unwrap();
+    refuse_lines(&d, false);
+    assert!(lines_stored(&d, &kept, 1).await);
+    let g = d.inner.lock();
+    let count = |sql: &str| -> i64 { g.db.connection().query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(count("SELECT count(*) FROM meetings"), 1);
+    assert_eq!(count("SELECT count(*) FROM meeting_lines"), 1);
+}
+
+#[tokio::test]
+async fn unsaved_lines_say_so() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    let mut events = d.subscribe();
+    d.handle_live_event(spoken("saved", 0.0, true));
+    let row = sent(&mut events, "transcript.final").remove(0);
+    assert!(row["id"].is_string() && row["unsaved"].is_null(), "{row}");
+    refuse_lines(&d, true);
+    d.handle_live_event(spoken(&"long words ".repeat(4000), 1.0, true));
+    let row = sent(&mut events, "transcript.final").remove(0);
+    assert!(row["id"].is_null() && row["unsaved"].is_string(), "{row}");
+    let says = |text: &str, what: &str| assert!(text.ends_with(what), "{}", &text[7990..]);
+    says(row["text"].as_str().unwrap(), "is not saved yet.]");
+    let asked = d.handle("transcript.get", json!({}), None).await.unwrap();
+    assert_eq!(asked["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(asked["unsaved"][0]["unsaved"], row["unsaved"]);
+    // Not with a page that another one can follow.
+    let page = d.handle("transcript.get", json!({"limit": 1}), None);
+    assert!(page.await.unwrap().get("unsaved").is_none());
+    assert!(asked["unsaved"][0]["id"].is_null());
+
+    refuse_lines(&d, false);
+    assert!(lines_stored(&d, &m, 2).await);
+    assert_eq!(
+        sent(&mut events, "transcript.saved")[0]["ids"],
+        json!([row["unsaved"]])
+    );
+    {
+        let g = d.inner.lock();
+        let entry = g.transcript.last().unwrap();
+        says(&entry.text, "is saved.]");
+        assert_eq!(entry.id.as_deref(), row["unsaved"].as_str());
+    }
+    let asked = d.handle("transcript.get", json!({}), None).await.unwrap();
+    assert_eq!(asked["unsaved"], json!([]));
+}
+
+/// An answer cites any entry with an id; a citation of a line that is not stored opens nothing.
+#[tokio::test]
+async fn an_unsaved_line_is_not_cited() {
+    let d = daemon();
+    start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    d.handle_live_event(spoken("words", 1.0, true));
+    assert!(d.inner.lock().transcript.iter().all(|e| e.id.is_none()));
+    refuse_lines(&d, false);
+    d.save_all_unsaved().await;
+    assert!(d.inner.lock().transcript.iter().all(|e| e.id.is_some()));
+}
+
+#[tokio::test]
+async fn the_unsaved_queue_is_bounded() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    let mut events = d.subscribe();
+    d.handle_live_event(spoken(&"x".repeat(8_000_001), 0.0, true));
+    // Nothing will save it: it is not shown as waiting, and the user is told it is lost.
+    let row = sent(&mut events, "transcript.final").remove(0);
+    assert!(row["id"].is_null() && row["unsaved"].is_null(), "{row}");
+    let text = row["text"].as_str().unwrap();
+    assert!(text.ends_with("could not be saved.]"), "{}", &text[7990..]);
+    assert_eq!(d.inner.lock().unsaved.of(&m).count(), 0);
+    assert_eq!(d.inner.lock().unsaved.count(&m), 1);
+    d.handle_live_event(spoken(&"x".repeat(7_999_000), 1.0, true));
+    d.handle_live_event(spoken(&"x".repeat(1001), 2.0, true));
+    assert_eq!(d.inner.lock().unsaved.of(&m).count(), 1);
+    // A fresh start for the messages.
+    d.inner.lock().unsaved = Default::default();
+    let mut events = d.subscribe();
+    for i in 0..2000 {
+        d.handle_live_event(spoken("words", f64::from(i), true));
+        events = events.resubscribe();
+    }
+    for i in 2000..2003 {
+        d.handle_live_event(spoken("words", f64::from(i), true));
+    }
+    let told = sent(&mut events, "error");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0]["message"].as_str().unwrap().contains("are lost"));
+    assert_eq!(d.inner.lock().unsaved.of(&m).count(), 2000);
+    assert_eq!(d.inner.lock().unsaved.count(&m), 2003);
+    refuse_lines(&d, false);
+    let mut events = d.subscribe();
+    assert!(lines_stored(&d, &m, 2000).await);
+    let notices = sent(&mut events, "notice");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let text = notices[0]["text"].as_str().unwrap();
+    assert!(text.contains("3 lines were lost"), "{text}");
+}
+
+#[tokio::test]
+async fn a_meeting_with_unsaved_lines_is_not_split() {
+    let d = daemon();
+    let m = owned_call(&d, 100.0).await;
+    assert!(mark_at(&d, &m, "e2", 100.0));
+    refuse_lines(&d, true);
+    d.handle_live_event(spoken("late", 1.0, true));
+    d.finish_recording(&m).await;
+    assert_eq!(meeting_count(&d), 1);
+    let g = d.inner.lock();
+    let marks = meetings::boundaries(g.db.connection(), &m).unwrap();
+    assert_eq!(marks.len(), 1, "the mark stays for the next stop");
+}
+
+#[tokio::test]
+async fn a_meeting_with_unsaved_lines_is_not_discardable() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    d.handle_live_event(spoken("words", 1.0, true));
+    finish_and_settle(&d, &m).await;
+    assert_eq!(stored_signal(&d, &m), Some(0));
+    assert!(!Daemon::discard_allowed(&d.inner.lock(), &m));
+    refuse_lines(&d, false);
+    assert!(lines_stored(&d, &m, 1).await);
+    assert!(Daemon::discard_allowed(&d.inner.lock(), &m));
+}
+
+#[tokio::test]
+async fn resuming_with_unsaved_lines_keeps_time_and_speakers() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    let mut line = spoken("words", 700.0, true);
+    if let LiveEvent::Transcript(l) = &mut line {
+        l.speaker = Some(4);
+    }
+    d.handle_live_event(line);
+    finish_and_settle(&d, &m).await;
+    // Play, with the speaker no longer in the live window.
+    {
+        let mut g = d.inner.lock();
+        g.transcript.clear();
+        (g.meeting_offset, g.last_elapsed, g.speaker_offset) = (0.0, 0.0, 0);
+    }
+    let starts_after = |d: &Daemon| {
+        let g = d.inner.lock();
+        assert!(g.meeting_offset >= 701.0, "{}", g.meeting_offset);
+        assert_eq!(g.speaker_offset, 5);
+    };
+    assert_eq!(start_meeting(&d, json!({})).await, m, "resumed");
+    starts_after(&d);
+    finish_and_settle(&d, &m).await;
+    // Reopened from the Library.
+    d.handle("session.new", json!({}), None).await.unwrap();
+    let mut events = d.subscribe();
+    d.handle("session.restore", json!({"id": m}), None)
+        .await
+        .unwrap();
+    starts_after(&d);
+    let rows = sent(&mut events, "transcript.final");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0]["unsaved"].is_string());
+}
+
+/// The live window and the events of a reopened meeting stay at the newest 500 lines.
+#[tokio::test]
+async fn reopening_with_many_unsaved_lines_shows_the_newest() {
+    let d = daemon();
+    let m = start_meeting(&d, json!({"new": true})).await;
+    for i in 0..450 {
+        d.handle_live_event(spoken("stored", f64::from(i), true));
+    }
+    refuse_lines(&d, true);
+    for i in 0..100 {
+        d.handle_live_event(spoken("waits", 1000.0 + f64::from(i), true));
+    }
+    finish_and_settle(&d, &m).await;
+    let reopen = async || {
+        d.handle("session.new", json!({}), None).await.unwrap();
+        let mut events = d.subscribe();
+        d.handle("session.restore", json!({"id": m}), None)
+            .await
+            .unwrap();
+        let rows = sent(&mut events, "transcript.final");
+        assert_eq!(d.inner.lock().transcript.len(), rows.len());
+        let waits = rows.iter().filter(|r| r["unsaved"].is_string()).count();
+        (rows.len(), waits)
+    };
+    assert_eq!(reopen().await, (500, 100));
+    {
+        let mut g = d.inner.lock();
+        for i in 0..500 {
+            let line = unsaved::NewLine {
+                id: uuid::Uuid::new_v4().to_string(),
+                meeting: m.clone(),
+                who: "them",
+                speaker: None,
+                text: "waits".into(),
+                start: 2000.0 + f64::from(i),
+                end: 2001.0 + f64::from(i),
+            };
+            d.save_line(&mut g, line);
+        }
+    }
+    assert_eq!(reopen().await, (500, 500));
+    assert_eq!(d.inner.lock().unsaved.of(&m).count(), 600);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_the_transcript_settles_unsaved_lines() {
+    let d = daemon();
+    fake_engine(&d);
+    let (m, _) = retake_meeting(&d).await; // audio at 0-6 s and from 70 s
+    let wait_at = |at: f64| {
+        let line = unsaved::NewLine {
+            id: uuid::Uuid::new_v4().to_string(),
+            meeting: m.clone(),
+            who: "them",
+            speaker: None,
+            text: "waits".into(),
+            start: at,
+            end: at + 1.0,
+        };
+        let kept = d.save_line(&mut d.inner.lock(), line);
+        assert_eq!(kept, unsaved::Kept::Waits);
+    };
+    let retranscribe = || d.handle("meetings.retranscribe", json!({"meeting": m}), None);
+    refuse_lines(&d, true);
+    wait_at(30.0);
+    assert_eq!(
+        retranscribe().await.unwrap_err(),
+        "Audio was not kept for the whole meeting."
+    );
+    d.inner.lock().unsaved.forget(&m);
+
+    // The new lines are refused too: nothing is replaced, and the line still waits.
+    wait_at(2.0);
+    let mut events = d.subscribe();
+    retranscribe().await.unwrap();
+    let (_, done, _) = retranscribed(&mut events).await;
+    assert!(done.get("error").is_some(), "{done}");
+    assert!(d.inner.lock().unsaved.waiting(&m));
+
+    // Only the new line of the same words: the waiting one is not added to it.
+    d.inner
+        .lock()
+        .db
+        .connection()
+        .execute_batch(
+            "DROP TRIGGER no_lines;
+         CREATE TRIGGER no_lines BEFORE INSERT ON meeting_lines WHEN NEW.text='waits'
+         BEGIN SELECT RAISE(ABORT,'full'); END",
+        )
+        .unwrap();
+    let mut events = d.subscribe();
+    retranscribe().await.unwrap();
+    let (_, done, _) = retranscribed(&mut events).await;
+    assert!(done.get("error").is_none(), "{done}");
+    assert!(!d.inner.lock().unsaved.waiting(&m));
+    refuse_lines(&d, false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(stored_lines(&d, &m).iter().all(|l| l.0 != "waits"));
+}
+
+/// A `notify-send` that takes a while and writes down what it was asked to show.
+fn slow_notifier(d: &mut Arc<Daemon>) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("nm-notify-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (program, shown) = (dir.join("notify"), dir.join("shown"));
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\nsleep 0.5\necho \"$4\" >> {}\n", shown.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Arc::get_mut(d).unwrap().notify_program = program.to_str().unwrap().to_owned();
+    shown
+}
+
+async fn quit_with_two_unsaved(quits: usize) {
+    let mut d = daemon();
+    let shown = slow_notifier(&mut d);
+    start_meeting(&d, json!({"new": true})).await;
+    refuse_lines(&d, true);
+    d.handle_live_event(spoken("private words", 1.0, true));
+    d.handle_live_event(spoken("more words", 3.0, true));
+    let m = d.inner.lock().meeting_id.clone().unwrap();
+    finish_and_settle(&d, &m).await;
+    let begun = Instant::now();
+    for _ in 0..quits {
+        d.quit();
+    }
+    tokio::time::timeout(Duration::from_secs(10), d.shutdown.notified())
+        .await
+        .unwrap();
+    let told = std::fs::read_to_string(&shown).unwrap();
+    assert!(told.starts_with("2 lines were lost"), "{told}");
+    assert_eq!(told.lines().count(), 1, "{told}");
+    assert!(!told.contains("words"), "{told}");
+    assert!(begun.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn quitting_with_unsaved_lines_counts_them() {
+    quit_with_two_unsaved(1).await;
+}
+
+#[tokio::test]
+async fn quitting_twice_still_notifies() {
+    quit_with_two_unsaved(2).await;
 }

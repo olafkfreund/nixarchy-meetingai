@@ -219,7 +219,11 @@ impl Daemon {
             };
             self.interrupt(g);
             // Play reconnects capture in the current conversation. Only New clears it.
-            g.meeting_offset = g.last_elapsed.max(g.meeting_offset);
+            let (unsaved_end, unsaved_speaker) = g
+                .resume_meeting
+                .as_deref()
+                .map_or((0.0, 0), |m| g.unsaved.after(m));
+            g.meeting_offset = g.last_elapsed.max(g.meeting_offset).max(unsaved_end);
             g.speaker_offset = g
                 .transcript
                 .iter()
@@ -227,6 +231,7 @@ impl Daemon {
                 .max()
                 .map_or(0, |s| s + 1)
                 .max(next_speaker)
+                .max(unsaved_speaker)
                 .max(g.speaker_offset);
             g.last_elapsed = g.meeting_offset;
             g.live_turns = LiveTurns::default();
@@ -1057,6 +1062,8 @@ impl Daemon {
             let g = &mut *guard;
             meetings::replace_lines(g.db.connection(), m, &lines)
                 .map_err(|e| format!("Could not replace the transcript: {e}"))?;
+            // The new lines cover them: `audio_covers` checked.
+            g.unsaved.forget(m);
             self.emit("transcript.replaced", json!({"meeting": m}));
             if g.resume_meeting.as_deref() == Some(m) {
                 // Only what comes from the lines: the chat and its attachments stay (#199).
@@ -1216,10 +1223,11 @@ impl Daemon {
         ) else {
             return false;
         };
-        lines.iter().all(|l| {
+        let unsaved = g.unsaved.of(meeting).map(|l| l.start);
+        lines.iter().map(|l| l.start_time).chain(unsaved).all(|at| {
             spans
                 .iter()
-                .any(|(start, end)| (start - 1.0..=end + 1.0).contains(&l.start_time))
+                .any(|(start, end)| (start - 1.0..=end + 1.0).contains(&at))
         })
     }
 
@@ -1413,6 +1421,7 @@ impl Daemon {
             }
         }
         self.settle_checks(meeting).await;
+        self.save_all_unsaved().await;
         let work = {
             let mut g = self.inner.lock();
             if let Some(tap) = g.tap.take() {
@@ -1483,6 +1492,7 @@ impl Daemon {
                     None
                 }
             };
+            self.tell_unsaved(&g, meeting);
             g.recording = None;
             g.finishing_meeting = None;
             g.meeting_id = None;

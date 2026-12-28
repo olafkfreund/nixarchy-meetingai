@@ -472,8 +472,11 @@ impl Daemon {
     /// Show the meeting's last 500 lines as the session's transcript, here and in the shell.
     /// A failed read changes nothing.
     pub(super) fn load_lines(&self, g: &mut Inner, id: &str, duration: i64) -> Result<(), String> {
-        let lines =
-            meetings::recent_lines(g.db.connection(), id, 500).map_err(|e| e.to_string())?;
+        // The newest 500 of both: the waiting lines are newer than the stored ones.
+        let count = g.unsaved.of(id).count();
+        let skip = count.saturating_sub(500);
+        let lines = meetings::recent_lines(g.db.connection(), id, 500 - (count - skip))
+            .map_err(|e| e.to_string())?;
         let end_time: f64 =
             g.db.connection()
                 .query_row(
@@ -489,9 +492,10 @@ impl Daemon {
             meetings::bookmarked_ids(g.db.connection(), id).map_err(|e| e.to_string())?;
         g.speaker_names = names;
         g.transcript.clear();
-        g.meeting_offset = end_time.max(duration as f64);
+        let (unsaved_end, unsaved_speaker) = g.unsaved.after(id);
+        g.meeting_offset = end_time.max(duration as f64).max(unsaved_end);
         g.last_elapsed = g.meeting_offset;
-        g.speaker_offset = next_speaker;
+        g.speaker_offset = next_speaker.max(unsaved_speaker);
         for line in &lines {
             let (who, speaker, key) = Self::who(&g.speaker_names, &line.who, line.speaker);
             // recent_lines cuts each line at 8 000 characters: the shell must not offer Correct on it.
@@ -509,8 +513,29 @@ impl Daemon {
                 },
                 speaker: line.speaker,
                 id: Some(line.id.clone()),
+                pending: None,
                 t0: line.start_time,
             });
+        }
+        let waiting: Vec<_> = g
+            .unsaved
+            .of(id)
+            .skip(skip)
+            .map(|line| {
+                let entry = Entry {
+                    text: unsaved::shown(&line.text, unsaved::Kept::Waits).0,
+                    who: line.who,
+                    speaker: line.speaker,
+                    id: None,
+                    pending: Some(line.id.clone()),
+                    t0: line.start,
+                };
+                (Self::unsaved_row(&g.speaker_names, line), entry)
+            })
+            .collect();
+        for (row, entry) in waiting {
+            self.emit("transcript.final", row);
+            g.transcript.push(entry);
         }
         Ok(())
     }
@@ -963,8 +988,9 @@ impl Daemon {
     }
 
     /// The stored discard rule (a pending lookup keeps the row NULL, so it is covered too).
+    /// It counts stored lines, so not while some of them are not stored.
     fn discard_rule(g: &Inner, id: &str) -> bool {
-        meetings::discardable(g.db.connection(), id).unwrap_or(false)
+        g.unsaved.count(id) == 0 && meetings::discardable(g.db.connection(), id).unwrap_or(false)
     }
 
     /// Deletion is possible now and the discard rule holds.
@@ -1040,6 +1066,7 @@ impl Daemon {
         }
         conversations::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
         meetings::delete(g.db.connection(), id).map_err(|e| e.to_string())?;
+        g.unsaved.forget(id);
         self.drop_audio(g, id);
         Ok(json!({}))
     }

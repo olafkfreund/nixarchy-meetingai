@@ -388,8 +388,23 @@ pub fn add_line(
     end_time: f64,
 ) -> Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
-    c.execute("INSERT INTO meeting_lines(id,meeting_id,who,speaker,text,start_time,end_time) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,meeting_id,who,speaker,text,start_time,end_time])?;
+    add_line_as(c, &id, meeting_id, who, speaker, text, start_time, end_time)?;
     Ok(id)
+}
+/// As `add_line`, with an id made before. An id that is already stored counts as saved.
+#[allow(clippy::too_many_arguments)]
+pub fn add_line_as(
+    c: &Connection,
+    id: &str,
+    meeting_id: &str,
+    who: &str,
+    speaker: Option<i64>,
+    text: &str,
+    start_time: f64,
+    end_time: f64,
+) -> Result<()> {
+    c.execute("INSERT INTO meeting_lines(id,meeting_id,who,speaker,text,start_time,end_time) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO NOTHING",params![id,meeting_id,who,speaker,text,start_time,end_time])?;
+    Ok(())
 }
 /// One matching line with its meeting.
 pub struct LineHit {
@@ -1399,6 +1414,19 @@ mod tests {
         delete(c, &gone).unwrap();
         assert_eq!(speaker_names(c, &kept).unwrap()["0"], "Bo");
         assert!(speaker_names(c, &gone).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_line_added_twice_is_stored_once() {
+        let database = Database::in_memory().unwrap();
+        let c = database.connection();
+        let m = start(c, "Call", "", "en", None, Default::default()).unwrap();
+        add_line_as(c, "line", &m, "me", None, "first", 1.0, 2.0).unwrap();
+        add_line_as(c, "line", &m, "me", None, "again", 3.0, 4.0).unwrap();
+        let stored = lines(c, &m).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].text, "first");
+        assert!(add_line_as(c, "other", "gone", "me", None, "x", 1.0, 2.0).is_err());
     }
 
     #[test]

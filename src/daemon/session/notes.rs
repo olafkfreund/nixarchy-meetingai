@@ -639,7 +639,17 @@ impl Daemon {
                 limit,
             )?,
         };
-        Ok(json!({"meeting": meeting, "lines": lines}))
+        let mut reply = json!({"meeting": meeting, "lines": lines});
+        // They come after the last page.
+        if target.is_none() && (reply["lines"].as_array().map_or(0, Vec::len) as i64) < limit as i64
+        {
+            reply["unsaved"] = g
+                .unsaved
+                .of(&meeting)
+                .map(|line| Self::unsaved_row(&names, line))
+                .collect();
+        }
+        Ok(reply)
     }
 
     /// Lines matching `query` across meetings, newest meeting first.

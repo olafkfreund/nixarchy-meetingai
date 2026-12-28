@@ -108,6 +108,7 @@ Item {
                 required property string heard
                 required property bool bookmarked
                 required property bool shortened
+                required property string unsaved   // not stored yet (#242)
                 required property bool flash
                 property bool expanded: false
                 property bool editing: false
@@ -180,6 +181,19 @@ Item {
                                 font.pixelSize: root.theme.caption
                                 Accessible.role: Accessible.StaticText
                                 Accessible.name: "Bookmarked"
+                            }
+                            UiText {
+                                objectName: "unsavedMark"
+                                visible: row.unsaved !== ""
+                                anchors.verticalCenter: parent.verticalCenter
+                                textFormat: Text.PlainText
+                                text: "Not saved yet"
+                                color: Commons.Color.popups.text
+                                opacity: root.theme.dim
+                                font.italic: true
+                                font.pixelSize: root.theme.caption
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: "Not saved yet"
                             }
                             UiText {
                                 objectName: "editedMark"

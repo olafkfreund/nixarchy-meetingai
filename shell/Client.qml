@@ -97,6 +97,8 @@ Item {
     onCurrentCandidateChanged: { root.viewId = ""; root.refreshCand(); }
 
     readonly property int maxLines: 500
+    property int rebuildSeq: 0        // the latest rebuild; an earlier one stops
+    property bool rebuilding: false
     property int pageLines: 500       // lines per transcript.get of a rebuild
     property int seq: 0
     property var pending: ({})
@@ -316,16 +318,20 @@ Item {
     // the next delta says which turn it is. Pages of 500 lines; the cap keeps the newest.
     function rebuild() {
         root.viewingPast = false; root.pastNew = 0;
-        var epoch = root.rowsEpoch, shown = {}, old = {};
-        for (let i = 0; i < lines.count; i++) old[lines.get(i).lineId] = true;
+        var epoch = root.rowsEpoch, seq = ++root.rebuildSeq, shown = {}, old = {};
+        root.rebuilding = true;
+        for (let i = 0; i < lines.count; i++) old[root.lineKey(lines.get(i))] = true;
         var page = function(after, first) {
             root.send("transcript.get", { after_line: after, limit: root.pageLines }, function(r) {
                 var rows = r.ok && r.data ? r.data.lines : undefined;
+                if (root.rebuildSeq !== seq) return;
+                root.rebuilding = false;
                 if (root.rowsEpoch !== epoch || root.viewingPast || !Array.isArray(rows)) return;
                 // Only now: a reply that is dropped leaves the rows alone. Spoken lines stored since the request stay.
-                if (first) for (let i = lines.count - 1; i >= 0; i--) if (lines.get(i).lineId === "" || old[lines.get(i).lineId]) lines.remove(i);
+                if (first) for (let i = lines.count - 1; i >= 0; i--) if (root.lineKey(lines.get(i)) === "" || old[root.lineKey(lines.get(i))]) lines.remove(i);
                 root.showStored(rows, shown);
-                if (rows.length >= root.pageLines) page(rows[rows.length - 1].line, false);
+                if (rows.length >= root.pageLines) { root.rebuilding = true; page(rows[rows.length - 1].line, false); }
+                else if (r.data.unsaved && r.data.unsaved.length > 0) root.showStored(r.data.unsaved, shown);
             });
         };
         page(0, true);
@@ -342,10 +348,10 @@ Item {
     // Puts a page of stored rows before the lines that arrived during the fetch, each line once. shown: ids of the pages so far.
     function showStored(rows, shown) {
         const ids = {};
-        for (const row of rows) ids[String(row.id)] = true;
+        for (const row of rows) ids[root.lineKey({ lineId: row.id, unsaved: row.unsaved })] = true;
         let live = 0;
-        for (let i = lines.count - 1; i >= 0 && !shown[lines.get(i).lineId]; i--) {
-            if (ids[lines.get(i).lineId]) lines.remove(i); else live++;
+        for (let i = lines.count - 1; i >= 0 && !shown[root.lineKey(lines.get(i))]; i--) {
+            if (ids[root.lineKey(lines.get(i))]) lines.remove(i); else live++;
         }
         Object.assign(shown, ids);
         if (live >= root.maxLines) return;
@@ -362,7 +368,7 @@ Item {
     // transcript.get rows, as stored
     function addServerRows(rows) {
         for (let i = 0; i < rows.length; i++) {
-            root.addRow(String(rows[i].who), String(rows[i].speaker || ""), String(rows[i].text), false, -1, rows[i].t0, rows[i].t1, { lineId: rows[i].id, speakerKey: rows[i].speaker_key, edited: rows[i].edited, heard: rows[i].heard, bookmarked: rows[i].bookmarked, shortened: rows[i].shortened });
+            root.addRow(String(rows[i].who), String(rows[i].speaker || ""), String(rows[i].text), false, -1, rows[i].t0, rows[i].t1, { lineId: rows[i].id, unsaved: rows[i].unsaved, speakerKey: rows[i].speaker_key, edited: rows[i].edited, heard: rows[i].heard, bookmarked: rows[i].bookmarked, shortened: rows[i].shortened });
         }
     }
 
@@ -409,6 +415,23 @@ Item {
         if (root.now.body !== "") root.addRow("answer", "", root.now.body, false, root.now.turn, undefined, undefined, { sources: root.now.sources, citeMax: root.now.citeMax, citeNotes: root.now.citeNotes, changedAfter: root.now.changedAfter === true });
     }
 
+    // The same for a line before and after it is saved.
+    function lineKey(row) { return row.lineId || row.unsaved; }
+
+    // Lines that waited are stored now (#242).
+    function linesSaved(meeting, ids) {
+        if (meeting !== root.currentMeeting || root.viewingPast) return;   // going back to live rebuilds
+        for (const id of ids.map(String)) {
+            let at = lines.count - 1;
+            while (at >= 0 && root.lineKey(lines.get(at)) !== id) at--;
+            if (at < 0 || lines.get(at).unsaved === "") continue;
+            lines.setProperty(at, "lineId", id);
+            lines.setProperty(at, "unsaved", "");
+            if (lines.get(at).shortened) lines.setProperty(at, "body", lines.get(at).body.replace(/is not saved yet\.\]$/, "is saved.]"));
+        }
+        if (root.rebuilding) root.rebuild();   // a reply on its way may still call them unsaved
+    }
+
     function pushLine(ev, partial) {
         if (!partial && ev.who === "system" && ev.speaker) root.lastSpeaker = String(ev.speaker);
         if (root.viewingPast) { if (!partial) root.pastNew++; return; }
@@ -419,16 +442,17 @@ Item {
             }
         }
         // A reload can have fetched this line before its event arrived.
-        if (!partial && ev.id) for (let i = lines.count - 1; i >= 0; i--) if (lines.get(i).lineId === String(ev.id)) return;
-        root.addRow(String(ev.who || ""), String(ev.speaker || ""), String(ev.text || ""), partial, -1, ev.t0, ev.t1, { lineId: ev.id, speakerKey: ev.speaker_key, edited: ev.edited, heard: ev.heard, bookmarked: ev.bookmarked, shortened: ev.shortened });
+        const key = String(ev.id || ev.unsaved || "");
+        if (!partial && key !== "") for (let i = lines.count - 1; i >= 0; i--) if (root.lineKey(lines.get(i)) === key) return;
+        root.addRow(String(ev.who || ""), String(ev.speaker || ""), String(ev.text || ""), partial, -1, ev.t0, ev.t1, { lineId: ev.id, unsaved: ev.unsaved, speakerKey: ev.speaker_key, edited: ev.edited, heard: ev.heard, bookmarked: ev.bookmarked, shortened: ev.shortened });
     }
 
     // Answers and errors share the transcript model: one virtualized list.
-    // x: optional lineId, speakerKey (remote rows), edited, heard, bookmarked, shortened (lines), and sources (JSON string), citeMax, citeNotes (answers)
+    // x: optional lineId, unsaved (the id a line gets once it is saved, #242), speakerKey (remote rows), edited, heard, bookmarked, shortened (lines), and sources (JSON string), citeMax, citeNotes (answers)
     function addRow(who, speaker, body, partial, turn, t0, t1, x) {
         x = x || {};
         lines.append({ who: who, speaker: speaker, body: body, partial: partial, turn: turn === undefined ? -1 : turn, t0: t0 === undefined ? -1 : Number(t0), t1: t1 === undefined ? -1 : Number(t1),
-            lineId: String(x.lineId || ""), speakerKey: String(x.speakerKey || ""), sources: String(x.sources || ""), citeMax: Number(x.citeMax) || 0, citeNotes: Number(x.citeNotes) || 0, changedAfter: x.changedAfter === true,
+            lineId: String(x.lineId || ""), unsaved: String(x.unsaved || ""), speakerKey: String(x.speakerKey || ""), sources: String(x.sources || ""), citeMax: Number(x.citeMax) || 0, citeNotes: Number(x.citeNotes) || 0, changedAfter: x.changedAfter === true,
             edited: x.edited === true, heard: String(x.heard || ""), bookmarked: x.bookmarked === true, shortened: x.shortened === true, flash: false });
         while (lines.count > root.maxLines) lines.remove(0);
     }
@@ -455,6 +479,7 @@ Item {
         case "levels": root.micLevel = Number(ev.mic) || 0; root.systemLevel = Number(ev.system) || 0; root.levels(root.micLevel, root.systemLevel); break;
         case "transcript.partial": root.pushLine(ev, true); break;
         case "transcript.final": root.pushLine(ev, false); break;
+        case "transcript.saved": root.linesSaved(String(ev.meeting || ""), ev.ids || []); break;
         case "transcript.replaced":   // transcribed again (#199): the new lines follow as transcript.final; questions and answers stay
             if (String(ev.meeting || "") !== root.currentMeeting) break;
             root.rowsEpoch++;

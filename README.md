@@ -156,6 +156,13 @@ own size and place, and the overlay reopens in the view you used last.
 **Full view** (or the same key) goes back. Past meetings, a meeting from
 Notes ready and Settings always open the full view.
 
+**Not saved yet.** A transcript line with this mark could not be saved, for
+example because the disk is full. The app tries again every few seconds and
+removes the mark once the line is saved. Until then the line is only in
+memory: quitting, a crash or a power cut loses it. If lines are still
+waiting when the meeting ends, or are lost when the app quits, it tells you
+how many.
+
 **Typed notes.** While recording, a line that starts with `-` in the
 question box is saved as your own note, not asked:
 `- Dev 2 owns the migration`. The caption under the box says
