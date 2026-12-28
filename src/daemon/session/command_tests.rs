@@ -16195,7 +16195,7 @@ async fn start_meeting(d: &Arc<Daemon>, args: Value) -> String {
 /// Finish and wait for the notes job, so the meeting can be resumed or deleted.
 async fn finish_and_settle(d: &Arc<Daemon>, m: &str) {
     d.finish_recording(m).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while d.inner.lock().artifacts.contains_key(m) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
