@@ -124,7 +124,8 @@ impl Daemon {
                 self.error(message);
                 false
             }
-            LiveEvent::Failed(message) => {
+            LiveEvent::Covered { .. } => false,
+            LiveEvent::Dropped(message) | LiveEvent::Failed(message) => {
                 self.error(message);
                 if let Some(r) = &g.recording {
                     r.stop.store(true, Ordering::Relaxed);

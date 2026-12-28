@@ -183,9 +183,12 @@ Revert the merge. Nothing about the stored data changes.
 
 ## Deviations
 
-None yet.
+- Step 1: an error message that the service itself sends (`"type":"Error"`) is a drop, not a final error: what it means is not documented,
+  and only close code 1008 is known to be final.
 
 ## Evidence
+
+- 1: `cargo test --lib transcription::` → 42 passed; `live_speech` 7, `provider_flow` 15, `network_resilience` 3 passed
 
 ## Review triage
 
