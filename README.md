@@ -2127,8 +2127,8 @@ journalctl --user -u nixarchy-meetingai -e
 nixarchy-meetingai ctl providers.status
 ```
 
-- **Overlay says the daemon is not running:** start the service with the
-  first command above.
+- **Overlay says the daemon is not running:** start the service with
+  `systemctl --user start nixarchy-meetingai`.
 - **A provider is "not logged in":** run its sign-in command from the table.
 - **No bar widget:** run the `omarchy plugin enable` step again.
 - **Keys do nothing:** check the `pcall` line in `bindings.lua`.

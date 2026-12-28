@@ -858,6 +858,17 @@ struct Inner {
     /// A meeting with an explicit or calendar title that the notes preserve.
     named_meeting: Option<String>,
 }
+impl Inner {
+    /// Takes the stored settings; when they cannot be read, the ones in use stay (#244).
+    fn reload_settings(&mut self) {
+        match Settings::load(&self.db) {
+            Ok(settings) => self.settings = settings,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the settings; keeping the current ones")
+            }
+        }
+    }
+}
 
 /// Least time between two "Earlier task?" callouts.
 const EARLIER_GAP: Duration = Duration::from_secs(180);
