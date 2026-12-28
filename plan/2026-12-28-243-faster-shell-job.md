@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 243
 tiers:
   1: "standard — a new flake check, proven by the CI run"
