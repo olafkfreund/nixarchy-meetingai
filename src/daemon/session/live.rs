@@ -200,7 +200,7 @@ impl Daemon {
             .meeting_id
             .as_ref()
             .map(|_| uuid::Uuid::new_v4().to_string());
-        let mut saved = false;
+        let mut kept = unsaved::Kept::Saved;
         if let (Some(meeting), Some(id)) = (g.meeting_id.clone(), id.clone()) {
             let line = unsaved::NewLine {
                 id,
@@ -211,13 +211,17 @@ impl Daemon {
                 start,
                 end,
             };
-            saved = self.save_line(g, line);
+            kept = self.save_line(g, line);
         }
-        let (row, pending) = if saved { (id, None) } else { (None, id) };
+        let (row, pending) = match kept {
+            unsaved::Kept::Saved => (id, None),
+            unsaved::Kept::Waits => (None, id),
+            unsaved::Kept::Lost => (None, None),
+        };
         if g.transcript.len() >= 500 {
             g.transcript.drain(..100);
         }
-        let (shown, shortened) = unsaved::shown(text, saved);
+        let (shown, shortened) = unsaved::shown(text, kept);
         let (label, name, key) = Self::who(&g.speaker_names, who, speaker);
         self.emit(
             "transcript.final",

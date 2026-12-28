@@ -67,6 +67,7 @@ ShellRoot {
         for (var i = 0; i < kids.length; i++) allByLabel(kids[i], needle, acc, (depth || 0) + 1);
         return acc;
     }
+    property bool savedBetween: false
     // Rows of a line, stored or waiting (#242)
     function withKey(c, key) {
         const r = [];
@@ -716,8 +717,22 @@ ShellRoot {
                 c.send("test.store", {});
                 c.onEvent({ event: "transcript.saved", meeting: "1", ids: ["wait-2"] });
             } else if (root.phase === 110) {
-                const both = root.withKey(c, "wait-1").concat(root.withKey(c, "wait-2"));
-                root.out.savedDuringRebuild = both.length === 2 && both.every(r => r.unsaved === "" && r.lineId !== "");
+                const once = key => { const r = root.withKey(c, key); return r.length === 1 && r[0].lineId === key && r[0].unsaved === ""; };
+                root.out.savedDuringRebuild = once("wait-1") && once("wait-2");
+                // Saved after the first page and before the last one.
+                const w3 = root.waiting("wait-3", "third wait", false);
+                c.onEvent(w3);
+                c.send("test.unsaved", { rows: [w3] });
+                c.pageLines = 2;
+                c.rebuild();
+                c.send("transcript.get", { after_line: 0 }, function(r) {
+                    root.savedBetween = c.rebuilding && root.withKey(c, "wait-3").length === 0;   // the first page is in, the last is not
+                    c.send("test.store", {});
+                    c.onEvent({ event: "transcript.saved", meeting: "1", ids: ["wait-3"] });
+                });
+            } else if (root.phase === 112) {
+                const single = key => { const r = root.withKey(c, key); return r.length === 1 && r[0].lineId === key && r[0].unsaved === ""; };
+                root.out.savedBetweenPages = root.savedBetween && !c.rebuilding && ["wait-1", "wait-2", "wait-3"].every(single);
                 c.onEvent({ event: "session.reset" });
                 root.out.resetForgetsSpeaker = c.lastSpeaker === "";   // #235
                 console.log("LINES " + JSON.stringify(root.out));

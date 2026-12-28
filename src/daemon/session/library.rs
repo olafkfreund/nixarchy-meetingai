@@ -472,8 +472,11 @@ impl Daemon {
     /// Show the meeting's last 500 lines as the session's transcript, here and in the shell.
     /// A failed read changes nothing.
     pub(super) fn load_lines(&self, g: &mut Inner, id: &str, duration: i64) -> Result<(), String> {
-        let lines =
-            meetings::recent_lines(g.db.connection(), id, 500).map_err(|e| e.to_string())?;
+        // The newest 500 of both: the waiting lines are newer than the stored ones.
+        let count = g.unsaved.of(id).count();
+        let skip = count.saturating_sub(500);
+        let lines = meetings::recent_lines(g.db.connection(), id, 500 - (count - skip))
+            .map_err(|e| e.to_string())?;
         let end_time: f64 =
             g.db.connection()
                 .query_row(
@@ -517,9 +520,10 @@ impl Daemon {
         let waiting: Vec<_> = g
             .unsaved
             .of(id)
+            .skip(skip)
             .map(|line| {
                 let entry = Entry {
-                    text: unsaved::shown(&line.text, false).0,
+                    text: unsaved::shown(&line.text, unsaved::Kept::Waits).0,
                     who: line.who,
                     speaker: line.speaker,
                     id: None,

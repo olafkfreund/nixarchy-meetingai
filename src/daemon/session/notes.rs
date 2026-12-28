@@ -640,7 +640,9 @@ impl Daemon {
             )?,
         };
         let mut reply = json!({"meeting": meeting, "lines": lines});
-        if target.is_none() {
+        // They come after the last page.
+        if target.is_none() && (reply["lines"].as_array().map_or(0, Vec::len) as i64) < limit as i64
+        {
             reply["unsaved"] = g
                 .unsaved
                 .of(&meeting)

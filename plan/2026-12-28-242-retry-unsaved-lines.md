@@ -177,6 +177,10 @@ Revert the merge commit. Nothing stored changes form, so no data needs to be con
   event can overtake a reply that still calls the line unsaved. Without a running rebuild an unknown id does nothing, as
   the overlay may have dropped its oldest rows. Rebuilds have their own counter, not `rowsEpoch`, so that they do not
   cancel a jump to a line.
+- After the diff review: a line that does not fit in the queue is shown without the mark, and the user is told once that new
+  lines are lost, a second error next to the one of decision 7. `transcript.get` gives the waiting lines only with the last
+  page, and `src/mcp/mod.rs` (not in the list) takes them out of what agents get. Reopening a meeting shows the newest 500
+  lines, stored and waiting together.
 - The bound's test is called `the_unsaved_queue_is_bounded`.
 
 ## Evidence

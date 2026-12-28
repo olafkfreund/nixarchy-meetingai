@@ -22,6 +22,8 @@ const NOTIFY_WAIT: Duration = Duration::from_secs(2);
 const SHORTENED: &str = "\n[Line shortened in the live view; the complete original is saved.]";
 const SHORTENED_UNSAVED: &str =
     "\n[Line shortened in the live view; the complete original is not saved yet.]";
+const SHORTENED_LOST: &str =
+    "\n[Line shortened in the live view; the complete original could not be saved.]";
 
 /// A finished line, as it is stored. The id is made once, so no try can store it twice.
 pub(super) struct NewLine {
@@ -34,6 +36,14 @@ pub(super) struct NewLine {
     pub end: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Kept {
+    Saved,
+    Waits,
+    /// Not even in the queue: gone for good.
+    Lost,
+}
+
 #[derive(Default)]
 pub(super) struct Unsaved {
     queue: VecDeque<NewLine>,
@@ -42,6 +52,7 @@ pub(super) struct Unsaved {
     lost: BTreeMap<String, usize>,
     retrying: bool,
     warned: bool,
+    warned_lost: bool,
 }
 
 impl Unsaved {
@@ -76,13 +87,15 @@ impl Unsaved {
         self.lost.remove(meeting);
     }
 
-    fn add(&mut self, line: NewLine) {
+    /// False when it does not fit.
+    fn add(&mut self, line: NewLine) -> bool {
         if self.queue.len() >= MAX_LINES || self.bytes + line.text.len() > MAX_BYTES {
             *self.lost.entry(line.meeting).or_default() += 1;
-        } else {
-            self.bytes += line.text.len();
-            self.queue.push_back(line);
+            return false;
         }
+        self.bytes += line.text.len();
+        self.queue.push_back(line);
+        true
     }
 }
 
@@ -91,12 +104,16 @@ fn lines(count: usize) -> String {
 }
 
 /// The text of a line in the live view, and whether it was shortened.
-pub(super) fn shown(text: &str, saved: bool) -> (String, bool) {
+pub(super) fn shown(text: &str, kept: Kept) -> (String, bool) {
     if text.len() <= 32_000 {
         return (text.to_owned(), false);
     }
     let mut out: String = text.chars().take(8000).collect();
-    out.push_str(if saved { SHORTENED } else { SHORTENED_UNSAVED });
+    out.push_str(match kept {
+        Kept::Saved => SHORTENED,
+        Kept::Waits => SHORTENED_UNSAVED,
+        Kept::Lost => SHORTENED_LOST,
+    });
     (out, true)
 }
 
@@ -107,23 +124,30 @@ fn store(c: &rusqlite::Connection, l: &NewLine) -> crate::db::Result<()> {
 }
 
 impl Daemon {
-    /// Save a line, or keep it for later. Older lines that wait go first. True when it is saved.
-    pub(super) fn save_line(self: &Arc<Self>, g: &mut Inner, line: NewLine) -> bool {
+    /// Save a line, or keep it for later. Older lines that wait go first.
+    pub(super) fn save_line(self: &Arc<Self>, g: &mut Inner, line: NewLine) -> Kept {
         if g.unsaved.queue.is_empty() {
             match store(g.db.connection(), &line) {
                 Ok(()) => {
                     self.saving_again(g);
-                    return true;
+                    return Kept::Saved;
                 }
                 Err(error) => tracing::warn!(%error, "could not save a transcript line"),
             }
         }
-        g.unsaved.add(line);
+        if !g.unsaved.add(line) {
+            g.unsaved.warned = true;
+            if !g.unsaved.warned_lost {
+                g.unsaved.warned_lost = true;
+                self.error("Too much of the transcript waits to be saved. New lines are lost until saving works again: check available disk space and local storage access.");
+            }
+            return Kept::Lost;
+        }
         if !g.unsaved.warned {
             g.unsaved.warned = true;
             self.error("Could not save the transcript. Check available disk space and local storage access. The app keeps trying, but lines that are not saved are lost when it quits.");
         }
-        if !g.unsaved.retrying && !g.unsaved.queue.is_empty() {
+        if !g.unsaved.retrying {
             g.unsaved.retrying = true;
             let me = self.clone();
             tokio::spawn(async move {
@@ -138,7 +162,7 @@ impl Daemon {
                 }
             });
         }
-        false
+        Kept::Waits
     }
 
     /// Try the waiting lines from the front. False when none is left or saving still fails.
@@ -210,6 +234,7 @@ impl Daemon {
             return;
         }
         g.unsaved.warned = false;
+        g.unsaved.warned_lost = false;
         let lost: usize = g.unsaved.lost.values().sum();
         let mut text = "The transcript is being saved again.".to_owned();
         if lost > 0 {
@@ -275,7 +300,7 @@ impl Daemon {
     /// A waiting line as the live view and `transcript.get` show it: no id yet, so no actions.
     pub(super) fn unsaved_row(names: &BTreeMap<String, String>, line: &NewLine) -> Value {
         let (who, speaker, key) = Self::who(names, line.who, line.speaker);
-        let (text, shortened) = shown(&line.text, false);
+        let (text, shortened) = shown(&line.text, Kept::Waits);
         json!({"who": who, "speaker": speaker, "speaker_key": key, "text": text, "t0": line.start, "t1": line.end, "id": null, "unsaved": line.id, "edited": false, "bookmarked": false, "shortened": shortened})
     }
 }

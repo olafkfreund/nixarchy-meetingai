@@ -555,7 +555,11 @@ impl Server {
         if let Some(n) = a.limit {
             args["limit"] = n.into();
         }
-        done(request("transcript.get", args).await.map(|data| {
+        done(request("transcript.get", args).await.map(|mut data| {
+            // For the overlay: lines that wait to be saved, all of them on each call (#242).
+            if let Some(reply) = data.as_object_mut() {
+                reply.remove("unsaved");
+            }
             let lines = data["lines"].as_array().cloned().unwrap_or_default();
             (lines_text(&lines), data)
         }))
