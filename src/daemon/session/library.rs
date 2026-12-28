@@ -36,6 +36,7 @@ impl Daemon {
         g.meeting_offset = 0.0;
         g.speaker_offset = 0;
         g.last_elapsed = 0.0;
+        g.speech_away = false;
         g.conversation_response = None;
         g.meeting_language = None;
         g.live_turns = LiveTurns::default();

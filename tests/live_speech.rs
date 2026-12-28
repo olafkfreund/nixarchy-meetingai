@@ -143,9 +143,14 @@ fn is_command(frame: &Message, name: &str) -> bool {
 }
 
 async fn next_event(live: &mut LiveTranscriber) -> Option<LiveEvent> {
-    timeout(WAIT, live.next_event())
-        .await
-        .expect("no event in time")
+    loop {
+        let event = timeout(WAIT, live.next_event())
+            .await
+            .expect("no event in time");
+        if !matches!(event, Some(LiveEvent::Covered { .. })) {
+            return event;
+        }
+    }
 }
 
 fn transcript(event: Option<LiveEvent>) -> TranscriptLine {
@@ -276,7 +281,7 @@ async fn a_server_that_hangs_up_is_reported() {
         .unwrap();
     let failure = loop {
         match next_event(&mut live).await {
-            Some(LiveEvent::Failed(message)) => break message,
+            Some(LiveEvent::Dropped(message)) => break message,
             Some(_) => {}
             None => panic!("the stream ended without reporting the disconnect"),
         }

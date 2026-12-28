@@ -124,7 +124,8 @@ impl Daemon {
                 self.error(message);
                 false
             }
-            LiveEvent::Failed(message) => {
+            LiveEvent::Covered { .. } => false,
+            LiveEvent::Dropped(message) | LiveEvent::Failed(message) => {
                 self.error(message);
                 if let Some(r) = &g.recording {
                     r.stop.store(true, Ordering::Relaxed);
@@ -186,6 +187,34 @@ impl Daemon {
         }
     }
 
+    /// A line of `meeting` that was spoken a while ago (#251). It takes its place by time; the
+    /// moment for an answer or a voice command has passed.
+    pub(super) fn push_late(
+        self: &Arc<Self>,
+        meeting: &str,
+        channel: u8,
+        (start, end): (f64, f64),
+        text: &str,
+    ) {
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        if g.meeting_id.as_deref() != Some(meeting) {
+            let line = unsaved::NewLine {
+                id: uuid::Uuid::new_v4().to_string(),
+                meeting: meeting.to_owned(),
+                who: if channel == 0 { "me" } else { "them" },
+                speaker: None,
+                text: text.to_owned(),
+                start,
+                end,
+            };
+            self.save_line(g, line);
+            return;
+        }
+        let row = self.add_transcript(g, text, start, end, channel, None, true);
+        self.watch_line(g, text, row.as_deref());
+    }
+
     pub(super) fn push_transcript(
         self: &Arc<Self>,
         g: &mut Inner,
@@ -194,6 +223,20 @@ impl Daemon {
         end: f64,
         channel: u8,
         speaker: Option<i64>,
+    ) -> Option<String> {
+        self.add_transcript(g, text, start, end, channel, speaker, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_transcript(
+        self: &Arc<Self>,
+        g: &mut Inner,
+        text: &str,
+        start: f64,
+        end: f64,
+        channel: u8,
+        speaker: Option<i64>,
+        late: bool,
     ) -> Option<String> {
         let who = if channel == 0 { "me" } else { "them" };
         let id = g
@@ -225,16 +268,23 @@ impl Daemon {
         let (label, name, key) = Self::who(&g.speaker_names, who, speaker);
         self.emit(
             "transcript.final",
-            json!({"who": label, "speaker": name, "speaker_key": key, "text": shown, "t0": start, "t1": end, "id": row, "unsaved": pending, "edited": false, "bookmarked": false, "shortened": shortened}),
+            json!({"who": label, "speaker": name, "speaker_key": key, "text": shown, "t0": start, "t1": end, "id": row, "unsaved": pending, "edited": false, "bookmarked": false, "shortened": shortened, "late": late}),
         );
-        g.transcript.push(Entry {
+        let place = if late {
+            let earlier = g.transcript.iter().rposition(|e| e.t0 <= start);
+            earlier.map_or(0, |i| i + 1)
+        } else {
+            g.transcript.len()
+        };
+        let entry = Entry {
             text: shown,
             who,
             speaker,
             id: row.clone(),
             pending,
             t0: start,
-        });
+        };
+        g.transcript.insert(place, entry);
         row
     }
 
