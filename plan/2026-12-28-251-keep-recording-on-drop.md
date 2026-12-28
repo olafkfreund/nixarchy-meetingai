@@ -209,6 +209,14 @@ Revert the merge. Nothing about the stored data changes.
 - 2: `cargo test --lib backlog::` → 5 passed
 - 1: `cargo test --lib transcription::` → 42 passed; `live_speech` 7, `provider_flow` 15, `network_resilience` 3 passed
 
+- O1: `cargo test --lib stream_tests` → 18 passed (hang-up, dead network, failed first connection)
+- O2: `cargo test --lib stream_tests` and `shell/tests/smoke.sh` → 18 passed, "smoke ok" (late lines in place, live and after a reload)
+- O3: `cargo test --lib dropped_connection` → passed (beyond the limit, no working file address, no answer after Stop)
+- O4: `cargo test --lib at_the_start_is_tried_again` → passed, ten failed attempts and one message each
+- O5: `cargo test --lib final_error` and `a_refused_connection` → passed, with and without kept audio
+- O6: `cargo test --lib stream_tests` → passed (Stop, pause, limits); the next meeting and quitting use the unchanged `drain_is_over`, whose tests pass
+- All: `cargo test` → 1195 library tests and all integration tests passed; clippy, fmt, `lint.sh` and `smoke.sh` clean
+
 ## Review triage
 
 - codex-plan r1: 10 findings
