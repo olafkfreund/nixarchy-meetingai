@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 251
 author: olafkfreund
 ---
@@ -47,6 +47,8 @@ it happens on the owner's calls is not known.
 - Tests use a fake service and invented text, and no real key.
 
 ## Open questions
+
+All four recommendations were approved on 2026-12-28.
 
 1. **How long may audio wait for the connection?** Recommended: up to 5 minutes, about 40 MB of memory at most. After that the
    oldest audio is dropped and reported as a gap. The recording itself goes on until the user stops it.
