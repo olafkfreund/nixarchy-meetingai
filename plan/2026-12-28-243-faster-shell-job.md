@@ -3,7 +3,6 @@ status: draft
 issue: 243
 tiers:
   1: "standard — a new flake check, proven by the CI run"
-  2: "standard — scenarios run side by side; proven by a forced failure and repeated CI runs"
 reviewers:
   - codex (plan) # default plan review
   - codex (diff) # another provider than the implementer
@@ -21,59 +20,52 @@ dependencies: []
 
 On the last pull request run the `shell` job took 48 minutes, the longest of all jobs. About 21 of them went on
 building, mostly the app, which only `smoke-real` needs, a test of 4 seconds. The `nix` job builds the app
-anyway. After that, 41 live-shots scenarios ran one after the other, in about 15.5 minutes.
+anyway, and took 29 minutes.
 
 ## Proposed outcome
 
-- **O1.** The `shell` job no longer builds the app, and `smoke-real` still runs on every pull request.
-- **O2.** All 41 live-shots scenarios still run, and one that fails still fails the job and names itself.
-- **O3.** The `shell` job takes at most 30 minutes, in three runs in a row without a failure.
+- **O1.** The `shell` check no longer depends on the app.
+- **O2.** `smoke-real` is still part of the pull request checks: a change to the app or the shell files runs it again.
+- **O3.** A `shell` job that runs the whole suite takes at most 32 minutes.
 
 ## Design
 
-- `smoke-real` becomes its own flake check, `shell-real`. The `nix` job builds every check except the one named
-  `shell`, so it picks this up without a change to `ci.yml`. The `shell` check loses `MEETINGAI_BIN`.
-- `ci.sh` runs the live-shots scenarios through `xargs -P`, two at a time (`SHOT_JOBS`, default 2). Each scenario
-  already has its own work folder, sway, D-Bus session and output folder. Its output goes to a file and is printed
-  in one piece when it ends, so logs do not mix. `xargs` fails when any scenario fails.
+`smoke-real` becomes its own flake check, `shell-real`. The `nix` job builds every check except the one named `shell`, so
+it picks this up without a change to `ci.yml`. The `shell` check loses `MEETINGAI_BIN`. By the measured times `shell`
+should then take about 27 minutes, less than the `nix` job.
 
-Rejected: shorter waits inside the tests (they give slow machines room), and dropping scenarios. More than two at a
-time is left for later: how many a runner takes before the timing gets unreliable is not known.
+As with every other check, unchanged inputs can come from the build cache, and the test then does not run again.
 
-Risks: two scenarios at once can make a slow runner miss a timed step. If that happens in the three runs, set
-`SHOT_JOBS` to 1 in `ci.sh`; O1 alone should still meet O3. A `shell-real` failure keeps no artifact; the script prints
-the end of its logs.
+Rejected: running the live-shots scenarios side by side. It was in the first draft, but `nix` would then be the slowest
+job, so a pull request would not finish sooner, and tests with timed steps could become unreliable.
+
+Risk: a `shell-real` failure keeps no artifact; the script prints the end of its logs.
 
 ## Done when
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 The `shell` job no longer builds the app, and `smoke-real` still runs on every pull request | the PR's logs: no `Compiling` line in `shell`, `smoke-real ok` in `nix` | pre-merge |
-| O2 All 41 live-shots scenarios still run, and one that fails still fails the job and names itself | the count of `=== live-shots` in the PR's log, and a local run with one scenario made to fail | pre-merge |
-| O3 The `shell` job takes at most 30 minutes, in three runs in a row without a failure | three runs of the job on the PR | pre-merge |
+| O1 The `shell` check no longer depends on the app | `nix-store -q --requisites` on the check's derivation does not list the app's derivation; it does before the change | pre-merge |
+| O2 `smoke-real` is still part of the pull request checks | `smoke-real ok` in the PR's `nix` log | pre-merge |
+| O3 A `shell` job that runs the whole suite takes at most 32 minutes | the PR's `shell` job time, from a log with `shell suite ok` | pre-merge |
 
 ## Steps
 
 1. `flake.nix` (check `shell`, line 257): remove `MEETINGAI_BIN`. Add the check `shell-real` with the same tools and
    environment plus `MEETINGAI_BIN`, which copies `shell/`, sets a writable `HOME`, runs `shell/tests/smoke-real.sh` and
-   touches `$out`. `shell/tests/ci.sh`: remove the `smoke-real` step. `README.md`: the CI table → verify by
-   `nix build --dry-run .#checks.x86_64-linux.shell` not listing the app, and the PR's `nix` log
+   touches `$out`. `shell/tests/ci.sh`: remove the `smoke-real` step. `README.md`: the CI table → verify by the O1
+   query here, and the PR's `nix` and `shell` logs
    Deps: none
-   Traps: no builds under load on p620; PR #241 also changes `README.md`
-   Skills: none
-2. `shell/tests/ci.sh`, the live-shots loops: as in Design, the `compact-small-140` run included → verify by the whole
-   suite in CI three times, and locally by a run where one scenario is made to fail: non-zero exit, its name in the output
-   Deps: 1
-   Traps: start quickshell only through the scripts in `shell/tests/`; no load on p620, so the full suite runs in CI only
+   Traps: the O1 query only evaluates, it builds nothing; no builds under load on p620; PR #241 also changes `README.md`
    Skills: none
 
 ## Tests
 
-`shell/tests/lint.sh` here, the rest in CI. The job is started again twice after the first green run.
+`shell/tests/lint.sh` and the O1 query here, the rest in CI.
 
 ## Rollback
 
-Revert the commits; nothing outside CI and the tests changes.
+Revert the commit; nothing outside CI and the tests changes.
 
 ## Deviations
 
@@ -82,3 +74,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex r1: 4 findings
+- codex r1 F1 [blocker] O1 and O3 can pass on a cache hit => fixed (plan/2026-12-28-243-faster-shell-job.md)
+- codex r1 F2 [blocker] the count of 41 scenarios cannot detect a missing one => rejected: running side by side was dropped, so the scenario loop does not change
+- codex r1 F3 running side by side is concurrency, so heavy => rejected: that step was dropped
+- codex r1 F4 output of two scenarios can still mix => rejected: that step was dropped
