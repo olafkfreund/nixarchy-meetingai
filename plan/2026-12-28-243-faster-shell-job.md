@@ -76,6 +76,8 @@ None yet.
 - 1: `nix-store -q --requisites` on the `shell` check's derivation, searched for the app → 0 matches (1 before); `shell-real` has 1
 - 1: `bash shell/tests/lint.sh` → exit 0
 - O1: `nix-store -q --requisites` on the `shell` check's derivation, searched for the app → 0 matches
+- O2: `nix` job of PR #245, run 52282264224 → `smoke-real ok`
+- O3: `shell` job of PR #245, run 52282264224 → 31 min 11 s, 41 live-shots scenarios, `shell suite ok`, the app not compiled
 
 ## Review triage
 
@@ -84,3 +86,4 @@ None yet.
 - codex r1 F2 [blocker] the count of 41 scenarios cannot detect a missing one => rejected: running side by side was dropped, so the scenario loop does not change
 - codex r1 F3 running side by side is concurrency, so heavy => rejected: that step was dropped
 - codex r1 F4 output of two scenarios can still mix => rejected: that step was dropped
+- codex-diff r1: 0 findings
