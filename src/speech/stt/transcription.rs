@@ -929,6 +929,18 @@ type Socket =
 /// Events a consumer may fall behind by before the worker waits.
 const EVENT_BACKLOG: usize = 96;
 
+/// Samples as the streaming services get them.
+pub fn pcm16(samples: &[f32]) -> impl Iterator<Item = i16> {
+    samples.iter().map(|x| {
+        let level = if x.is_finite() {
+            x.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        (level * 32767.0) as i16
+    })
+}
+
 pub struct LiveTranscriber {
     pcm_tx: mpsc::Sender<Vec<u8>>,
     updates: mpsc::Receiver<LiveEvent>,
@@ -1078,17 +1090,7 @@ impl LiveTranscriber {
         }
     }
     pub async fn push(&self, samples: &[f32]) -> Result<(), SttError> {
-        let bytes: Vec<u8> = samples
-            .iter()
-            .flat_map(|x| {
-                let level = if x.is_finite() {
-                    x.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                ((level * 32767.0) as i16).to_le_bytes()
-            })
-            .collect();
+        let bytes = pcm16(samples).flat_map(i16::to_le_bytes).collect();
         match self.pcm_tx.send_timeout(bytes, SEND_LIMIT).await {
             Ok(()) => Ok(()),
             Err(SendTimeoutError::Timeout(_)) => Err(SttError::Socket(

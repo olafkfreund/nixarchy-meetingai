@@ -188,6 +188,7 @@ Revert the merge. Nothing about the stored data changes.
 
 ## Evidence
 
+- 2: `cargo test --lib backlog::` → 5 passed
 - 1: `cargo test --lib transcription::` → 42 passed; `live_speech` 7, `provider_flow` 15, `network_resilience` 3 passed
 
 ## Review triage
