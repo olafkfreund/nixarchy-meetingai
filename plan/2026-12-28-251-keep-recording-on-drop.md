@@ -27,6 +27,7 @@ files:
   - tests/live_speech.rs
   - tests/provider_flow.rs
   - tests/network_resilience.rs
+  - examples/accuracy_replay.rs # reads LiveEvent
   - shell/Client.qml
   - shell/Overlay.qml
   - shell/BarWidget.qml
@@ -77,7 +78,10 @@ Decisions from the approved spec:
 1. `src/speech/stt/transcription.rs`, the streaming client only:
    - `LiveEvent::Dropped(String)`: the connection is gone, trying again can help. `socket_task` (1149-1230) sends it where it sends
      `Failed` today, except for close code 1008, which stays `Failed`. The batch client keeps `Failed`.
-   - `LiveEvent::Covered { channel, until }`: sent for each final result with `start + duration`, also an empty one, after its lines.
+   - `LiveEvent::Covered { channel, until }`: sent for each final result with `start + duration`, also an empty one. `deliver` first
+     reserves room for all events of one result (`reserve_many`), so its lines and its `Covered` arrive together or not at all.
+   - `LiveTranscriber::try_push`: hands over a block without waiting, or says that the queue is full. `push` stays for the batch client.
+   - A close or the end of the stream while finishing stays quiet, as today: step 3 looks at what is still uncovered.
    - `SttError::Refused(String)` from `open_socket` (978) for `tungstenite::Error::Http` with status 400, 401, 402, 403, 404. A method
      `SttError::lasting()` is true for it and for a missing key, a wrong address and not configured.
    - `KEEPALIVE_EVERY`: also send `Message::Ping`. Remember when anything last arrived; after 10 s without, `Dropped`. The limits get
@@ -86,34 +90,55 @@ Decisions from the approved spec:
 
    → verify by `cargo test --lib transcription` and `cargo test --test live_speech --test provider_flow --test network_resilience`
    Deps: none
-   Traps: a refused connection's text must not hold the key or the address with its query; every `match` on `LiveEvent` needs the new cases
+   Traps: a refused connection's text must not hold the key or the address with its query; every `match` on `LiveEvent` needs the new cases, `examples/accuracy_replay.rs`
+   included, where a catch-all would hide a drop
    Skills: none
 2. `src/daemon/session/backlog.rs`: `Backlog`, no locks and no tasks. Positions count sample pairs since the start of the recording.
    - `push(&[f32])`, `cover(channel, until_s)`, `next_block()` for what the current connection still has to get, `end()`.
    - `reconnect()` returns the missed part as `Missed { start_s, pcm }`, with covered audio of each side silenced, and starts the new
      connection at the end.
-   - `trim(waiting)`: keep at most 5 minutes minus what waits in pieces. Returns what was dropped, as a gap only while there is no
-     connection. While there is one, sound without an answer for 5 minutes counts as covered.
+   - `trim(waiting)`: keep at most 5 minutes minus what waits in pieces. What goes without final text is remembered as lost, with or without
+     a connection, and never counts as covered. It is reported when it holds speech by the measure of `BatchChunks`, so a silent side of a
+     service that sends no empty results gives no false notice. While connected it is reported at once: a service that answers
+     pings but returns no text for 5 minutes is not working.
    - `Retry`: the waits 1, 2, 4, 8, 15 s, and the reset after 30 s.
 
    → verify by `cargo test --lib backlog`
    Deps: none
    Traps: a time from the service can be wrong (negative, beyond the end, NaN): clamp it
    Skills: none
-3. `src/daemon/session/recording.rs`, `recording_task` (640-850), with `Backlog` in place of `owed`:
-   - The first connection gets all audio from the start, as today. `Dropped`, an ended event channel and a failed `push` all lead to one
-     place: forget the connection, set `speech_away`, one message, plan the next attempt. No attempt is awaited in the loop: it is polled
+3. `src/daemon/session/recording.rs`, `recording_task` (640-850), with `Backlog` in place of `owed` for streaming services only
+   (`speech_streaming()`). Parakeet and the services that get audio in pieces keep their path: `owed`, `push`, `Failed`.
+   - The first connection gets all audio from the start, as today. `Dropped`, an ended event channel and a closed queue all lead to one
+     place: first take every event the old connection still holds, so its last lines and a final error count, then forget it, set `speech_away`, one message, plan the next attempt. No attempt is awaited in the loop: it is polled
      as `connecting` is today.
+   - Audio goes out with `try_push`. The place in the backlog moves only when a block was accepted, so a full queue never holds up the
+     microphone. A queue that stays full for 10 s is a drop.
    - When a new connection opens: `reconnect()`, clear `speech_away`, one message. The missed part goes through `BatchChunks` and
      `recognise` in tasks, two at a time. Each piece is tried 3 times with the waits above, then it is a gap. Neighbouring gaps become one notice.
    - Before `handle_live_event`, add the connection's start to `start`, `end` and `last_word_end`, and the speaker base to `speaker`.
-   - A final error: as decided above. "Audio is kept" uses the same check as `drain_is_over` (`recoverable`), moved to a helper.
-   - Stop: as decided above. The progress that `drain` looks at counts finished pieces too. When the limit is reached, the open
-     pieces are cancelled and reported as gaps.
+   - A final error: as decided above. "Audio is kept" means that an audio writer is open (`g.audio_writer`), interviews
+     included. Only the hint at "transcribe again" uses the stricter check of `drain_is_over` (`recoverable`), moved to a helper.
+   - Stop: as decided above. When the connection closes quietly after Stop and sound is still uncovered, that part goes as a file too. The progress that `drain` looks at counts finished pieces too. When the limit is reached, the open
+     pieces are cancelled and reported as gaps. All tasks have ended before `finish_recording` runs.
+   - Files use the `ProviderConfig` this recording was started with, nothing else. A local-only candidate can have no streaming
+     service (`config.rs:284`), so none of this runs for one.
    - On a drop, `live_interim` and `live_active` are cleared and open turns are finished, so a pending answer does not wait for a dead connection.
 
-   Tests in `command_tests.rs`: extend `Connecting`/`Peer` (15512-15640) to a fake service that takes several connections and file requests. Cases: those under
-   "Done when", plus a pause during a drop, stop during a drop, a failure while finishing, quit, and the next meeting waiting.
+   Tests in `command_tests.rs`. The fake service (`Connecting`, `Peer`, 15512-15640) today reads one side of one connection and has no real
+   pause. It gets several connections, file requests, both sides, the real `PauseGate`, and numbered sounds long enough for `BatchChunks` (over
+   200 ms). Cases, each checking the stored lines, their times, and every sound the service got, live and as a file:
+   - hang-up; silent service; failed first connection; each side covered up to a different point; two drops in a row
+   - a final result already waiting when the queue closes; a service that answers pings but sends no text for longer than the limit
+   - a full queue while the microphone goes on and Stop arrives
+   - Stop during a drop; a quiet close with the end uncovered; the limit reached with a retry waiting; quit; the next meeting waiting
+   - a pause during a drop, and a pause and resume between two looks of the loop
+   - a resumed meeting: start time not zero, speakers from zero again, and the voice check gets the right sound
+   - final error with kept audio, in a kept interview, with audio kept for only part, and without kept audio
+   - a file address that fails: the gap named is the gap in the lines
+   - a local-only candidate: no request leaves
+   Two tests that wait for the recording to end by itself after a hang-up or a refusal (15650-15735) now expect it to go on.
+
    → verify by `cargo test --lib dropped_connection`; red first with the hang-up test on today's code
    Deps: 1, 2
    Traps: `cfg(test)` limits short, but no test may depend on a busy computer being fast; the lock is never held across an await; the microphone
@@ -127,8 +152,10 @@ Decisions from the approved spec:
    Traps: rolling notes read new lines by `rowid`, so late ones are included; `g.transcript` is cut at 500 lines
    Skills: none
 5. `shell/Client.qml`: `pushLine` (435) puts a late line after the last row whose `t0` is not later, and leaves unfinished rows alone. When
-   `speech_away` turns on, unfinished rows are removed. `shell/Overlay.qml` and `shell/BarWidget.qml` show "Speech recognition is away,
-   recording goes on". Harness: late line in its place, not twice after a reload, sign on and off → verify by `lint.sh` and `smoke.sh`
+   `speech_away` turns on, unfinished rows are removed. Stored lines come in the order they were saved, and unsaved ones after them, so a reload
+   would show a late line at the end: after the last page (`rebuild`, 326) and in `openLine`, rows are put in order of time by the same helper. `shell/Overlay.qml` and `shell/BarWidget.qml` show "Speech recognition is away,
+   recording goes on". Harness: late line in its place, live and
+   after a reload over two pages, also one that is not saved yet and then is, never twice; sign on and off → verify by `lint.sh` and `smoke.sh`
    Deps: 4
    Traps: start quickshell only through the scripts in `shell/tests/`; rows of questions and answers have no time and must stay with their lines
    Skills: none
@@ -161,3 +188,15 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 10 findings
+- codex-plan r1 F1 [blocker] Audio dropped at the limit while connected counts as covered, so speech can vanish without a word => fixed (plan/2026-12-28-251-keep-recording-on-drop.md): it is reported
+- codex-plan r1 F2 [blocker] A failed push can throw away waiting results, and a result can arrive without its coverage => fixed (plan/2026-12-28-251-keep-recording-on-drop.md): old events are taken first, one result arrives whole
+- codex-plan r1 F3 [blocker] The microphone can wait up to a second for a full queue => fixed (plan/2026-12-28-251-keep-recording-on-drop.md): `try_push`
+- codex-plan r1 F4 [blocker] A quiet close after Stop can hide missing speech => fixed (plan/2026-12-28-251-keep-recording-on-drop.md): what is uncovered goes as a file
+- codex-plan r1 F5 [blocker] After a reload a late line is at the end => fixed (plan/2026-12-28-251-keep-recording-on-drop.md): ordered by time in the overlay
+- codex-plan r1 F6 [blocker] The check for "audio is kept" is too strict for interviews => fixed (plan/2026-12-28-251-keep-recording-on-drop.md): two separate checks
+- codex-plan r1 F7 [blocker] Batch services must keep their path, and file tasks need an end => fixed (plan/2026-12-28-251-keep-recording-on-drop.md)
+- codex-plan r1 F8 The fake service cannot prove times, both sides or pause privacy => fixed (plan/2026-12-28-251-keep-recording-on-drop.md): it is extended
+- codex-plan r1 F9 A resumed meeting is needed to check times and speakers => fixed (plan/2026-12-28-251-keep-recording-on-drop.md)
+- codex-plan r1 F10 Two tests and the replay example expect a drop to end the recording => fixed (plan/2026-12-28-251-keep-recording-on-drop.md)
