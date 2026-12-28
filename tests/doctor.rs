@@ -2,7 +2,7 @@
 
 use std::{
     io::{BufRead, BufReader, Write},
-    os::unix::net::UnixListener,
+    os::unix::{fs::PermissionsExt, net::UnixListener},
     path::Path,
     process::Command,
 };
@@ -15,10 +15,11 @@ fn doctor(home: &Path) -> (String, Option<i32>) {
         .env("HOME", home)
         .env("XDG_RUNTIME_DIR", home)
         .env_remove("XDG_CONFIG_HOME")
-        .env("PATH", "/nonexistent")
+        .env("PATH", home.join("bin"))
         .output()
         .unwrap();
-    assert!(out.stderr.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.is_empty(), "{stderr}");
     (String::from_utf8(out.stdout).unwrap(), out.status.code())
 }
 
@@ -66,7 +67,18 @@ fn doctor_works_without_a_daemon_and_with_a_healthy_one() {
             .unwrap();
         }
     });
+    // What `omarchy` writes to its error output is not passed on.
+    let omarchy = home.join("bin/omarchy");
+    std::fs::create_dir(home.join("bin")).unwrap();
+    std::fs::write(
+        &omarchy,
+        "#!/bin/sh\necho private >&2\necho '[{\"id\":\"nixarchy.meetingai\",\"enabled\":true}]'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&omarchy, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (text, code) = doctor(&home);
     assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("ok       Overlay plugin"), "{text}");
+    assert!(!text.contains("private"), "{text}");
     assert!(text.contains("No problems found."), "{text}");
 }

@@ -5,7 +5,8 @@
 
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::mpsc,
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -86,9 +87,15 @@ impl Doctor {
 
     /// The `data` of the reply to `cmd`, or why there is none.
     fn ask(&self, cmd: &str, limit: Duration) -> Result<Value, String> {
-        let socket = self.socket.as_deref().ok_or(NO_DAEMON)?;
+        let socket = self.socket.clone().ok_or(NO_DAEMON)?;
         let request = request_line(cmd, json!({}), None);
-        let mut reply = exchange_on(socket, &request, Some(Instant::now() + limit))?;
+        // In a thread, so the limit covers the whole exchange: the daemon also sends events, and a
+        // read would start its time again with each. A thread left waiting ends with the program.
+        let (done, answer) = mpsc::channel();
+        std::thread::spawn(move || done.send(exchange_on(&socket, &request)));
+        let mut reply = answer
+            .recv_timeout(limit)
+            .map_err(|_| "no answer in time")??;
         if reply["ok"] != true {
             return Err(reply["error"].as_str().unwrap_or_default().to_owned());
         }
@@ -207,8 +214,10 @@ impl Doctor {
         };
         let installed = hypr.join("meetingai-binds.lua").is_file();
         let loaded = std::fs::read_to_string(hypr.join("bindings.lua")).is_ok_and(|text| {
+            // shortcut: Lua block comments are not recognised, parse Lua if someone hits that.
             text.lines()
-                .any(|l| !l.trim_start().starts_with("--") && l.contains("meetingai-binds"))
+                .filter_map(|l| l.split("--").next())
+                .any(|code| code.contains("meetingai-binds"))
         });
         let (state, what) = match (installed, loaded) {
             (true, true) => (State::Ok, "loaded from bindings.lua"),
@@ -433,14 +442,15 @@ mod tests {
     /// A daemon that hangs, also one that still sends events, does not stop the other checks.
     #[test]
     fn a_daemon_that_never_answers_runs_into_the_limit() {
-        for events in [false, true] {
+        // Silent, whole events, and a line that never ends.
+        for sent in ["", "{\"event\":\"level\"}\n", " "] {
             let mut d = doctor(r#"[{"id":"nixarchy.meetingai","enabled":true}]"#);
             d.limit = Duration::from_millis(400);
             let listener = UnixListener::bind(d.socket.as_ref().unwrap()).unwrap();
             std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 loop {
-                    if events && writeln!(stream, r#"{{"event":"level"}}"#).is_err() {
+                    if stream.write_all(sent.as_bytes()).is_err() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -475,10 +485,12 @@ mod tests {
         std::fs::remove_file(hypr.join("meetingai-binds.lua")).unwrap();
         std::fs::write(hypr.join("meetingai-binds.lua"), "").unwrap();
         assert_eq!(d.keys().0, State::Ok);
-        std::fs::write(hypr.join("bindings.lua"), format!("  -- {line}")).unwrap();
-        let (s, _, text) = d.keys();
-        assert_eq!(s, State::Problem);
-        assert!(text.contains("Add this line"), "{text}");
+        for off in ["  -- ", "require('hypr.other') -- was: "] {
+            std::fs::write(hypr.join("bindings.lua"), format!("{off}{line}")).unwrap();
+            let (s, _, text) = d.keys();
+            assert_eq!(s, State::Problem, "{off}");
+            assert!(text.contains("Add this line"), "{text}");
+        }
     }
 
     #[test]

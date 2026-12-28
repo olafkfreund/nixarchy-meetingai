@@ -7,7 +7,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Handle a one-shot invocation. Returns the text to print and the exit code, or
@@ -169,43 +169,29 @@ fn exchange(
     origin: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let path = socket_path().ok_or("XDG_RUNTIME_DIR is not set")?;
-    exchange_on(&path, &request_line(cmd, args, origin), None)
+    exchange_on(&path, &request_line(cmd, args, origin))
 }
 
 pub(crate) const NO_DAEMON: &str = "no running nixarchy-meetingai daemon was found";
 
-/// Send `request` to the socket at `path` and wait for its reply: until `deadline`, or without one
-/// for as long as something arrives every 120 seconds.
 pub(crate) fn exchange_on(
     path: &Path,
     request: &serde_json::Value,
-    deadline: Option<Instant>,
 ) -> Result<serde_json::Value, String> {
     let mut stream = UnixStream::connect(path).map_err(|_| NO_DAEMON.to_owned())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .map_err(|e| e.to_string())?;
     writeln!(stream, "{request}").map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
     // Events share the socket; skip them until our reply arrives.
-    loop {
-        let wait = deadline.map_or(Duration::from_secs(120), |at| {
-            at.saturating_duration_since(Instant::now())
-        });
-        if wait.is_zero() {
-            return Err("the daemon did not answer in time".into());
-        }
-        reader
-            .get_ref()
-            .set_read_timeout(Some(wait))
-            .map_err(|e| e.to_string())?;
-        line.clear();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            return Err("the daemon closed the connection".into());
-        }
-        let value: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    for line in BufReader::new(stream).lines() {
+        let value: serde_json::Value =
+            serde_json::from_str(&line.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         if value["id"] == 1 {
             return Ok(value);
         }
     }
+    Err("the daemon closed the connection".into())
 }
 
 pub(crate) fn request_line(

@@ -18857,12 +18857,18 @@ async fn calendar_check_only_accepts_an_event_list() {
     }
     assert!(!std::path::Path::new(&format!("{program}.calls")).exists());
 
+    d.inner.lock().calendar = Some(crate::daemon::calendar::Event {
+        title: "Held".into(),
+        ..Default::default()
+    });
     // No file yet: `cat` fails, and so does the tool.
     let check = |works: bool, case: &'static str| {
         let d = d.clone();
         async move {
             let reply = d.handle("calendar.check", json!({}), None).await.unwrap();
             assert_eq!(reply, json!({"works": works}), "{case}");
+            let g = d.inner.lock();
+            assert_eq!(g.calendar.as_ref().unwrap().title, "Held", "{case}");
         }
     };
     check(false, "the tool fails").await;
@@ -18876,7 +18882,6 @@ async fn calendar_check_only_accepts_an_event_list() {
         std::fs::write(format!("{program}.json"), output).unwrap();
         check(works, output).await;
     }
-    assert!(d.inner.lock().calendar.is_none());
 
     let mut missing = daemon();
     Arc::get_mut(&mut missing).unwrap().gog_program = "/nonexistent/gog".into();
