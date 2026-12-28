@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 244
 tiers:
   1: "light — one line of documentation"
