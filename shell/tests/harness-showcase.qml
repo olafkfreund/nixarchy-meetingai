@@ -19,7 +19,9 @@ ShellRoot {
     At { ms: 17500; onTriggered: console.log("SHOT live-answer") }
     At { ms: 21000; onTriggered: overlay.showMeeting("1") }
     At { ms: 23500; onTriggered: console.log("SHOT notes") }
-    At { ms: 27000; onTriggered: { overlay.library = false; overlay.setCompact(true); } }
-    At { ms: 29500; onTriggered: console.log("SHOT compact") }
-    At { ms: 33000; onTriggered: Qt.quit() }
+    At { ms: 25500; onTriggered: overlay.openModelPicker() }
+    At { ms: 28000; onTriggered: console.log("SHOT settings") }
+    At { ms: 30000; onTriggered: { overlay.library = false; overlay.setCompact(true); } }
+    At { ms: 32500; onTriggered: console.log("SHOT compact") }
+    At { ms: 36000; onTriggered: Qt.quit() }
 }

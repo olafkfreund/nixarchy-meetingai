@@ -34,6 +34,10 @@ how long each person spoke:
 
 ![The library: past meetings on the left, the notes of one of them on the right](docs/images/notes.png)
 
+**Settings** are in groups, and you can search them:
+
+![The Settings tab: models, answers, recording and speech to text under their own headings](docs/images/settings.png)
+
 The app in these pictures is real, but the meeting and its answers are invented, so they
 show how it looks and not how good the answers of your AI provider will be. `shell/tests/showcase.sh` makes them again.
 
@@ -112,7 +116,8 @@ service is not running, no provider is ready, speech-to-text is down), a
 
 1. Pick a mode in the header (see [Modes](#modes)).
 2. Press the record button (or `SUPER + ALT + R`). A red dot and **REC**
-   timer show in the overlay and on the bar while recording.
+   show in the overlay, with the recording time on the line at its bottom. The
+   bar shows a dot and the time while recording.
 3. Ask anything in the composer at the bottom, or let the copilot answer the
    questions the other side asks.
 4. Stop (`SUPER + ALT + SHIFT + R`). The notes are written when you stop.
@@ -158,9 +163,9 @@ These are the module's default keys; the overlay controls work too.
 | Copy | — | **Copy** beside **Now**, at the top of the answer, or a line's **⋯**, then **Copy** |
 
 Click the bar's dot for **Start/Stop recording**, **Pause/Resume**, **Open
-Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
-(which stops the service, not just the recording). Beside the dot, one chip
-at most says **Paused**, **Mic off** or **Sys off**, that an answer is ready,
+Meeting AI**, **Meetings** (past meetings), **New** (when not
+recording) and **Quit Meeting AI…** (which stops the service, not just the recording). Beside the dot, one chip
+at most says **Paused**, **Mic off**, **Sys off** or **Mic + Sys off**, that an answer is ready,
 or **Cloud** when chat or speech leaves this machine.
 
 **Copy** sits at the top of the live answer, on each transcript line and on the notes.
@@ -458,7 +463,54 @@ accept a language. Choosing English clears the choice.
 
 Parakeet has no Norwegian: a Norwegian call on Parakeet comes out wrong, as
 Swedish-looking text, and Norwegian is not offered while Parakeet is the engine.
-Deepgram can do Norwegian, but it sends the audio to the cloud. If you use it,
+There are two ways to get it: your own NB-Whisper server, or Deepgram.
+
+**Norwegian on your own machine.** Run NB-Whisper as a small server. It costs
+nothing per minute and the audio stays on your machine. In your Home Manager
+configuration:
+
+<!-- nb-whisper:begin -->
+```nix
+{ pkgs, lib, ... }:
+let
+  # NbAiLab/nb-whisper-small, 488 MB, Apache 2.0
+  model = pkgs.fetchurl {
+    name = "nb-whisper-small.bin";
+    url = "https://huggingface.co/NbAiLab/nb-whisper-small/resolve/e9bb5cb83cb74c96239fd506163aa97cff2fce4c/ggml-model.bin";
+    hash = "sha256-oPwVVfW9UQRLDqiLubeJHh7jMagIft2wr8OgWDnbSKs=";
+  };
+in
+{
+  systemd.user.services.nb-whisper = {
+    Unit.Description = "NB-Whisper speech server";
+    Install.WantedBy = [ "default.target" ];
+    Service = {
+      ExecStart = "${lib.getExe' pkgs.whisper-cpp "whisper-server"} -m ${model} -t 16 -l no --host 127.0.0.1 --port 8391 --inference-path /v1/audio/transcriptions";
+      Restart = "on-failure";
+    };
+  };
+  programs.nixarchy-meetingai.settings = {
+    speechProvider = "openai-compatible-stt";
+    speechBaseUrl = "http://127.0.0.1:8391";
+    speechModel = "nb-whisper-small";
+    speechLanguage = "no";
+  };
+}
+```
+<!-- nb-whisper:end -->
+
+Good to know:
+
+- Every call then goes to this Norwegian model. For other languages, remove the
+  four settings again; settings fixed in Nix cannot be changed in the app.
+- It got 16.7% of the words wrong on 20 Norwegian test calls
+  ([measured](docs/eval/2026-11-online-speech.md)). It has not been tried in
+  real calls yet.
+- It was measured with 16 threads on one fast desktop. A line then showed up 3
+  to 5 seconds after it was said, and the server used up to 1.3 GB of memory.
+  Change `-t 16` to fit your processor.
+
+**Deepgram** can do Norwegian too, but it sends the audio to the cloud. If you use it,
 set `deepgram.region = "eu"` to keep processing in the EU. Every request opts
 out of model improvement.
 

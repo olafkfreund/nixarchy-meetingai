@@ -45,6 +45,7 @@ ready items; grim -g "$card" "$work/shots/items.png"
 ready live-answer
 sleep 1; kill -INT "$rec"; wait "$rec" || true
 ready notes; grim -g "$card" "$work/shots/notes.png"
+ready settings; grim -g "$card" "$work/shots/settings.png"
 ready compact; grim -g "1460,40 420x212" "$work/shots/compact.png"
 wait "$qs" || true
 if grep -aE 'ERROR|\.qml:[0-9]+|Binding loop|TypeError|ReferenceError' "$work/qs.out"; then echo "FAIL: QML errors above" >&2; exit 1; fi

@@ -806,6 +806,13 @@ class Handler(socketserver.StreamRequestHandler):
 
     def stream_showcase(self):   # a team meeting answers only when asked: the harness presses "What should I say?"
         self.send({"event": "items.updated", "meeting": "m2"})
+        for role, name, text, at in [
+            ("system", "Maya", "Let us go through the release. Jonas, how did the tests go?", 612),
+            ("system", "Jonas", "Good on the new phones. I still have to try two older ones.", 625),
+            ("system", "Maya", "Who watches the error rate over the weekend?", 640),
+            ("system", "Jonas", "I am away on Saturday, so not me.", 652),
+        ]:
+            self.say(role, name, text, at, 0)
         time.sleep(1)
         self.say("mic", "", "The help page is done, so only the tests and the notes are left.", 731, 0.06)
         time.sleep(0.8)
