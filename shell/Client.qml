@@ -240,8 +240,9 @@ Item {
     function setSetting(key, value, cb) {
         if (root.isLocked(key)) return;
         if (cb) {
+            const before = root.settings;
             root.send("settings.set", { key: key, value: value }, function(r) {
-                if (r.ok) {
+                if (r.ok && root.settings === before) {   // else the daemon's own event came first, with the value it kept (900 becomes 60)
                     const next = Object.assign({}, root.settings);
                     next[key] = value;
                     root.settings = next;

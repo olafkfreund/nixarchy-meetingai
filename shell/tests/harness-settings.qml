@@ -1,4 +1,5 @@
 import QtQuick
+import QtTest
 import Quickshell
 import qs.Commons
 
@@ -13,6 +14,7 @@ ShellRoot {
     property var lib: null
     property var kept: null      // the switch whose place and focus are watched
     property real keptAt: 0
+    TestEvent { id: mouse }   // a real pointer event, so what covers a button counts
     Overlay { id: overlay; Component.onCompleted: overlay.open("{}") }
 
     function all(it, test, list) {   // visible items only
@@ -38,9 +40,10 @@ ShellRoot {
     function rows() { return root.named("settingRow").map(function(r) { return r.key; }); }
     function heads() { return root.named("settingsHeading").map(function(h) { return h.text; }).join("|"); }
     function scroller(it) { let p = it; while (p && p.contentY === undefined) p = p.parent; return p; }
+    function press(it) { mouse.mouseClick(it, it.width / 2, it.height / 2, Qt.LeftButton, Qt.NoModifier, -1); }
     function row(name) { return root.find(name); }   // openNotes: the first meeting, openChat: the first chat
-    function menu(name) { const r = root.row(name); root.find("rowMore", r).clicked(); return root.find("openSession", r); }
-    function opened() { root.out.opened.push(!overlay.library && root.c.connected); overlay.showLibrary("restore"); }
+    function menu(name) { const r = root.row(name); root.press(root.find("rowMore", r)); return root.find("openSession", r); }
+    function opened() { let last = ""; for (let i = 0; i < root.c.transcript.count; i++) last += root.c.transcript.get(i).body; root.out.opened.push(overlay.library ? "closed" : last.replace(/old a|old q of /g, "")); overlay.showLibrary("restore"); }
     function elsewhere(key, value) { root.c.send("settings.set", { key: key, value: value }); }   // as another client does it
     function now(over) { root.c.now = Object.assign({ turn: 90, question: "What should I say?", automatic: false, asker: "You", provider: "claude-sub", model: "sonnet", body: "", error: "" }, over); }
 
@@ -64,22 +67,22 @@ ShellRoot {
             root.card = overlay.geometryRoot(); root.c = root.having(overlay, "updateQuestion"); root.lib = root.having(root.card, "openMeeting");
             overlay.showLibrary("restore");
         },
-        function() { root.out.tab = root.find("tab-restore").text; root.out.noRestore = !root.shows("Restore"); root.menu("openChat").clicked(); },
+        function() { root.out.tab = root.find("tab-restore").text; root.out.noRestore = !root.shows("Restore"); root.menu("openChat"); }, function() { root.press(root.find("openSession")); },
         function() { root.opened(); },
         function() { root.find("rowMore", root.row("openNotes")).forceActiveFocus(); root.ask("key Return"); },
         function() { root.ask("key Tab"); },
         function() { root.ask("key Return"); },
         function() { root.opened(); },
         function() { root.row("openChat").clicked(); },
-        function() { root.find("openChatPage").clicked(); },
+        function() { root.press(root.find("openChatPage")); },
         function() { root.opened(); },
-        function() { root.menu("openNotes").clicked(); },
+        function() { root.menu("openNotes"); }, function() { root.press(root.find("openSession")); },
         function() { root.opened(); },
         function() { root.row("openChat").clicked(); },
         function() { root.find("openChatPage").forceActiveFocus(); root.ask("key space"); },
         function() { root.opened(); },
         function() { root.lib.sessions = root.lib.sessions.concat([{ id: "gone", kind: "chat", title: "Old chat", updated_at: 1893400000000 }]); },
-        function() { root.menu("openChat").clicked(); },
+        function() { root.menu("openChat"); }, function() { root.press(root.find("openSession")); },
         function() { root.out.refused = overlay.library && root.shows("This session no longer exists."); overlay.showLibrary("settings"); },
         // Settings: one place each, under its heading
         function() {
@@ -93,7 +96,8 @@ ShellRoot {
         },
         function() { root.out.byLabel = root.rows().join(","); root.out.byLabelHeads = root.heads(); root.find("search").text = "text size"; },
         function() { root.out.byControl = root.rows().join(","); root.out.byControlHeads = root.heads(); root.out.byControlShown = root.named("textSize").length === 1 && root.named("pace").length === 0; root.find("search").text = "zebra"; },
-        function() { root.out.none = root.named("settingsNone").length === 1 && root.heads() === ""; root.find("search").text = ""; },
+        function() { root.out.none = root.named("settingsNone").length === 1 && root.heads() === ""; root.find("search").text = "voice_command_phrase"; },
+        function() { root.out.byKeyHeads = root.heads(); root.find("search").text = ""; },
         function() { root.out.allBack = root.heads().split("|").length === 9; root.kept = root.scroller(root.named("settingToggle")[0]); root.kept.contentY = root.kept.contentHeight - root.kept.height; },
         // a switch by key, far down the list
         function() { root.kept = root.setting("settingToggle", "Mcp allow write"); root.kept.forceActiveFocus(); },
@@ -111,14 +115,20 @@ ShellRoot {
         function() { root.out.blurKeeps = root.c.settings.speech_language; const f = root.setting("settingField", "Speech language"); f.forceActiveFocus(); f.text = "sv"; root.elsewhere("speech_language", "fi"); },
         function() { root.out.draftKept = root.setting("settingField", "Speech language").text; root.find("search").forceActiveFocus(); },
         function() { root.out.draftSaved = root.c.settings.speech_language; const h = root.setting("settingField", "Audio keep hours"); h.forceActiveFocus(); h.text = "500"; root.find("search").forceActiveFocus(); },
-        function() { root.out.refusedBack = root.setting("settingField", "Audio keep hours").text; root.elsewhere("audio_keep_hours", 48); },
-        function() { root.out.followsAgain = root.setting("settingField", "Audio keep hours").text; overlay.library = false; },
+        function() { root.out.refusedBack = root.setting("settingField", "Audio keep hours").text; root.elsewhere("audio_keep_hours", 48); const d = root.setting("settingField", "Capture delay seconds"); d.forceActiveFocus(); d.text = "900"; root.find("search").forceActiveFocus(); },
+        function() { root.out.followsAgain = root.setting("settingField", "Audio keep hours").text; root.out.normalized = root.setting("settingField", "Capture delay seconds").text + "," + root.c.settings.capture_delay_seconds; overlay.library = false; },
+        function() { overlay.library = true; root.watch(root.lib); },
+        function() { root.out.libraryFades = root.seen() && root.placed() === 1; overlay.library = false; },
         // the fade: with the first words, once, and nothing moves
         function() { root.c.answering = true; root.now({}); },
         function() { root.watch(root.find("sweep")); },
         function() { root.out.sweepMoves = root.placed() > 5; root.now({ body: "First" }); root.watch(root.find("nowFlick")); },
         function() { root.out.fades = root.low() < 0.9; root.out.fadeSeen = root.seen(); root.out.fadePlace = root.placed(); root.now({ body: "First words" }); root.watch(root.find("nowFlick")); },
-        function() { root.out.noRefade = root.low(); root.c.settings = Object.assign({}, root.c.settings, { meeting_mode: "general" }); overlay.itemsOpen = true; root.watch(root.find("itemsPanel")); },
+        function() { root.out.noRefade = root.low(); root.now({ turn: -2, body: "" }); root.now({ turn: -2, body: "Half an" }); },
+        function() { root.now({ turn: 90, body: "Half an answer" }); root.watch(root.find("nowFlick")); },
+        function() { root.out.takenUp = root.low(); overlay.nowOpen = false; },
+        function() { overlay.nowOpen = true; root.watch(root.find("nowFlick")); },
+        function() { root.out.openFades = root.seen(); root.c.answering = true; root.c.settings = Object.assign({}, root.c.settings, { meeting_mode: "general" }); overlay.itemsOpen = true; root.watch(root.find("itemsPanel")); },
         function() { root.out.panelFades = root.seen(); root.out.panelPlace = root.placed(); overlay.itemsOpen = false; root.c.settings = Object.assign({}, root.c.settings, { reduce_motion: true }); root.still(); },
         function() { root.stillPanel(); },
         function() { root.stillSweep(); },

@@ -38,7 +38,7 @@ Rectangle {
     property int shownTurn: -1
     onBodyChanged: {
         const turn = root.body === "" ? -1 : root.daemon.now.turn;
-        if (root.body !== "" && turn !== root.shownTurn) fade.play();
+        if (root.body !== "" && turn !== root.shownTurn && root.shownTurn !== -2) fade.play();   // -2: taken up again after a reconnect, its number comes later
         root.shownTurn = turn;
     }
     onOpenChanged: { if (root.open) fade.play(); }

@@ -42,13 +42,13 @@ line = next((l for l in text.splitlines() if "SETTINGS {" in l), None)
 if line is None:
     sys.exit("FAIL (settings): no result\n" + text[-2500:])
 d = json.loads(line[line.index("SETTINGS {") + 9:])
-want = {"tab": "Meetings", "noRestore": True, "opened": "true,true,true,true,true", "refused": True,
+want = {"tab": "Meetings", "noRestore": True, "opened": "2,1,2,1,2", "refused": True,
         "headings": "Models|Answers and help|Recording|Speech to text|Your voice|Export|AI agents|Window|Other",
         "twice": "", "noRow": "", "controls": "1,1,1,1,1,1,1,1,1,1,1", "other": "not_sorted_yet",
         "byLabel": "mcp_allow_record", "byLabelHeads": "AI agents", "byControl": "", "byControlHeads": "Window", "byControlShown": True, "none": True, "allBack": True,
         "scrolled": True, "switched": True, "focusKept": True, "placeKept": True,
         "follows": "no", "draftKept": "sv", "draftSaved": "sv", "refusedBack": "24", "followsAgain": "48", "blurKeeps": "da",
-        "fades": True, "fadeSeen": True, "fadePlace": 1, "noRefade": 1, "panelFades": True, "panelPlace": 1, "sweepMoves": True,
+        "fades": True, "fadeSeen": True, "fadePlace": 1, "noRefade": 1, "takenUp": 1, "openFades": True, "libraryFades": True, "byKeyHeads": "Your voice", "normalized": "60,60", "panelFades": True, "panelPlace": 1, "sweepMoves": True,
         "appStill": "1,1,true", "desktopStill": "1,1,true"}
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 ids = re.findall(r"restore id=(\w+)", open(sys.argv[2]).read())

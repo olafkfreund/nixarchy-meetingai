@@ -25,14 +25,14 @@ Item {
     readonly property var labelOverrides: ({ "mcp_allow_record": "Let AI agents start recording", "mcp_allow_write": "Let AI agents change items and speaker names", "gmail_drafts": "Offer to save follow-up emails as Gmail drafts", "capture_exclude_apps": "Leave out these apps' audio", "keep_audio": "Keep meeting audio for a short time (encrypted) to transcribe again — about 230 MB per hour", "audio_keep_hours": "Hours to keep meeting audio", "parakeet_hotwords": "Help local transcription spell the meeting's names (from the next recording)", "research_tools": "Research tools (Claude Code only): look things up in the profile's project folder, your skills and the MCP tools listed below", "research_allowed": "MCP tools research may use, as server/tool, comma separated (allow read-only tools only)" })   // the daemon derives labels from keys
     // The Settings tab (#255). A key in no group stands under "Other"; words: what a group's own controls are found by.
     readonly property var groups: [
-        { name: "Models", keys: [], words: "chat provider, chat model, other model id, live answers provider, live answers model" },
-        { name: "Answers and help", keys: ["response_length", "response_language", "auto_response", "smart_follow_ups", "catch_up_minutes", "brief_minutes", "calendar_enabled", "research_tools", "research_allowed"], words: "pace, no context, show live prompt, show recap prompt" },
-        { name: "Recording", keys: ["auto_record_on_call", "input_device", "output_device", "capture_exclude_apps", "echo_gate", "keep_audio", "audio_keep_hours"], words: "stop on silence, stop after minutes of silence" },
+        { name: "Models", keys: [], words: "chat provider, chat model, other model id, live answers provider, live provider, live answers model, live model" },
+        { name: "Answers and help", keys: ["response_length", "response_language", "auto_response", "smart_follow_ups", "catch_up_minutes", "brief_minutes", "calendar_enabled", "research_tools", "research_allowed"], words: "response pace, no context, show live prompt, show recap prompt" },
+        { name: "Recording", keys: ["auto_record_on_call", "input_device", "output_device", "capture_exclude_apps", "echo_gate", "keep_audio", "audio_keep_hours"], words: "stop on silence, stop after minutes of silence, inactivity stop minutes" },
         { name: "Speech to text", keys: ["speech_provider", "speech_model", "speech_language", "speech_base_url", "deepgram_region", "parakeet_hotwords"], words: "" },
-        { name: "Your voice", keys: [], words: "owner voice, record my voice, pause check, voice commands, phrase" },
+        { name: "Your voice", keys: [], words: "owner voice, record my voice, record again, delete, pause check, voice check paused, voice commands, voice command phrase" },
         { name: "Export", keys: ["export_meetings", "export_folder", "gmail_drafts"], words: "" },
         { name: "AI agents", keys: ["mcp_allow_record", "mcp_allow_write"], words: "" },
-        { name: "Window", keys: ["reduce_motion", "capture_delay_seconds", "use_image_on_send"], words: "text size" },
+        { name: "Window", keys: ["reduce_motion", "capture_delay_seconds", "use_image_on_send"], words: "text size, text scale" },
         { name: "Other", keys: [], words: "" }
     ]
     // Not rows: they have a better control in their group.
@@ -41,7 +41,7 @@ Item {
     property var firstValues: ({})   // key: value from settings.search, for a key settings.get does not have
     readonly property string wanted: root.query.trim().toLowerCase()
     function settingLabel(key) { return String(root.labelOverrides[key] || root.labels[key] || key); }
-    function named(group) { return (group.name + ", " + group.words).toLowerCase().indexOf(root.wanted) >= 0; }
+    function named(group) { return (group.name + ", " + group.words).toLowerCase().indexOf(root.wanted.replace(/_/g, " ")) >= 0; }   // a key finds its control too
     function rowsOf(group) {
         const all = Object.keys(root.labels), sorted = root.groups.reduce(function(l, g) { return l.concat(g.keys); }, []);
         const keys = group.name === "Other" ? all.filter(function(k) { return sorted.indexOf(k) < 0; }) : group.keys.filter(function(k) { return all.indexOf(k) >= 0; });

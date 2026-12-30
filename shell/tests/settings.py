@@ -23,6 +23,8 @@ count = int(re.search(r"String\); (\d+)\]", pairs)[1])
 managed = quoted(re.search(r"MANAGED_SETTINGS: .*?= \[(.*?)\];", session, re.S)[1])   # the daemon does not list them
 own = quoted(re.search(r"var ownControl: \[(.*?)\]", qml)[1])   # a control of their own in a group
 groups = [k for keys in re.findall(r'\{ name: "[^"]+", keys: \[(.*?)\]', qml) for k in quoted(keys)]
+words = " ".join(re.findall(r'\{ name: "[^"]+", keys: \[.*?\], words: "(.*?)"', qml))
+shown = own + ["chat_provider", "chat_model", "live_provider", "live_model", "response_pace"]   # controls: the search must know their keys
 window = [k for k in kept if k.startswith(("overlay_", "compact_"))]   # where the window stands
 
 bad = []
@@ -32,6 +34,10 @@ placed = managed + own + groups + window
 bad += [f"{k} is in no group of Library.qml" for k in kept if k not in placed]
 bad += [f"{k} has two places" for k in sorted(set(placed)) if placed.count(k) > 1]
 bad += [f"{k} is not a setting of the daemon" for k in own + groups if k not in kept]
+bad += [f"the search does not find the control of {k}" for k in shown if k.replace("_", " ") not in words]
+fade = int(re.search(r"duration: (\d+)", open(top + "/shell/FadeIn.qml").read())[1])
+if fade > 150:
+    bad.append(f"a fade of {fade} ms, at most 150")
 if bad:
     sys.exit("FAIL (settings): " + "; ".join(bad))
 print(f"settings lint ok ({len(groups)} rows)")
