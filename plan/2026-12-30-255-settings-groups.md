@@ -130,8 +130,26 @@ Revert the merge. No stored data and no daemon code changes.
   without them the new lint cannot run in CI. The voice test looks its controls up by search, as they stand further down now.
 - Step 3: the test sets the desktop's switch (`Style.reduceMotion`) itself, so the `hyprctl` stand-in stays as it is.
 - Step 1: while a recording runs, "Open transcript" did nothing at all; it now asks the daemon too, and shows its refusal.
+- Step 2: `Client.qml` keeps the value the daemon stored when it differs from the one sent; needed for O4's fields.
 
 ## Evidence
+
+- 1: 3d526da
+- 1: `nix develop .#shell -c bash shell/tests/settings.sh` → settings ok: meeting and chat opened by pointer and by keys, the right one shown, a refusal readable
+- 2: 3d526da
+- 2: b77013f
+- 2: `python3 shell/tests/settings.py` → settings lint ok (30 rows)
+- 2: `smoke.sh` in five parts, `keys.sh`, `states.sh`, `log.sh`, `lint.sh` → all ok
+- 2: `live-shots.sh` with the geometry check → ok for 6 scenarios at 100% and 11 at 150%
+- 3: 3d526da
+- 3: b77013f
+- 3: `nix develop .#shell -c python3 shell/tests/contrast.py --all` → exit 0 (run on 3d526da; no colour changed after it)
+- 4: README.md
+- O1: `nix develop .#shell -c bash shell/tests/settings.sh` → opened 2,1,2,1,2 and the refusal of a sixth
+- O2: `nix develop .#shell -c bash shell/tests/settings.sh` → nine headings, no setting twice, the unknown key under Other
+- O3: `nix develop .#shell -c bash shell/tests/settings.sh` → found by shown label, by control and by key; no match says so
+- O4: `nix develop .#shell -c bash shell/tests/settings.sh` → switch, focus and place kept; on `151e098` the same steps switch it but lose focus and place
+- O5: `nix develop .#shell -c bash shell/tests/settings.sh` → fades once and in place; no fade and a still bar with either setting. `settings.py` holds the 120 ms under 150
 
 ## Review triage
 
@@ -143,3 +161,10 @@ Revert the merge. No stored data and no daemon code changes.
 - codex-plan r1 F5 O3: the daemon filters on other labels than the ones shown => fixed (plan/2026-12-30-255-settings-groups.md)
 - codex-plan r1 F6 the sliders have coarser steps than the rows that go, and one field ignores the lock => fixed (plan/2026-12-30-255-settings-groups.md)
 - codex-plan r1 F7 the opening time is promised but not measured => fixed (plan/2026-12-30-255-settings-groups.md)
+- codex-diff r1: 6 findings
+- codex-diff r1 F1 a saved field shows what was typed, not the value the daemon kept => fixed (b77013f)
+- codex-diff r1 F2 O3: the keys of controls are no longer found => fixed (b77013f)
+- codex-diff r1 F3 O5: an answer taken up after a reconnect fades twice => fixed (b77013f)
+- codex-diff r1 F4 O1: the check cannot tell which session is shown, and does not use the pointer => fixed (b77013f)
+- codex-diff r1 F5 O5: no check of the 150 ms, of the Library and of the answer card opening => fixed (b77013f)
+- codex-diff r1 F6 O4: the result on the old code is not recorded => fixed (b77013f)
