@@ -85,6 +85,9 @@ Revert the commit.
 
 - 1: the snippet taken out of the README, evaluated with the flake's Home Manager module → no failed assertion, the four
   settings are set, and the model was fetched with the stated checksum
+- 1, O1: the server of the snippet, with its flags and its model, started once on p620; one request to
+  `/v1/audio/transcriptions` with ten seconds of audio → Norwegian text in 3.8 s, 0.7 GB of memory
+- O2: the numbers compared with `docs/eval/2026-11-online-speech.md`, by Codex and by the manager → they agree after F5 and F6
 
 ## Review triage
 
