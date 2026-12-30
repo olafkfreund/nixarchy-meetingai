@@ -48,14 +48,14 @@ if line is None:
 d = json.loads(line[line.index("STATES ") + 7:])
 want = {"digits": "2027", "third": "3", "second": True, "sheetClosed": True, "hintFits": True,
         "words": "Not recording,Listening,Waiting,Writing,Ready,Failed", "errorMark": True, "plainMark": False,
-        "icons": "1,1", "meterMoves": True, "meterFlat": True, "barClear": True, "bubbles": True, "reviewed": True, "noteHidden": True,
+        "icons": "1,1", "meterMoves": True, "meterFlat": True, "barClear": True, "bubbles": True, "reviewed": True, "recount": True, "noteMark": True, "behind": "half a question|true|true", "digitBehind": True, "refused": True, "kept": "mine", "awayRetry": True, "noteHidden": True,
         "typed": "half", "survived": "half done", "unsent": "", "saved": "half done", "cleared": "", "rowInset": True, "boxInside": True,
         "away": "Not connected", "awayCard": False, "awayPress": False, "awayTwice": False, "awaySays": True}
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 if "F1" not in d.get("sheet", "") or "F1" not in d.get("hint", ""):
     bad.append(f"F1 is not shown: hint {d.get('hint')!r}, sheet {d.get('sheet')!r}")
 sent = re.findall(r"^questions\.update$", open(sys.argv[2]).read(), re.M)
-if len(sent) != 2:   # the typed note and the cleared one, each once
+if len(sent) != 3:   # the typed note, the cleared one and the refused one, each once
     bad.append(f"questions.update was sent {len(sent)} times: {sent}")
 bad += errors[:5]
 print("states:", d.get("boxEdge"), "|", d.get("barAt"))

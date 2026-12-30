@@ -280,7 +280,7 @@ Item {
             }
         }
 
-        ErrorText { objectName: "noteCaption"; visible: root.noteStatus !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.noteStatus; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption }
+        ErrorText { objectName: "noteCaption"; visible: root.noteStatus !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.noteStatus; color: Commons.Color.popups.text; opacity: failed ? 1 : root.theme.dim; font.pixelSize: root.theme.caption }
     }
 
     FontMetrics { id: fm; font.pixelSize: root.theme.body }

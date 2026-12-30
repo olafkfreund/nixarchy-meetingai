@@ -9,7 +9,7 @@ ShellRoot {
     property int n: 0
     property var card: null
     property var c: null
-    property var keep: null
+    property string wasAsked: ""
     Overlay { id: overlay; Component.onCompleted: overlay.open("{}") }
     TextMetrics { id: hintText }
 
@@ -39,18 +39,26 @@ ShellRoot {
     function noteButton(id) { return root.all(root.card, function(i) { return i.objectName === "noteButton" && i.questionId === id; }, [])[0] || null; }
     function question(test) { return root.c.cand.questions.filter(test)[0] || null; }
     property string empty: ""   // a question without a note
+    property string other: ""
+    property string stored: ""
     property string noted: ""   // a question with a note
 
     property var steps: [
         function() { root.card = overlay.geometryRoot(); root.c = root.having(overlay, "updateQuestion"); root.c.state = Object.assign({}, root.c.state, { recording: true }); root.c.suggestions = []; root.box().text = ""; root.ask("type 2027"); },
         function() { root.out.digits = root.box().text; root.box().text = ""; root.c.suggestions = ["First one", "Second one"]; root.ask("type 3"); },
         function() { root.out.third = root.box().text; root.box().text = ""; root.c.suggestions = ["First one", "Second one"]; root.ask("type 2"); },
-        function() { root.out.second = root.box().text === "" && root.c.now.question === "Second one"; root.ask("key F1"); },
-        function() { root.out.sheet = overlay.previewText; root.ask("key Escape"); },
+        function() { root.out.second = root.box().text === "" && root.c.now.question === "Second one"; root.box().text = "half a question"; root.ask("key F1"); },
+        function() { root.out.sheet = overlay.previewText; root.wasAsked = root.c.now.question; root.ask("key Return"); },
+        function() {   // Enter and digits stay with the sheet
+            root.out.behind = root.box().text + "|" + (root.c.now.question === root.wasAsked) + "|" + (overlay.previewText !== "");
+            root.box().text = ""; root.c.suggestions = ["First one", "Second one"];
+            root.ask("type 1");
+        },
+        function() { root.out.digitBehind = root.c.now.question === root.wasAsked && root.box().text === ""; root.ask("key Escape"); },
         function() {
             const mine = root.all(root.card, function(i) { return i.objectName === "myBubble"; }, []);
             root.out.bubbles = mine.length > 0 && mine.every(function(i) { return root.left(i) % 1 === 0; });
-            root.out.sheetClosed = overlay.previewText === "" && root.box() !== null;
+            root.out.sheetClosed = overlay.previewText === "" && root.box() !== null && root.box().focus;
             root.c.setSetting("text_scale", 150);
         },
         function() {
@@ -74,8 +82,13 @@ ShellRoot {
         function() {
             const e = root.find("nowError");
             root.out.errorMark = !!e && e.failed === true && root.find("errorMark", e) !== null;
-            const plain = root.find("sectionHint") || root.box();
-            root.out.plainMark = root.find("errorMark", plain) !== null;
+            const note = root.having(root.card, "restoreNote");   // one line, first with good news and then with bad
+            note.noteStatus = "Noted";
+            const line = root.find("noteCaption");
+            root.out.plainMark = !line || line.text !== "Noted" || root.find("errorMark", line) !== null;
+            note.noteStatus = "Error: not saved";
+            root.out.noteMark = root.find("errorMark", line) !== null && line.opacity === 1;
+            note.noteStatus = "";
             root.now({});
             const head = root.find("record").parent;
             root.out.icons = root.find("mic", head).opacity + "," + root.find("system", head).opacity;
@@ -92,7 +105,11 @@ ShellRoot {
             root.noted = String((root.question(function(q) { return !!q.note; }) || {}).id);
             const bar = root.find("itemsBar"), last = root.all(root.card, function(i) { return i.text === "Skipped"; }, [])[0];
             root.out.barClear = !!bar && !!last && root.right(last) <= root.left(bar) + 0.5; root.out.barAt = [last ? root.right(last) : -1, bar ? root.left(bar) : -1].join(" ");
-            root.out.reviewed = root.shows("of " + root.c.cand.questions.length + " reviewed");
+            root.out.reviewed = root.shows("4 of 8 reviewed");
+            const cand = root.c.cand;
+            root.c.cand = Object.assign({}, cand, { questions: cand.questions.map(function(q) { return q.id === root.empty ? Object.assign({}, q, { status: "asked" }) : q; }) });
+            root.out.recount = root.shows("5 of 8 reviewed");
+            root.c.cand = cand;
             root.out.noteHidden = root.field(root.empty) === null && root.field(root.noted) !== null;
             const b = root.noteButton(root.empty);
             if (b) b.clicked();
@@ -115,7 +132,26 @@ ShellRoot {
             root.ask("empty");
         },
         function() { root.box().forceActiveFocus(); },
-        function() { root.out.cleared = root.question(function(q) { return q.id === root.noted; }).note; overlay.showLibrary("restore"); },
+        function() {   // the daemon refuses a changed note
+            root.out.cleared = root.question(function(q) { return q.id === root.noted; }).note;
+            root.other = String((root.question(function(q) { return !!q.note && q.id !== root.empty; }) || {}).id);
+            root.stored = root.question(function(q) { return q.id === root.other; }).note;
+            const f = root.field(root.other);
+            f.forceActiveFocus(); f.text = "[refuse] mine"; f.textEdited();
+            f.editingFinished();   // by hand: the window has no keyboard focus between two wtype calls
+        },
+        function() {   // the stored note is back and the typed text is in the error; then someone else clears it during a change
+            root.out.refused = (root.field(root.other) || {}).text === root.stored && root.shows("[refuse] mine");
+            const f = root.field(root.other);
+            f.forceActiveFocus(); f.text = "mine"; f.textEdited();
+            root.c.cand = Object.assign({}, root.c.cand, { questions: root.c.cand.questions.map(function(q) { return q.id === root.other ? Object.assign({}, q, { note: "" }) : q; }) });
+        },
+        function() {
+            const f = root.field(root.other);
+            root.out.kept = f ? f.text : "hidden";
+            root.c.cand = Object.assign({}, root.c.cand, { questions: root.c.cand.questions.filter(function(q) { return q.id !== root.other; }) });
+        },
+        function() { overlay.showLibrary("restore"); },
         function() { const r = root.find("openNotes"); if (r) r.clicked(); },
         function() {
             const bar = root.find("selectedBar"), first = bar ? root.all(bar.parent, function(i) { return i.text === "Meeting"; }, [])[0] : null;
@@ -134,6 +170,13 @@ ShellRoot {
         function() {
             root.out.away = overlay.status;
             root.out.awayCard = root.find("nowPanel") !== null;
+            // team mode, with a question on its way when the daemon went: its error and Retry stay
+            const set = root.c.settings;
+            root.c.settings = Object.assign({}, set, { meeting_mode: "team_meeting" });
+            root.now({ turn: -1, question: "A question", error: "disconnected" });
+            root.out.awayRetry = overlay.team && root.find("nowPanel") !== null;
+            root.c.settings = set;
+            root.now({});
             root.out.awayPress = root.shows("Press record to start");
             root.out.awayTwice = root.shows("Error: not connected") && root.shows("daemon is not running");
             root.out.awaySays = root.shows("Error: not connected") || root.shows("daemon is not running");

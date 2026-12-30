@@ -8,6 +8,7 @@ import qs.Commons as Commons
 UiText {
     id: root
     property bool failed: root.text.indexOf("Error: ") === 0   // set it where a failure has other words, or other text may start like this
+    // A dimmed line dims its sign too, so give it full opacity while `failed`.
     property color surface: Commons.Color.popups.background
     leftPadding: root.failed ? sign.implicitWidth + sign.implicitWidth / 3 : 0
     Rec { id: rec; background: root.surface }

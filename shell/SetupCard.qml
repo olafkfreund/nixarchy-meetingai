@@ -40,7 +40,7 @@ Rectangle {
     }
 
     component Title: UiText { textFormat: Text.PlainText; color: Commons.Color.popups.text; font.pixelSize: root.theme.body; font.bold: true }
-    component Body: ErrorText { surface: Qt.tint(Commons.Color.popups.background, root.color); Layout.fillWidth: true; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption }
+    component Body: ErrorText { surface: Qt.tint(Commons.Color.popups.background, root.color); Layout.fillWidth: true; textFormat: Text.PlainText; wrapMode: Text.Wrap; color: Commons.Color.popups.text; opacity: failed ? 1 : root.theme.dim; font.pixelSize: root.theme.caption }
     Column {
         id: col
         x: root.theme.padX; y: root.theme.padY

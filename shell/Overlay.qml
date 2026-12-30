@@ -483,7 +483,7 @@ Item {
                 if (e.modifiers & Qt.ControlModifier) { e.accepted = root.ctrlKey(e.key); return; }
                 if (e.key === Qt.Key_F1) { root.previewText = root.previewText === root.keyList ? "" : root.keyList; e.accepted = true; return; }
                 // 1/2/3 pick a suggestion only when nothing is being typed
-                if (!root.library && composer.empty && e.key >= Qt.Key_1 && e.key < Qt.Key_1 + Math.min(3, backend.suggestions.length) && !(e.modifiers & ~Qt.KeypadModifier)) {
+                if (!root.library && root.previewText === "" && composer.empty && e.key >= Qt.Key_1 && e.key < Qt.Key_1 + Math.min(3, backend.suggestions.length) && !(e.modifiers & ~Qt.KeypadModifier)) {
                     root.pickSuggestion(e.key - Qt.Key_0);
                     e.accepted = true;
                 }
@@ -914,7 +914,7 @@ Item {
                         open: root.nowOpen
                         onToggled: root.nowOpen = !root.nowOpen
                         // Team mode: only for a typed question, above the items.
-                        visible: (!root.team || (backend.now.turn >= 0 && !backend.now.automatic)) && (backend.connected || !!backend.now.error)   // away: only a failed answer and its Retry
+                        visible: (!root.team || ((backend.now.turn >= 0 || !!backend.now.error) && !backend.now.automatic)) && (backend.connected || !!backend.now.error)   // away: only a failed answer and its Retry
                         anchors.bottom: sugg.top
                         anchors.bottomMargin: root.tEmpty ? Style.spacing.md + convo.avail - height : Style.spacing.md   // nothing to list: rise to the hint line
                         width: parent.width
@@ -1257,7 +1257,10 @@ Item {
 
             // Scrollable preview of a chip or a sent reference.
             Rectangle {
+                id: sheet
                 visible: root.previewText !== "" && !root.compact   // kept for the full view
+                // it takes the keys: Enter or a digit must not send what is behind it
+                onVisibleChanged: if (visible) sheet.forceActiveFocus(); else if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); })
                 anchors.fill: parent
                 anchors.margins: Style.space(40)
                 color: root.solid

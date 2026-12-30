@@ -644,8 +644,8 @@ Item {
             if (epoch !== root.formEpoch) return;
             root.testingProvider = false;
             if (!r.ok) root.testMessage = "Error: " + String(r.error || "request failed");
-            else if (r.data && r.data.message !== undefined) root.testMessage = String(r.data.message);
-            else root.testMessage = r.data && r.data.ok ? "Connected." : "Connection failed.";
+            else if (r.data && r.data.message !== undefined) root.testMessage = (r.data.ok === false ? "Error: " : "") + String(r.data.message);
+            else root.testMessage = r.data && r.data.ok ? "Connected." : "Error: Connection failed.";
         });
     }
     function saveProvider() {
@@ -901,7 +901,7 @@ Item {
                         width: parent.width
                         textFormat: Text.PlainText; wrapMode: Text.Wrap
                         text: root.asking ? "Asking across meetings…" : root.askCard ? "Error: " + root.askCard.error : ""
-                        color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption
+                        color: Commons.Color.popups.text; opacity: failed ? 1 : root.theme.dim; font.pixelSize: root.theme.caption
                     }
                     UiText {
                         objectName: "askAnswer"
@@ -1700,7 +1700,7 @@ Item {
                                         ts: root.theme.ts
                                         text: "Delete"
                                         bordered: true
-                                        onClicked: root.confirmRequested("Delete this screenshot? It is removed from the meeting and its export folder. Copies already synced elsewhere are not.", "Delete", function() { var id = srow2.modelData.id; root.client.send("screenshots.delete", { id: id }, function(r) { if (root.shotOpen === String(id)) { root.shotOpen = ""; root.shotData = ""; } if (!r.ok) root.exportStatus = String(r.error || "Delete failed."); else if (r.data && r.data.export_error) root.exportStatus = String(r.data.export_error); root.fetchShots(root.selectedId); }); }, null)
+                                        onClicked: root.confirmRequested("Delete this screenshot? It is removed from the meeting and its export folder. Copies already synced elsewhere are not.", "Delete", function() { var id = srow2.modelData.id; root.client.send("screenshots.delete", { id: id }, function(r) { if (root.shotOpen === String(id)) { root.shotOpen = ""; root.shotData = ""; } if (!r.ok) root.exportStatus = "Error: " + String(r.error || "Delete failed."); else if (r.data && r.data.export_error) root.exportStatus = "Error: " + String(r.data.export_error); root.fetchShots(root.selectedId); }); }, null)
                                     }
                                 }
                                 Image {

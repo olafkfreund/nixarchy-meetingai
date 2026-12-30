@@ -19,8 +19,20 @@ Column {
     property var opened: ({})
     property var drafts: ({})
     property string typing: ""   // the question whose note has the cursor
+    // The rows' own list, so that a row knows when it only goes away because the list is built again: that is no end of typing.
+    // An equal list keeps its rows, so comparing list objects would not tell.
+    property var list: []
+    property bool rebuilding: false
+    readonly property var current: qcol.daemon.cand
+    onCurrentChanged: { qcol.rebuilding = true; qcol.list = qcol.current ? qcol.current.questions : []; qcol.rebuilding = false; }
     readonly property string candId: qcol.daemon.cand && qcol.daemon.cand.candidate ? String(qcol.daemon.cand.candidate.id) : ""
     onCandIdChanged: { qcol.opened = ({}); qcol.drafts = ({}); qcol.typing = ""; }
+    readonly property string ids: qcol.daemon.cand ? qcol.daemon.cand.questions.map(function(q) { return q.id; }).sort().join(" ") : ""
+    onIdsChanged: {   // a question that is gone takes its unsaved text with it
+        const has = function(id) { return !!qcol.daemon.cand && qcol.daemon.cand.questions.some(function(q) { return q.id === id; }); };
+        for (const id in qcol.drafts) if (!has(id)) delete qcol.drafts[id];
+        if (!has(qcol.typing)) qcol.typing = "";
+    }
     onVisibleChanged: if (!qcol.visible) qcol.opened = ({})
     function openNote(id) { qcol.typing = id; qcol.opened = Object.assign({}, qcol.opened, { [id]: true }); }
     function saveNote(q) {   // once: the draft is gone before the client swaps the list
@@ -41,12 +53,10 @@ Column {
         IconButton { objectName: "prepareCandidate"; ts: qcol.theme.ts; text: "Prepare candidate"; bordered: true; tooltipText: "Pick a candidate, attach their CV and the job description, generate questions"; onClicked: qcol.prepareRequested() }
     }
     Repeater {
-        model: qcol.daemon.cand ? qcol.daemon.cand.questions : []
+        model: qcol.list
         Column {
             id: qrow
             required property var modelData
-            property var born: null   // the list this row was built from
-            Component.onCompleted: born = qcol.daemon.cand
             width: qcol.width
             spacing: Style.space(2)
             Item {
@@ -97,14 +107,14 @@ Column {
                 id: note
                 objectName: "evidenceNote"
                 readonly property string questionId: qrow.modelData.id
-                visible: !!qrow.modelData.note || qcol.opened[questionId] === true
+                visible: !!qrow.modelData.note || qcol.opened[questionId] === true || qcol.drafts[questionId] !== undefined
                 ts: qcol.theme.ts
                 width: parent.width
                 placeholderText: "Evidence note"
                 text: qcol.drafts[questionId] !== undefined ? qcol.drafts[questionId] : String(qrow.modelData.note || "")
                 onTextEdited: qcol.drafts[questionId] = text   // in place: nothing else has to follow every key
                 onActiveFocusChanged: if (activeFocus) qcol.typing = questionId
-                onEditingFinished: if (qrow.born === qcol.daemon.cand) qcol.saveNote(qrow.modelData)   // not when the row is only being built again
+                onEditingFinished: if (!qcol.rebuilding) qcol.saveNote(qrow.modelData)
                 // built again while typing: take the cursor back once the old rows are gone
                 function resume() { if (visible && qcol.typing === questionId && !activeFocus) { forceActiveFocus(); cursorPosition = text.length; } }
                 Component.onCompleted: if (qcol.typing === questionId) Qt.callLater(note.resume)
