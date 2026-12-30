@@ -392,7 +392,7 @@ ShellRoot {
                 qtimer.cur = null;
                 if (e.tag === "restore") {
                     var r = root.row(card, "openChat", "Fake chat");
-                    var rb = r ? root.find(r, "restore") : null;
+                    var rb = r ? (root.find(r, "rowMore").clicked(), root.find(r, "openSession")) : null;
                     root.out.restoreBtn = !!rb;
                     if (rb) rb.clicked();   // one click: the daemon log must hold session.restore
                 } else {

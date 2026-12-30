@@ -23,6 +23,8 @@ Rectangle {
     readonly property bool bank: root.iv && !root.briefing && root.kindFilter === ""   // a spoken item filter shows items, even in interviewer mode
 
     signal lastOpenToggled()
+    FadeIn { id: fade; daemon: root.daemon; target: root }
+    onVisibleChanged: { if (root.visible) fade.play(); }
     signal prepareRequested()   // the empty question bank: open the Candidate tab
     signal itemsChanged()   // an earlier item was marked done: reload last_time
     signal briefClosed()

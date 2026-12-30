@@ -507,6 +507,11 @@ them locked with "Set in Nix". Profiles and prompts stay in the app.
 
 ### In the app (Settings)
 
+The Settings tab has its settings under the headings Models, Answers and help,
+Recording, Speech to text, Your voice, Export, AI agents and Window. The search
+field finds a setting by the name you see. Prompts, Profiles and Providers have
+tabs of their own.
+
 - **Providers and models:** the provider and model for typed questions and
   for live answers, separately.
 - **Pace:** how quickly the copilot answers what the other side asks.
@@ -517,7 +522,8 @@ them locked with "Set in Nix". Profiles and prompts stay in the app.
   meeting's glossary as hotwords; off by default (see Team meetings).
 - **Keep meeting audio** and **Hours to keep meeting audio:** for Transcribe
   again; off by default (see Privacy and data).
-- **Text size** and **Reduce motion**.
+- **Text size**, and **Reduce motion**: no fading and no moving marks. The
+  desktop's own setting for this counts too.
 - **Auto-record calls:** start notes by itself when a call is detected
   (never in Interview someone mode).
 - **Let AI agents start recording:** off by default.
@@ -596,10 +602,11 @@ written again whenever its notes are regenerated:
   or **Not now**). Change it later in Settings, or fix it with
   `settings.exportFolder`. Any folder works, including an Obsidian vault:
   the links are standard Markdown.
-- In the Library's Restore tab, select a meeting to read its notes. On a wide
+- In the Library's Meetings tab, select a meeting to read its notes. On a wide
   card they appear in a column to the right of the list; on a narrow one they
-  replace the list, with **Back to sessions** (or Escape) to return. Restore
-  is still one click on the row.
+  replace the list, with **Back to sessions** (or Escape) to return. **Open**
+  in the row's "⋯" menu brings a meeting or chat back into the live view; so do
+  **Open transcript** and **Open chat** on its page.
 - **Export now** in the Library exports any meeting on demand. Screenshots
   and original documents are only kept from this version on, so older
   meetings export without them (a document's text is exported as `.md`).
@@ -2044,7 +2051,7 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
   in meetings that are not local-only. It does not cover what the app does
   itself, such as making the notes and items when an agent stops a recording
   or regenerates notes.
-- Delete a meeting from Settings, Restore. The names you gave its speakers go
+- Delete a meeting in the Library's Meetings tab, from its "⋯" menu. The names you gave its speakers go
   with it. Delete an interview's data with "Delete candidate…".
 - A database from before encryption is converted once. The old unencrypted
   file is replaced, not wiped, so its contents can stay recoverable from
@@ -2197,7 +2204,7 @@ jobs that need only Nix:
 |---|---|
 | `rust` | `cargo test --workspace` (with `CI=1`), clippy with `-D warnings`, rustfmt check, in `nix develop` |
 | `nix` | `nix flake check -L`: the Home Manager module checks, the package and plugin builds, the overlay against the real daemon (`shell-real`), and the README options match |
-| `shell` | `nix build .#checks.x86_64-linux.shell -L`: lint, smoke, states, log, keys, every `live-shots.sh` scenario at 100 % and 150 % with the geometry check, and contrast, in a headless sway |
+| `shell` | `nix build .#checks.x86_64-linux.shell -L`: lint, smoke, states, log, settings, keys, every `live-shots.sh` scenario at 100 % and 150 % with the geometry check, and contrast, in a headless sway |
 
 Run the same things locally with `nix develop -c cargo test --workspace`,
 `nix develop .#shell -c bash shell/tests/ci.sh` and `nix flake check`.

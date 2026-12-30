@@ -267,11 +267,16 @@
               ''
                 cp -r ${
                   lib.fileset.toSource {
-                    root = ./shell;
-                    fileset = ./shell;
+                    root = ./.;
+                    # The two Rust files say which settings there are (shell/tests/settings.py).
+                    fileset = lib.fileset.unions [
+                      ./shell
+                      ./src/core/models/settings.rs
+                      ./src/daemon/session.rs
+                    ];
                   }
-                } shell
-                chmod -R u+w shell
+                }/. .
+                chmod -R u+w .
                 bash shell/tests/ci.sh $out
               '';
           # The overlay against the real daemon. Apart from `shell`, so that job does not build the app (#243).

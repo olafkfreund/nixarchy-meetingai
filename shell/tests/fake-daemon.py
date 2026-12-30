@@ -223,6 +223,14 @@ DATA = {
         {"key": "gmail_drafts", "label": "Gmail drafts", "value": True},   # on, with gog not ready: the hint shows (#154)
         {"key": "research_tools", "label": "Research tools", "value": False},   # named by the Library's override (#180)
         {"key": "research_allowed", "label": "Research allowed", "value": ""},
+        # #255: a control of their own in the Settings tab, so no row
+        {"key": "voice_commands", "label": "Voice commands", "value": False},
+        {"key": "voice_command_phrase", "label": "Voice command phrase", "value": "hey meeting"},
+        {"key": "text_scale", "label": "Text scale", "value": scale},
+        {"key": "inactivity_stop_minutes", "label": "Inactivity stop minutes", "value": 10},
+        {"key": "mcp_allow_record", "label": "Mcp allow record", "value": False},
+        {"key": "speech_language", "label": "Speech language", "value": "en"},
+        {"key": "not_sorted_yet", "label": "Not sorted yet", "value": True},   # in no group: shown under Other
     ],
     "series.list": [],
     "candidates.list": [],
@@ -1348,6 +1356,9 @@ class Handler(socketserver.StreamRequestHandler):
                     cast(ev)
                 if changed:
                     cast({"event": "providers.changed"})
+                continue
+            if cmd == "session.restore" and str(req["args"].get("id")) == "gone":   # #255
+                self.send({"id": req["id"], "ok": False, "error": "This session no longer exists."})
                 continue
             if cmd == "settings.set":
                 k, val = req["args"]["key"], req["args"].get("value")

@@ -126,7 +126,10 @@ Revert the merge. No stored data and no daemon code changes.
 
 ## Deviations
 
-None yet.
+- Step 2: `flake.nix`, not in `files:`, also gives the `shell` check the two Rust files that say which settings there are;
+  without them the new lint cannot run in CI. The voice test looks its controls up by search, as they stand further down now.
+- Step 3: the test sets the desktop's switch (`Style.reduceMotion`) itself, so the `hyprctl` stand-in stays as it is.
+- Step 1: while a recording runs, "Open transcript" did nothing at all; it now asks the daemon too, and shows its refusal.
 
 ## Evidence
 

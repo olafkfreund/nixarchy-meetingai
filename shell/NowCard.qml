@@ -32,6 +32,16 @@ Rectangle {
     // The least that is of use: title, question, two lines of the answer and what stands under it (#254).
     readonly property real nowLeast: !root.open ? root.nowWant : Math.min(root.nowWant, root.headH + root.qH + root.extras + root.pad * 2 + root.answerLine * 2)
     readonly property real answerLine: Math.ceil(answerFm.height * root.theme.leading)
+    // A new answer fades in with its first words, not when it is asked: there is no text yet (#255).
+    FadeIn { id: fade; daemon: root.daemon; target: nowFlick }
+    readonly property string body: root.daemon.now.body
+    property int shownTurn: -1
+    onBodyChanged: {
+        const turn = root.body === "" ? -1 : root.daemon.now.turn;
+        if (root.body !== "" && turn !== root.shownTurn) fade.play();
+        root.shownTurn = turn;
+    }
+    onOpenChanged: { if (root.open) fade.play(); }
     FontMetrics { id: answerFm; font.family: root.theme.family; font.pixelSize: root.theme.nowBody }
 
     radius: root.theme.radius
@@ -74,9 +84,10 @@ Rectangle {
             Accessible.name: "Waiting for the answer"
             Rectangle {
                 id: sweep
+                objectName: "sweep"
                 width: parent.width * 0.3; height: parent.height; radius: height / 2
                 color: Commons.Color.accent
-                NumberAnimation on x { from: -sweep.width; to: nowWait.width; duration: 1200; loops: Animation.Infinite; running: nowWait.visible && !Style.reduceMotion }
+                NumberAnimation on x { from: -sweep.width; to: nowWait.width; duration: 1200; loops: Animation.Infinite; running: nowWait.visible && !fade.still }
             }
         }
         RowLayout {   // a failed answer: the reason and Retry, where the answer would have been
@@ -89,6 +100,7 @@ Rectangle {
         }
         Flickable {
             id: nowFlick
+            objectName: "nowFlick"
             visible: root.open
             width: parent.width
             height: Math.max(0, Math.min(answerText.height, root.height - root.headH - root.qH - root.extras - root.pad * 2))
