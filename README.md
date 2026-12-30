@@ -29,14 +29,17 @@ collects the actions, decisions and open questions as they come up:
 
 ![The compact view: a small card with the last answer](docs/images/compact.png)
 
-**After the call** you get notes you can edit, search and [export](#exporting-meetings), with the time of each item and
-how long each person spoke:
+**After the call** you get notes you can edit, search and [export](#exporting-meetings), with links to the moments they
+come from and how long each speaker talked:
 
 ![The library: past meetings on the left, the notes of one of them on the right](docs/images/notes.png)
 
 **Settings** are in groups, and you can search them:
 
 ![The Settings tab: models, answers, recording and speech to text under their own headings](docs/images/settings.png)
+
+The names Maya and Jonas in the transcript need a speech engine that tells speakers apart, such as Deepgram. With the
+default local engine, everyone on the other side of the call is one speaker.
 
 The app in these pictures is real, but the meeting and its answers are invented, so they
 show how it looks and not how good the answers of your AI provider will be. `shell/tests/showcase.sh` makes them again.
@@ -501,14 +504,19 @@ in
 
 Good to know:
 
-- Every call then goes to this Norwegian model. For other languages, remove the
-  four settings again; settings fixed in Nix cannot be changed in the app.
-- It got 16.7% of the words wrong on 20 Norwegian test calls
-  ([measured](docs/eval/2026-11-online-speech.md)). It has not been tried in
-  real calls yet.
-- It was measured with 16 threads on one fast desktop. A line then showed up 3
-  to 5 seconds after it was said, and the server used up to 1.3 GB of memory.
-  Change `-t 16` to fit your processor.
+- **Check the speech provider in Settings.** The four settings are first
+  defaults: a speech provider you chose in the app before stays, and so does the
+  place your audio goes to. Choose **OpenAI-compatible speech** there.
+- Every call then goes to this Norwegian model. For other languages, choose your
+  previous speech provider in Settings; removing the lines from Nix does not
+  change it back.
+- It got 16.7% of the words wrong on 20 test calls built from recordings of the
+  Norwegian parliament ([measured](docs/eval/2026-11-online-speech.md)). The
+  model was trained on speech from the same collection, so real calls may come
+  out worse. It has not been tried in real calls yet.
+- In one test call, with 16 threads on a fast desktop, half of the lines showed
+  up within 3 seconds (the other side) or 5 seconds (you), and the server used up
+  to 1.3 GB of memory. Change `-t 16` to fit your processor.
 
 **Deepgram** can do Norwegian too, but it sends the audio to the cloud. If you use it,
 set `deepgram.region = "eu"` to keep processing in the EU. Every request opts

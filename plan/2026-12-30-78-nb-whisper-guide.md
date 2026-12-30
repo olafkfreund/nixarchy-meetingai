@@ -75,12 +75,25 @@ Revert the commit.
 
 ## Deviations
 
-None yet.
+- The test file is ten seconds of the public clip `audio/king.mp3` from the NbAiLab/nb-whisper repository, because the
+  NPSC test set is no longer on p620.
+- The build check covers what the snippet adds (the evaluated Home Manager configuration, the server and the model). The
+  app itself is built by the CI.
+- The guide says how to check and change the speech provider in the app: the four settings are first defaults, not fixed.
 
 ## Evidence
 
-None yet.
+- 1: the snippet taken out of the README, evaluated with the flake's Home Manager module → no failed assertion, the four
+  settings are set, and the model was fetched with the stated checksum
 
 ## Review triage
 
-None yet.
+- codex-diff r1: 8 findings (the diff of #78 and #240, and the text of the news post)
+- codex-diff r1 F1 [blocker] the post says a local model keeps text local, but a fallback can be a cloud provider => fixed (post)
+- codex-diff r1 F2 [blocker] an earlier choice in the app wins over the snippet, and removing the snippet does not switch back => fixed (README.md)
+- codex-diff r1 F3 the post promises that unsaved lines are always recovered => fixed (post)
+- codex-diff r1 F4 the post does not say which recordings are split => fixed (post)
+- codex-diff r1 F5 3 to 5 seconds are medians of one test call => fixed (README.md)
+- codex-diff r1 F6 the test calls come from a collection the model was trained on => fixed (README.md)
+- codex-diff r1 F7 talk time and names need an engine that tells speakers apart; not every item has a time => fixed (README.md, post)
+- codex-diff r1 F8 no record that the pictures render on GitHub => fixed (plan/2026-12-27-240-showcase.md)
