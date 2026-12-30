@@ -289,7 +289,7 @@ for key in ("aboutKept", "briefUpdated", "duplicateRefused", "otherReplaced", "r
 want("recapStored", "default recap prompt")
 want("noResultsEarly", False)
 want("emptyBefore", "Select a meeting to read its notes")
-want("chatEmpty", "Chats have no notes. Use Restore to open this one.")
+want("chatEmpty", "Chats have no notes.")
 want("backSearch", "Fake")
 for key in ("writeLabel", "excludeLabel", "gmailHint", "libFiledShown", "otherLeftAlone", "selectedRefreshed", "panelFiledShown"):
     want(key, True)   # #133: the switch's label, Filed in the Library and the items panel, live refresh
@@ -322,7 +322,7 @@ if bad:
     sys.exit(1)
 print("library: selection, notes column and narrow swap, Escape, late reply, row menu, metadata, headings and no-results ok")
 PY
-grep -q "session.restore" "$work/library.log" || { echo "FAIL (library): Restore did not send session.restore" >&2; exit 1; }
+grep -q "session.restore" "$work/library.log" || { echo "FAIL (library): Open did not send session.restore" >&2; exit 1; }
 
 # Series suggestion (#124): make, earlier count, Not now and reopen, Leave, the backfill payloads, join, and a late reply.
 ln -sf "$here/tests/harness-series.qml" "$work/cfg/shell.qml"

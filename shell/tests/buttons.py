@@ -9,7 +9,7 @@ import glob, os, re, sys
 # file: objectName or label of the buttons that stay plain, and why
 ALLOWED = {
     "Header.qml": {"speechAway", "audioKept"},  # signs beside the recording time
-    "Library.qml": {"restore", "rowMore",  # on every meeting row; #255 removes "Restore" there
+    "Library.qml": {"rowMore",  # on every meeting row
                     "minorToggle"},  # opens a list
     "Composer.qml": {"\\u00d7"},  # the x on a chip
     "Transcript.qml": {"\\u22ef"},  # the three dots at the end of a line

@@ -223,6 +223,15 @@ DATA = {
         {"key": "gmail_drafts", "label": "Gmail drafts", "value": True},   # on, with gog not ready: the hint shows (#154)
         {"key": "research_tools", "label": "Research tools", "value": False},   # named by the Library's override (#180)
         {"key": "research_allowed", "label": "Research allowed", "value": ""},
+        # #255: a control of their own in the Settings tab, so no row
+        {"key": "voice_commands", "label": "Voice commands", "value": False},
+        {"key": "voice_command_phrase", "label": "Voice command phrase", "value": "hey meeting"},
+        {"key": "text_scale", "label": "Text scale", "value": scale},
+        {"key": "inactivity_stop_minutes", "label": "Inactivity stop minutes", "value": 10},
+        {"key": "mcp_allow_record", "label": "Mcp allow record", "value": False},
+        {"key": "capture_delay_seconds", "label": "Capture delay seconds", "value": 5},
+        {"key": "speech_language", "label": "Speech language", "value": "en"},
+        {"key": "not_sorted_yet", "label": "Not sorted yet", "value": True},   # in no group: shown under Other
     ],
     "series.list": [],
     "candidates.list": [],
@@ -1349,6 +1358,9 @@ class Handler(socketserver.StreamRequestHandler):
                 if changed:
                     cast({"event": "providers.changed"})
                 continue
+            if cmd == "session.restore" and str(req["args"].get("id")) == "gone":   # #255
+                self.send({"id": req["id"], "ok": False, "error": "This session no longer exists."})
+                continue
             if cmd == "settings.set":
                 k, val = req["args"]["key"], req["args"].get("value")
                 if k == "voice_commands" and val is True:
@@ -1361,6 +1373,9 @@ class Handler(socketserver.StreamRequestHandler):
                 if k == "audio_keep_hours" and not (isinstance(val, (int, float)) and 1 <= val <= 168):   # #216
                     self.send({"id": req["id"], "ok": False, "error": "Keep audio for 1 to 168 hours."})
                     continue
+                if k == "capture_delay_seconds":   # the real daemon's order: its event with the value it keeps, then the reply
+                    settings[k] = req["args"]["value"] = min(val, 60)
+                    self.send({"event": "settings", "settings": settings})
                 if k in ("chat_provider", "live_provider", "speech_provider") and isinstance(val, str) and val.startswith("custom-"):
                     want_kind = "speech" if k == "speech_provider" else "chat"
                     if not any(c["id"] == val and c["kind"] == want_kind for c in CUSTOM_PROVIDERS):
@@ -1528,7 +1543,7 @@ class Handler(socketserver.StreamRequestHandler):
                     self.send({"event": "state", **state})
             elif cmd == "session.restore":
                 self.send({"event": "session.reset"})
-                self.send({"event": "history", "rows": [{"who": "question", "text": "old q"}, {"who": "answer", "text": "old a"}]})
+                self.send({"event": "history", "rows": [{"who": "question", "text": "old q of " + str(req["args"].get("id"))}, {"who": "answer", "text": "old a"}]})
             if cmd == "chat.send":
                 threading.Thread(target=self.reask_tail if reask else self.typed, args=(req["args"].get("text", ""),) if reask else (req["args"].get("text", ""), req["args"].get("line")), daemon=True).start()
             if cmd == "state.get" and not bar:   # --bar plays no transcript or answer: the harness drives the events
