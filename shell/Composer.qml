@@ -41,6 +41,7 @@ Item {
     signal seriesPicked(string id)         // "" = no series
     signal seriesCreated(string name)
     signal pickerShown(string name, bool shown)   // a file picker opened or closed (#162)
+    property int picks: 0   // how many suggestions there are to pick from
     signal pick(int n)   // 1..3 typed into an empty composer: choose that suggestion
     // The "/" picker (#129): recipes, and Catch me up while recording.
     property var recipes: []         // recipes.list rows
@@ -79,7 +80,7 @@ Item {
                 return;
             }
         }
-        if (root.empty && e.key >= Qt.Key_1 && e.key <= Qt.Key_3 && !(e.modifiers & ~Qt.KeypadModifier)) {
+        if (root.empty && e.key >= Qt.Key_1 && e.key < Qt.Key_1 + Math.min(3, root.picks) && !(e.modifiers & ~Qt.KeypadModifier)) {
             root.pick(e.key - Qt.Key_0);
             e.accepted = true;
             return;
@@ -194,7 +195,7 @@ Item {
             Item { Layout.fillWidth: !newName.visible }
         }
 
-        UiText { visible: root.team && root.seriesError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + root.seriesError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
+        ErrorText { visible: root.team && root.seriesError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + root.seriesError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
 
         Column {   // the "/" picker, above the field
             objectName: "recipePicker"
@@ -260,7 +261,7 @@ Item {
                     objectName: "composerInput"
                     Accessible.name: "Ask about the meeting"
                     wrapMode: TextEdit.Wrap
-                    placeholderText: "Ask about the meeting"
+                    placeholderText: "Ask about the meeting \u00b7 F1 shows the keys"
                     color: Commons.Color.popups.text
                     font.family: Style.font.family
                     placeholderTextColor: Qt.alpha(Commons.Color.popups.text, 0.5)
@@ -279,7 +280,7 @@ Item {
             }
         }
 
-        UiText { objectName: "noteCaption"; visible: root.noteStatus !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.noteStatus; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption }
+        ErrorText { objectName: "noteCaption"; visible: root.noteStatus !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: root.noteStatus; color: Commons.Color.popups.text; opacity: failed ? 1 : root.theme.dim; font.pixelSize: root.theme.caption }
     }
 
     FontMetrics { id: fm; font.pixelSize: root.theme.body }

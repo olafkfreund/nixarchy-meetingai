@@ -43,7 +43,7 @@ Item {
     SequentialAnimation on pulse {
         loops: Animation.Infinite
         running: root.pulsing
-        NumberAnimation { to: 0.6; duration: 900; easing.type: Easing.InOutSine }
+        NumberAnimation { to: 0.75; duration: 900; easing.type: Easing.InOutSine }
         NumberAnimation { to: 1; duration: 900; easing.type: Easing.InOutSine }
     }
     function openPicker() { picker.open(); }
@@ -87,7 +87,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             width: Math.round(Style.space(11) * root.theme.ts); height: width; radius: width / 2
             color: rec.red
-            opacity: root.pulsing ? root.pulse : 1
+            scale: root.pulsing ? root.pulse : 1   // the colour stays at full strength, so it always reads
         }
         UiText {
             anchors.verticalCenter: parent.verticalCenter
@@ -101,11 +101,13 @@ Item {
         }
         // The connection to the speech service dropped; the recording goes on (#251).
         IconButton { objectName: "speechAway"; ts: root.theme.ts; visible: root.live && root.daemon.speechAway; text: "No transcript"; tooltipText: "Speech recognition is away, recording goes on" }
-        // Brightness follows the live level; a struck-out glyph means muted.
-        IconButton { objectName: "mic"; ts: root.theme.ts; visible: root.live; iconText: root.daemon.state.mic !== false ? root.iMic : root.iMicOff; opacity: root.daemon.state.mic !== false ? 0.4 + 0.6 * root.daemon.micLevel : 0.5; tooltipText: root.daemon.state.mic !== false ? "Mute microphone" : "Unmute microphone"; onClicked: root.daemon.send("record.toggle_mic", {}) }
+        // The meter beside each icon shows its live level; a struck-out glyph means muted.
+        IconButton { objectName: "mic"; ts: root.theme.ts; visible: root.live; iconText: root.daemon.state.mic !== false ? root.iMic : root.iMicOff; tooltipText: root.daemon.state.mic !== false ? "Mute microphone" : "Unmute microphone"; onClicked: root.daemon.send("record.toggle_mic", {}) }
+        LevelMeter { daemon: root.daemon; theme: root.theme; side: "mic"; labelled: false; bars: 6; visible: root.live; width: Math.round(Style.space(20) * root.theme.ts); height: Math.round(Style.space(14) * root.theme.ts); anchors.verticalCenter: parent.verticalCenter }
         // This recording's audio is kept, encrypted, to transcribe again (#131).
         IconButton { objectName: "audioKept"; ts: root.theme.ts; visible: root.live && root.daemon.state.audio_kept === true; text: "Audio kept"; tooltipText: "This meeting's audio is kept, encrypted, for " + Number(root.daemon.settings.audio_keep_hours || 24) + " hours so it can be transcribed again"; onClicked: root.settingsClicked() }
-        IconButton { objectName: "system"; ts: root.theme.ts; visible: root.live; iconText: root.daemon.state.system !== false ? root.iVolume : root.iVolumeOff; opacity: root.daemon.state.system !== false ? 0.4 + 0.6 * root.daemon.systemLevel : 0.5; tooltipText: root.daemon.state.system !== false ? "Mute system audio" : "Unmute system audio"; onClicked: root.daemon.send("record.toggle_system", {}) }
+        IconButton { objectName: "system"; ts: root.theme.ts; visible: root.live; iconText: root.daemon.state.system !== false ? root.iVolume : root.iVolumeOff; tooltipText: root.daemon.state.system !== false ? "Mute system audio" : "Unmute system audio"; onClicked: root.daemon.send("record.toggle_system", {}) }
+        LevelMeter { daemon: root.daemon; theme: root.theme; side: "system"; labelled: false; bars: 6; visible: root.live; width: Math.round(Style.space(20) * root.theme.ts); height: Math.round(Style.space(14) * root.theme.ts); anchors.verticalCenter: parent.verticalCenter }
     }
     RowLayout {   // profile name (gives way first), mode picker, settings
         id: hdrRight

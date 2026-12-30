@@ -252,7 +252,7 @@ Item {
         }
         root.client.send("meetings.export", { meeting: id }, function(r) {
             if (r.ok && r.data && r.data.path) root.exportStatus = "Exported to " + String(r.data.path);
-            else root.exportStatus = String(r.error || "Export failed.");
+            else root.exportStatus = "Error: " + String(r.error || "Export failed.");
         });
     }
     function setExportFolder(path) {
@@ -444,7 +444,7 @@ Item {
             } else if (root.selectedId !== String(s.id)) return;   // another meeting is shown now
             else if (e.indexOf("needs_confirmation:") === 0) root.deleteSession(s, true);
             else {
-                root.exportStatus = e.indexOf("not_discardable:") === 0 ? "This meeting is kept." : root.client.plainError(e || "Discard failed.");
+                root.exportStatus = e.indexOf("not_discardable:") === 0 ? "This meeting is kept." : "Error: " + root.client.plainError(e || "Discard failed.");
                 root.fetchNotes(s.id);
             }
         });
@@ -484,8 +484,8 @@ Item {
             id: id,
             baseMessage: "Delete \"" + s.title + "\"? The transcript, notes and items of this meeting are removed.",
             confirmRequested: root.confirmRequested,
-            onPreviewError: function(err) { root.exportStatus = err; },
-            onError: function(err) { root.exportStatus = err; },
+            onPreviewError: function(err) { root.exportStatus = "Error: " + err; },
+            onError: function(err) { root.exportStatus = "Error: " + err; },
             onSuccess: deleted
         });
     }
@@ -644,8 +644,8 @@ Item {
             if (epoch !== root.formEpoch) return;
             root.testingProvider = false;
             if (!r.ok) root.testMessage = "Error: " + String(r.error || "request failed");
-            else if (r.data && r.data.message !== undefined) root.testMessage = String(r.data.message);
-            else root.testMessage = r.data && r.data.ok ? "Connected." : "Connection failed.";
+            else if (r.data && r.data.message !== undefined) root.testMessage = (r.data.ok === false ? "Error: " : "") + String(r.data.message);
+            else root.testMessage = r.data && r.data.ok ? "Connected." : "Error: Connection failed.";
         });
     }
     function saveProvider() {
@@ -845,7 +845,7 @@ Item {
             opacity: root.theme.dim
             font.pixelSize: root.theme.caption
         }
-        UiText {   // a failed request from the shown tab
+        ErrorText {   // a failed request from the shown tab
             visible: root.error !== ""
             width: parent.width
             textFormat: Text.PlainText
@@ -856,7 +856,7 @@ Item {
         }
 
         // Restore: chats and meetings with their notes.
-        UiText {   // outside the columns: Export now is on a row, so this must show whichever is on screen
+        ErrorText {   // outside the columns: Export now is on a row, so this must show whichever is on screen
             id: exportStatusText
             objectName: "exportStatus"
             visible: root.tab === "restore" && root.exportStatus !== ""
@@ -895,13 +895,13 @@ Item {
                         }
                         IconButton { objectName: "askClose"; ts: root.theme.ts; iconText: String.fromCodePoint(0xf0156); tooltipText: "Close the answer"; onClicked: root.closeAsk() }
                     }
-                    UiText {
+                    ErrorText {
                         objectName: "askStatus"
                         visible: root.asking || (root.askCard !== null && root.askCard.error !== "")
                         width: parent.width
                         textFormat: Text.PlainText; wrapMode: Text.Wrap
                         text: root.asking ? "Asking across meetings…" : root.askCard ? "Error: " + root.askCard.error : ""
-                        color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption
+                        color: Commons.Color.popups.text; opacity: failed ? 1 : root.theme.dim; font.pixelSize: root.theme.caption
                     }
                     UiText {
                         objectName: "askAnswer"
@@ -945,6 +945,7 @@ Item {
                             color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption
                         }
                         IconButton {
+                            bordered: true
                             id: askCopy
                             objectName: "askCopy"
                             property bool copied: false
@@ -1011,7 +1012,8 @@ Item {
                         TextMetrics { id: kindMetrics; font.family: Style.font.family; font.pixelSize: root.theme.caption; text: "Meeting" }
                         Column {
                             id: rowColumn
-                            width: parent.width
+                            x: Style.spacing.md   // clear of the selected bar
+                            width: parent.width - x
                             spacing: Style.spacing.xs
                             RowLayout {
                                 id: rowFirst
@@ -1077,8 +1079,8 @@ Item {
                                 height: visible ? root.theme.ctl : 0
                                 spacing: root.theme.gap
                                 layoutDirection: Qt.RightToLeft
-                                IconButton { objectName: "deleteSession"; ts: root.theme.ts; text: "Delete"; onClicked: root.deleteSession(rrow.modelData) }
-                                IconButton { objectName: "exportNow"; ts: root.theme.ts; text: "Export now"; visible: rrow.modelData.kind === "meeting"; onClicked: root.exportMeeting(rrow.modelData.id) }
+                                IconButton { bordered: true; objectName: "deleteSession"; ts: root.theme.ts; text: "Delete"; onClicked: root.deleteSession(rrow.modelData) }
+                                IconButton { bordered: true; objectName: "exportNow"; ts: root.theme.ts; text: "Export now"; visible: rrow.modelData.kind === "meeting"; onClicked: root.exportMeeting(rrow.modelData.id) }
                             }
                         }
                         MouseArea {
@@ -1155,6 +1157,7 @@ Item {
                 Accessible.role: Accessible.Pane
                 Accessible.name: "Meeting notes"
                 IconButton {
+                    bordered: true
                     id: notesBack
                     objectName: "notesBack"
                     visible: !root.wideNotes && root.narrowNotes
@@ -1212,6 +1215,7 @@ Item {
                                 font.pixelSize: root.theme.caption
                             }
                             IconButton {
+                                bordered: true
                                 id: copyNotes
                                 objectName: "copyNotes"
                                 property bool copied: false
@@ -1234,7 +1238,7 @@ Item {
                                 color: Commons.Color.popups.text
                                 font.pixelSize: root.theme.caption
                             }
-                            IconButton { objectName: "notesDiscard"; ts: root.theme.ts; text: "Discard"; onClicked: root.discardSession() }
+                            IconButton { bordered: true; objectName: "notesDiscard"; ts: root.theme.ts; text: "Discard"; onClicked: root.discardSession() }
                         }
                         ColumnLayout {
                             objectName: "seriesSuggest"
@@ -1253,12 +1257,13 @@ Item {
                                 Layout.fillWidth: true
                                 spacing: Style.spacing.sm
                                 IconButton {
+                                    bordered: true
                                     objectName: "seriesMake"
                                     ts: root.theme.ts
                                     text: root.seriesOffer ? (root.seriesOffer.existing ? "Join \u201c" + root.seriesOffer.existing.name + "\u201d" : "Make series \u201c" + root.seriesOffer.name + "\u201d") : ""
                                     onClicked: root.acceptSeries()
                                 }
-                                IconButton { objectName: "seriesNotNow"; ts: root.theme.ts; text: "Not now"; onClicked: root.seriesHidden = true }
+                                IconButton { bordered: true; objectName: "seriesNotNow"; ts: root.theme.ts; text: "Not now"; onClicked: root.seriesHidden = true }
                             }
                             RowLayout {
                                 visible: !!root.seriesOffer && root.seriesOffer.earlier > 0
@@ -1292,7 +1297,7 @@ Item {
                                 color: Commons.Color.popups.text
                                 font.pixelSize: root.theme.caption
                             }
-                            IconButton { objectName: "seriesLeave"; ts: root.theme.ts; text: "Leave"; onClicked: root.leaveSeries() }
+                            IconButton { bordered: true; objectName: "seriesLeave"; ts: root.theme.ts; text: "Leave"; onClicked: root.leaveSeries() }
                         }
                         UiText {
                             objectName: "seriesError"
@@ -1340,8 +1345,8 @@ Item {
                                         onActiveFocusChanged: { if (!activeFocus) typedRow.editing = false; }
                                         Keys.onEscapePressed: function(e) { typedRow.editing = false; e.accepted = true; }
                                     }
-                                    IconButton { objectName: "typedEditButton" + typedRow.index; visible: !typedRow.editing; ts: root.theme.ts; text: "Edit"; Accessible.name: "Edit note"; onClicked: typedRow.editing = true }
-                                    IconButton { objectName: "typedDelete" + typedRow.index; visible: !typedRow.editing; ts: root.theme.ts; text: "Delete"; Accessible.name: "Delete note"; onClicked: root.typedSend("notes.typed.delete", { id: typedRow.modelData.id }) }
+                                    IconButton { bordered: true; objectName: "typedEditButton" + typedRow.index; visible: !typedRow.editing; ts: root.theme.ts; text: "Edit"; Accessible.name: "Edit note"; onClicked: typedRow.editing = true }
+                                    IconButton { bordered: true; objectName: "typedDelete" + typedRow.index; visible: !typedRow.editing; ts: root.theme.ts; text: "Delete"; Accessible.name: "Delete note"; onClicked: root.typedSend("notes.typed.delete", { id: typedRow.modelData.id }) }
                                 }
                             }
                             Input {   // the daemon checks the length (in characters, not UTF-16 units)
@@ -1593,6 +1598,7 @@ Item {
                                     width: parent.width - x - Style.spacing.xs
                                     UiText { width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: [irow.modelData.text, irow.modelData.owner, irow.modelData.due].filter(function(x) { return x; }).join(" \u00b7 "); color: Commons.Color.popups.text; font.pixelSize: root.theme.body }
                                     IconButton {   // where an agent filed the item (#133), on its own line so the text keeps its width
+                                        bordered: true
                                         objectName: "filed" + irow.index
                                         visible: !!irow.modelData.filed
                                         ts: root.theme.ts; text: "Filed \u2197"; tooltipText: String(irow.modelData.filed || "")
@@ -1694,7 +1700,7 @@ Item {
                                         ts: root.theme.ts
                                         text: "Delete"
                                         bordered: true
-                                        onClicked: root.confirmRequested("Delete this screenshot? It is removed from the meeting and its export folder. Copies already synced elsewhere are not.", "Delete", function() { var id = srow2.modelData.id; root.client.send("screenshots.delete", { id: id }, function(r) { if (root.shotOpen === String(id)) { root.shotOpen = ""; root.shotData = ""; } if (!r.ok) root.exportStatus = String(r.error || "Delete failed."); else if (r.data && r.data.export_error) root.exportStatus = String(r.data.export_error); root.fetchShots(root.selectedId); }); }, null)
+                                        onClicked: root.confirmRequested("Delete this screenshot? It is removed from the meeting and its export folder. Copies already synced elsewhere are not.", "Delete", function() { var id = srow2.modelData.id; root.client.send("screenshots.delete", { id: id }, function(r) { if (root.shotOpen === String(id)) { root.shotOpen = ""; root.shotData = ""; } if (!r.ok) root.exportStatus = "Error: " + String(r.error || "Delete failed."); else if (r.data && r.data.export_error) root.exportStatus = "Error: " + String(r.data.export_error); root.fetchShots(root.selectedId); }); }, null)
                                     }
                                 }
                                 Image {
@@ -1736,6 +1742,7 @@ Item {
                             Repeater {
                                 model: root.recipesOpen ? root.recipes : []
                                 IconButton {
+                                    bordered: true
                                     required property var modelData
                                     required property int index
                                     objectName: "meetingRecipe" + index
@@ -1777,7 +1784,7 @@ Item {
             width: parent.width; height: parent.height - y
             spacing: Style.spacing.md
             Column {   // list + New
-                width: Math.max(Style.space(150) * root.theme.ts, parent.width * 0.38); height: parent.height
+                width: Math.round(Math.max(Style.space(150) * root.theme.ts, parent.width * 0.38)); height: parent.height   // whole pixels: else the boxes beside it lose their right border
                 spacing: Style.spacing.xs
                 ListView {
                     width: parent.width; height: Math.min(contentHeight, parent.height - newBtn.height - parent.spacing)   // New sits right under the list
@@ -1796,7 +1803,7 @@ Item {
                         onClicked: { root.selName = modelData.name; root.client.send("profiles.select", { name: modelData.name }, root.reload); }
                     }
                 }
-                IconButton { id: newBtn; ts: root.theme.ts; text: "New"; onClicked: root.newProfile() }
+                IconButton { bordered: true; id: newBtn; ts: root.theme.ts; text: "New"; onClicked: root.newProfile() }
             }
             ScrollView {
                 id: editor
@@ -1811,9 +1818,9 @@ Item {
                         width: parent.width
                         spacing: root.theme.gap
                         Input { id: nameField; objectName: "profileName"; onTextChanged: root.pinProfile(text !== root.loadedProfile.name); accessibleName: "Profile name"; ts: root.theme.ts; Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter }
-                        IconButton { ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Rename"; objectName: "profileRename"; enabled: root.cur !== null && nameField.text.trim() !== "" && nameField.text !== root.cur.name; opacity: enabled ? 1 : 0.5
+                        IconButton { bordered: true; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Rename"; objectName: "profileRename"; enabled: root.cur !== null && nameField.text.trim() !== "" && nameField.text !== root.cur.name; opacity: enabled ? 1 : 0.5
                             onClicked: root.renameProfile(root.cur.name, nameField.text.trim()) }
-                        IconButton { objectName: "deleteProfile"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Delete"; onClicked: { var p = root.cur; root.confirmRequested("Delete the profile \"" + p.name + "\"? Its about-me, meeting brief and " + (p.documents || []).length + " attached document(s) are removed.", "Delete", function() { root.client.send("profiles.delete", { name: p.name }, root.reload); root.selName = ""; }, null); } }
+                        IconButton { bordered: true; objectName: "deleteProfile"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Delete"; onClicked: { var p = root.cur; root.confirmRequested("Delete the profile \"" + p.name + "\"? Its about-me, meeting brief and " + (p.documents || []).length + " attached document(s) are removed.", "Delete", function() { root.client.send("profiles.delete", { name: p.name }, root.reload); root.selName = ""; }, null); } }
                     }
                     UiText { textFormat: Text.PlainText; text: "About me"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body }
                     Hint { text: "Your role and experience; used in every answer." }
@@ -1821,7 +1828,7 @@ Item {
                     UiText { textFormat: Text.PlainText; text: "Meeting brief"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body }
                     Hint { text: "What this meeting is about (role, company, agenda)." }
                     Field { id: briefText; objectName: "briefText"; onTextChanged: root.pinProfile(text !== root.loadedProfile.brief); Accessible.name: "Meeting brief"; width: parent.width; height: Math.round(Style.space(64) * root.theme.ts) }
-                    IconButton { ts: root.theme.ts; text: "Save"; objectName: "profileSave"; onClicked: root.saveProfile() }
+                    IconButton { bordered: true; ts: root.theme.ts; text: "Save"; objectName: "profileSave"; onClicked: root.saveProfile() }
                     UiText { textFormat: Text.PlainText; text: "Documents"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body; topPadding: Style.spacing.xs }
                     Hint { text: "CV, job description, runbooks (PDF, text, markdown). Newest first in the prompt." }
                     Repeater {
@@ -1841,10 +1848,10 @@ Item {
                                 color: Commons.Color.popups.text
                                 font.pixelSize: root.theme.body
                             }
-                            IconButton { ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Remove"; onClicked: root.client.send("profiles.detach", { name: root.cur.name, id: drow.modelData.id }, root.reload) }
+                            IconButton { bordered: true; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Remove"; onClicked: root.client.send("profiles.detach", { name: root.cur.name, id: drow.modelData.id }, root.reload) }
                         }
                     }
-                    IconButton { ts: root.theme.ts; text: "Attach"; onClicked: attachDialog.open() }
+                    IconButton { bordered: true; ts: root.theme.ts; text: "Attach"; onClicked: attachDialog.open() }
                     UiText { textFormat: Text.PlainText; text: "Project folder"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body; topPadding: Style.spacing.xs }
                     Hint { text: "Docs and code that answers, notes and recipes look things up in. Secrets and ignored files are skipped; matching text goes to your AI provider." }
                     RowLayout {
@@ -1861,8 +1868,8 @@ Item {
                             color: Commons.Color.popups.text
                             font.pixelSize: root.theme.body
                         }
-                        IconButton { objectName: "chooseProjectFolder"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Choose…"; onClicked: projectFolderDialog.open() }
-                        IconButton { objectName: "clearProjectFolder"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; visible: !!(root.cur && root.cur.project_folder); text: "Clear"; onClicked: root.setProjectFolder("") }
+                        IconButton { bordered: true; objectName: "chooseProjectFolder"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; text: "Choose…"; onClicked: projectFolderDialog.open() }
+                        IconButton { bordered: true; objectName: "clearProjectFolder"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; visible: !!(root.cur && root.cur.project_folder); text: "Clear"; onClicked: root.setProjectFolder("") }
                     }
                     UiText { textFormat: Text.PlainText; text: "Watch rules"; color: Commons.Color.popups.text; font.bold: true; font.pixelSize: root.theme.body; topPadding: Style.spacing.xs }
                     Hint { text: "Alert locally when a transcript line matches words or a regex (no AI call)." }
@@ -1896,6 +1903,7 @@ Item {
                                         onTextChanged: if (text !== String(wrule.modelData.words || "")) root.updateWatchRule(wrule.index, "words", text)
                                     }
                                     IconButton {
+                                        bordered: true
                                         objectName: "watchRemove" + wrule.index
                                         ts: root.theme.ts
                                         text: "Remove"
@@ -1954,6 +1962,7 @@ Item {
                     Row {
                         spacing: Style.spacing.xs
                         IconButton {
+                            bordered: true
                             objectName: "watchAdd"
                             ts: root.theme.ts
                             enabled: root.watchReady
@@ -1965,6 +1974,7 @@ Item {
                             }
                         }
                         IconButton {
+                            bordered: true
                             objectName: "watchSave"
                             ts: root.theme.ts
                             enabled: root.watchReady
@@ -2053,12 +2063,12 @@ Item {
                     Flow {
                         width: parent.width
                         spacing: Style.spacing.xs
-                        IconButton { objectName: "recipeSave"; ts: root.theme.ts; text: "Save"; onClicked: root.recipeSend("recipes.save", root.recipeSel >= 0 ? { id: root.recipeSel, name: recipeName.text, prompt: recipePrompt.text } : { name: recipeName.text, prompt: recipePrompt.text }, function(d) { if (d && d.id !== undefined) root.recipeSel = d.id; }) }
-                        IconButton { objectName: "recipeShowPrompt"; ts: root.theme.ts; text: "Show prompt"; visible: root.recipeSel >= 0; onClicked: root.showPromptRequested("recipe", root.recipeSel) }
-                        IconButton { objectName: "recipeDelete"; ts: root.theme.ts; text: "Delete"; visible: root.recipeSel >= 0; onClicked: { var id = root.recipeSel; var r = root.recipes.find(function(x) { return x.id === id; }); root.confirmRequested("Delete the recipe \"" + (r ? r.name : recipeName.text) + "\"?", "Delete", function() { root.recipeSend("recipes.delete", { id: id }, function() { root.editRecipe(null); }); }, null); } }
-                        IconButton { objectName: "recipesReset"; ts: root.theme.ts; text: "Restore defaults"; tooltipText: "Put back the shipped recipes; your own stay, your changes to the shipped ones do not"; onClicked: root.confirmRequested("Put back the shipped recipes? Your changes to them are replaced; your own recipes stay. Text in the editor that is not saved is removed.", "Restore", function() { root.recipeSend("recipes.reset", {}, function() { root.editRecipe(null); }); }, null) }   // the editor may hold text the reset replaced
+                        IconButton { bordered: true; objectName: "recipeSave"; ts: root.theme.ts; text: "Save"; onClicked: root.recipeSend("recipes.save", root.recipeSel >= 0 ? { id: root.recipeSel, name: recipeName.text, prompt: recipePrompt.text } : { name: recipeName.text, prompt: recipePrompt.text }, function(d) { if (d && d.id !== undefined) root.recipeSel = d.id; }) }
+                        IconButton { bordered: true; objectName: "recipeShowPrompt"; ts: root.theme.ts; text: "Show prompt"; visible: root.recipeSel >= 0; onClicked: root.showPromptRequested("recipe", root.recipeSel) }
+                        IconButton { bordered: true; objectName: "recipeDelete"; ts: root.theme.ts; text: "Delete"; visible: root.recipeSel >= 0; onClicked: { var id = root.recipeSel; var r = root.recipes.find(function(x) { return x.id === id; }); root.confirmRequested("Delete the recipe \"" + (r ? r.name : recipeName.text) + "\"?", "Delete", function() { root.recipeSend("recipes.delete", { id: id }, function() { root.editRecipe(null); }); }, null); } }
+                        IconButton { bordered: true; objectName: "recipesReset"; ts: root.theme.ts; text: "Restore defaults"; tooltipText: "Put back the shipped recipes; your own stay, your changes to the shipped ones do not"; onClicked: root.confirmRequested("Put back the shipped recipes? Your changes to them are replaced; your own recipes stay. Text in the editor that is not saved is removed.", "Restore", function() { root.recipeSend("recipes.reset", {}, function() { root.editRecipe(null); }); }, null) }   // the editor may hold text the reset replaced
                     }
-                    UiText { objectName: "recipeError"; visible: root.recipeError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + root.recipeError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
+                    ErrorText { objectName: "recipeError"; visible: root.recipeError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + root.recipeError; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
                 }
             }
             Flow {   // which prompt; a second row, so each row has one active button
@@ -2095,9 +2105,9 @@ Item {
                 visible: !root.recipesView
                 width: parent.width
                 spacing: Style.spacing.xs
-                IconButton { ts: root.theme.ts; text: "Save"; objectName: "promptSave"; enabled: root.promptLoaded !== null; opacity: enabled ? 1 : 0.5; onClicked: root.savePrompt() }
-                IconButton { objectName: "promptShowPreview"; ts: root.theme.ts; text: "Show prompt"; visible: (root.promptKind === "live_answer" || root.promptKind === "recap") && root.promptMode === String(root.client.settings.meeting_mode || "general"); tooltipText: "The full prompt as the current meeting mode sends it"; onClicked: root.showPromptRequested(root.promptKind === "recap" ? "recap" : "live", null) }
-                IconButton { ts: root.theme.ts; text: "Reset to default"; objectName: "promptReset"; onClicked: root.resetPrompt() }
+                IconButton { bordered: true; ts: root.theme.ts; text: "Save"; objectName: "promptSave"; enabled: root.promptLoaded !== null; opacity: enabled ? 1 : 0.5; onClicked: root.savePrompt() }
+                IconButton { bordered: true; objectName: "promptShowPreview"; ts: root.theme.ts; text: "Show prompt"; visible: (root.promptKind === "live_answer" || root.promptKind === "recap") && root.promptMode === String(root.client.settings.meeting_mode || "general"); tooltipText: "The full prompt as the current meeting mode sends it"; onClicked: root.showPromptRequested(root.promptKind === "recap" ? "recap" : "live", null) }
+                IconButton { bordered: true; ts: root.theme.ts; text: "Reset to default"; objectName: "promptReset"; onClicked: root.resetPrompt() }
             }
         }
 
@@ -2175,6 +2185,7 @@ Item {
                                 font.bold: true
                             }
                             IconButton {
+                                bordered: true
                                 objectName: "useProvider"
                                 ts: root.theme.ts
                                 Layout.alignment: Qt.AlignVCenter
@@ -2184,6 +2195,7 @@ Item {
                                 onClicked: root.client.setSetting(cprow.modelData.kind === "speech" ? "speech_provider" : "chat_provider", cprow.modelData.id)
                             }
                             IconButton {
+                                bordered: true
                                 objectName: "editProvider"
                                 ts: root.theme.ts
                                 Layout.alignment: Qt.AlignVCenter
@@ -2191,6 +2203,7 @@ Item {
                                 onClicked: root.openEditProvider(cprow.modelData)
                             }
                             IconButton {
+                                bordered: true
                                 objectName: "removeProvider"
                                 ts: root.theme.ts
                                 Layout.alignment: Qt.AlignVCenter
@@ -2243,7 +2256,7 @@ Item {
                         font.pixelSize: root.theme.body
                         font.bold: true
                     }
-                    IconButton { ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter;
+                    IconButton { bordered: true; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter;
                         text: "Models"
                         onClicked: { root.modelsFor = prow.modelData.id; root.client.send("models.list", { provider: prow.modelData.id }, function(r) { if (r.provider !== undefined && r.provider !== root.modelsFor) return; root.modelsText = r.ok ? (r.data || []).join(", ") : "Error: " + r.error; }); }
                     }
@@ -2263,7 +2276,7 @@ Item {
                         echoMode: TextInput.Password
                         placeholderText: prow.modelData.has_key ? "API key (set; type a new one to replace it)" : "API key"
                     }
-                    IconButton { ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter;
+                    IconButton { bordered: true; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter;
                         text: "Set key"
                         enabled: keyField.text !== ""
                         opacity: enabled ? 1 : 0.5
@@ -2287,7 +2300,7 @@ Item {
                     cmd: prow.st ? String(prow.st.login) : ""
                 }
             }
-            footer: UiText { text: root.modelsText; width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
+            footer: ErrorText { text: root.modelsText; width: parent.width; wrapMode: Text.Wrap; textFormat: Text.PlainText; color: Commons.Color.popups.text; font.pixelSize: root.theme.caption }
         }
 
         ScrollView {
@@ -2304,6 +2317,7 @@ Item {
                     height: root.theme.ctl
                     spacing: root.theme.gap
                     IconButton {
+                        bordered: true
                         objectName: "presetBack"
                         ts: root.theme.ts
                         Layout.alignment: Qt.AlignVCenter
@@ -2379,6 +2393,7 @@ Item {
                     height: root.theme.ctl
                     spacing: root.theme.gap
                     IconButton {
+                        bordered: true
                         objectName: "formBack"
                         ts: root.theme.ts
                         Layout.alignment: Qt.AlignVCenter
@@ -2461,7 +2476,7 @@ Item {
                     }
                     Item { Layout.fillWidth: true }
                 }
-                UiText {
+                ErrorText {
                     objectName: "testMessage"
                     visible: root.testMessage !== ""
                     width: parent.width
@@ -2543,6 +2558,7 @@ Item {
                             font.pixelSize: root.theme.body
                         }
                         IconButton {
+                            bordered: true
                             objectName: "exportFolderChange"
                             ts: root.theme.ts
                             Layout.alignment: Qt.AlignVCenter

@@ -15,7 +15,7 @@ TREE = os.path.join(os.path.dirname(os.environ["OMARCHY_SHELL_TREE"]), "themes")
     else "/nix/store/gmshfnfmc8wrz4f85f49b3xx1j8a6v0l-nixarchy-omarchy-tree/themes"
 DEFAULT = [os.path.expanduser("~/.local/state/omarchy/current/theme/colors.toml"),
            f"{TREE}/flexoki-light/colors.toml", f"{TREE}/catppuccin-latte/colors.toml", f"{TREE}/white/colors.toml"]
-MEETING, YOU, CARD = 0.06, 0.14, 0.12   # Transcript.qml / NowCard.qml: bubbles and the NOW card (archived answers use 0.08)
+MEETING, CARD = 0.06, 0.12   # Transcript.qml and ItemsPanel.qml: bubbles and the items panel; NowCard.qml: the NOW card (archived answers use 0.08)
 SELECTED = 0.18                         # Library.qml: the accent tint behind the selected session row
 CALLOUT = 0.10                          # ConsentBanner.qml / ItemsPanel.qml: the foreground tint of the consent and Earlier-task callouts
 DIM = 0.9                               # Theme.qml dim: opacity of secondary text (captions, hints, notes)
@@ -56,7 +56,6 @@ def check(path):
     bg, fg, ac = rgb(c["background"]), rgb(c["foreground"]), rgb(c["accent"])
     rows = [
         ("text on meeting bubble", fg, over(fg, MEETING, bg)),
-        ("text on you bubble", fg, over(ac, YOU, bg)),
         ("text on NOW/answer card", fg, over(ac, CARD, bg)),
         ("text on suggestion hover", fg, over(fg, 0.08, bg)),
         ("badge outline/number (mono)", fg, bg),
@@ -64,15 +63,17 @@ def check(path):
         ("link (accent) on card", ac, over(ac, CARD, bg)),
         ("text on selected row", fg, over(ac, SELECTED, bg)),
         ("recording dot on header/bar", record_red(c, bg, fg), bg),
+        ("error mark on panel", record_red(c, bg, fg), bg),   # ErrorText.qml
+        ("error mark on NOW/setup card", record_red(c, over(ac, CARD, bg), fg), over(ac, CARD, bg)),
     ]
     # secondary text: the text colour at DIM opacity, on every surface it sits on
-    for name, card in (("panel", bg), ("meeting bubble", over(fg, MEETING, bg)), ("you bubble", over(ac, YOU, bg)), ("NOW/answer card", over(ac, CARD, bg)), ("callout", over(fg, CALLOUT, bg)), ("selected row", over(ac, SELECTED, bg))):
+    for name, card in (("panel", bg), ("meeting bubble", over(fg, MEETING, bg)), ("NOW/answer card", over(ac, CARD, bg)), ("callout", over(fg, CALLOUT, bg)), ("selected row", over(ac, SELECTED, bg))):
         rows.append((f"dimmed text on {name}", over(fg, DIM, card), card))
     print(f"{path}  ({c.get('mode', '?')})")
     ok = True
     for name, a, b in rows:
         r = ratio(a, b)
-        floor = 3 if name.startswith("recording dot") else 4.5   # a dot is a graphic, not text
+        floor = 3 if name.startswith(("recording dot", "error mark")) else 4.5   # a dot is a graphic, not text
         bad = r < floor and not name.startswith("link")   # links also carry underline; reported only
         ok &= not bad
         print(f"  {name:28s} {r:5.2f}:1 {'FAIL' if bad else ''}")

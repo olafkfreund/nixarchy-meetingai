@@ -27,6 +27,7 @@ Item {
     property string autoShotsNotice: ""
     onLibraryChanged: { backend.libraryOpen = root.library; if (!root.library) root.promptPreviewOpen = false; if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); }); }
     property string previewText: ""
+    readonly property string keyList: "Keys\n\nEnter         send the question\nShift+Enter   new line\n1  2  3       send a suggestion, while the question box is empty\n/             recipes, at the start of the question box\n-             a note of your own, at the start of the question box\nCtrl+.        compact view\nCtrl + and -  larger and smaller text\nCtrl+0        normal text size\nTab           next button or field\nEsc           close what is open, then the overlay\nF1            this list"   // F1
 
     // MarkdownText ignores linkColor and paints links web-blue; inline HTML keeps the theme accent.
     function themedLinks(md) {
@@ -41,7 +42,8 @@ Item {
     property bool nowOpen: true
     readonly property bool tList: root.transcriptOpen && backend.transcript.count > 0   // an empty or collapsed transcript gives its room to NOW
     readonly property bool tEmpty: root.transcriptOpen && backend.transcript.count === 0 && !root.panel   // nothing to list: NOW sits right under the hint line
-    readonly property string status: backend.answering ? "Writing" : backend.now.error ? "Failed" : backend.now.body !== "" ? "Ready" : "Listening"
+    readonly property string status: backend.answering ? (backend.now.body !== "" ? "Writing" : "Waiting") : backend.now.error ? "Failed" : backend.now.body !== "" ? "Ready"
+        : !backend.connected ? "Not connected" : backend.recording ? "Listening" : "Not recording"
 
     readonly property string pluginId: String((root.manifest && root.manifest.id) || "nixarchy.meetingai")
     // popups.background carries the theme alpha; the overlay must not show what is behind it.
@@ -479,8 +481,9 @@ Item {
             Keys.onEscapePressed: root.escapePressed()
             Keys.onPressed: function(e) {
                 if (e.modifiers & Qt.ControlModifier) { e.accepted = root.ctrlKey(e.key); return; }
+                if (e.key === Qt.Key_F1) { root.previewText = root.previewText === root.keyList ? "" : root.keyList; e.accepted = true; return; }
                 // 1/2/3 pick a suggestion only when nothing is being typed
-                if (!root.library && composer.empty && e.key >= Qt.Key_1 && e.key <= Qt.Key_3 && !(e.modifiers & ~Qt.KeypadModifier)) {
+                if (!root.library && root.previewText === "" && composer.empty && e.key >= Qt.Key_1 && e.key < Qt.Key_1 + Math.min(3, backend.suggestions.length) && !(e.modifiers & ~Qt.KeypadModifier)) {
                     root.pickSuggestion(e.key - Qt.Key_0);
                     e.accepted = true;
                 }
@@ -576,8 +579,8 @@ Item {
                 }
                 Rectangle { width: parent.width; height: 1; color: Qt.alpha(Commons.Color.popups.border, 0.4) }
 
-                UiText {   // only for a lost connection; every other failure shows where it happened
-                    visible: !backend.connected
+                ErrorText {   // only for a lost connection; every other failure shows where it happened
+                    visible: !backend.connected && !setup.visible   // the setup card says it too
                     width: parent.width
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
@@ -760,6 +763,7 @@ Item {
                         onPreview: function(text) { root.previewText = text; }
                         onScreenshot: backend.send("screenshot.capture", { region: true })
                         onQuick: root.quick()
+                        picks: backend.suggestions.length
                         onPick: function(n) { root.pickSuggestion(n); }
                         recipes: root.recipes
                         recording: backend.recording
@@ -865,7 +869,7 @@ Item {
                                 Rectangle {
                                     id: badge
                                     x: Style.spacing.md; anchors.verticalCenter: parent.verticalCenter
-                                    width: Math.round(Style.space(20) * root.ts); height: width; radius: width / 2
+                                    width: Math.round(Style.space(20) * root.ts); height: width; radius: metrics.radius   // a key, not a dot
                                     color: "transparent"   // monochrome badge: outline + number, no fill
                                     border.width: Style.normalBorderWidth
                                     border.color: Commons.Color.popups.text
@@ -910,7 +914,7 @@ Item {
                         open: root.nowOpen
                         onToggled: root.nowOpen = !root.nowOpen
                         // Team mode: only for a typed question, above the items.
-                        visible: !root.team || (backend.now.turn >= 0 && !backend.now.automatic)
+                        visible: (!root.team || ((backend.now.turn >= 0 || !!backend.now.error) && !backend.now.automatic)) && (backend.connected || !!backend.now.error)   // away: only a failed answer and its Retry
                         anchors.bottom: sugg.top
                         anchors.bottomMargin: root.tEmpty ? Style.spacing.md + convo.avail - height : Style.spacing.md   // nothing to list: rise to the hint line
                         width: parent.width
@@ -1085,8 +1089,8 @@ Item {
                         }
                     }
                 }
-                UiText { visible: root.modelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list chat models. " + root.modelsError + root.fix(root.chatProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
-                UiText { visible: root.liveModelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list live answer models. " + root.liveModelsError + root.fix(root.liveProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
+                ErrorText { visible: root.modelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list chat models. " + root.modelsError + root.fix(root.chatProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
+                ErrorText { visible: root.liveModelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list live answer models. " + root.liveModelsError + root.fix(root.liveProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
                 Flow {
                     width: parent.width
                     spacing: metrics.gap
@@ -1120,7 +1124,7 @@ Item {
                         font.italic: true
                         font.pixelSize: metrics.caption
                     }
-                    UiText {
+                    ErrorText {
                         objectName: "voiceError"
                         visible: backend.voiceError !== ""
                         width: parent.width
@@ -1135,6 +1139,7 @@ Item {
                         height: metrics.ctl
                         spacing: metrics.gap
                         IconButton {
+                            bordered: true
                             objectName: "voiceRecord"
                             ts: metrics.ts
                             Layout.alignment: Qt.AlignVCenter
@@ -1145,6 +1150,7 @@ Item {
                             onClicked: backend.enrollVoice()
                         }
                         IconButton {
+                            bordered: true
                             objectName: "voiceRecordAgain"
                             ts: metrics.ts
                             Layout.alignment: Qt.AlignVCenter
@@ -1155,6 +1161,7 @@ Item {
                             onClicked: backend.enrollVoice()
                         }
                         IconButton {
+                            bordered: true
                             objectName: "voiceDelete"
                             ts: metrics.ts
                             Layout.alignment: Qt.AlignVCenter
@@ -1250,7 +1257,10 @@ Item {
 
             // Scrollable preview of a chip or a sent reference.
             Rectangle {
+                id: sheet
                 visible: root.previewText !== "" && !root.compact   // kept for the full view
+                // it takes the keys: Enter or a digit must not send what is behind it
+                onVisibleChanged: if (visible) sheet.forceActiveFocus(); else if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); })
                 anchors.fill: parent
                 anchors.margins: Style.space(40)
                 color: root.solid
@@ -1269,7 +1279,7 @@ Item {
                         font.pixelSize: metrics.body
                     }
                 }
-                IconButton { ts: root.ts; anchors.top: parent.top; anchors.right: parent.right; text: "Close"; tooltipText: "Close the preview"; onClicked: root.previewText = "" }
+                IconButton { bordered: true; ts: root.ts; anchors.top: parent.top; anchors.right: parent.right; text: "Close"; tooltipText: "Close the preview"; onClicked: root.previewText = "" }
             }
 
             // Read-only scrollable prompt preview dialog (recipes and AI settings).
@@ -1303,14 +1313,14 @@ Item {
                             font.pixelSize: metrics.subtitle
                             font.bold: true
                         }
-                        IconButton { objectName: "promptPreviewClose"; ts: metrics.ts; Layout.alignment: Qt.AlignVCenter; text: "Close"; tooltipText: "Close prompt preview"; onClicked: root.promptPreviewOpen = false }
+                        IconButton { bordered: true; objectName: "promptPreviewClose"; ts: metrics.ts; Layout.alignment: Qt.AlignVCenter; text: "Close"; tooltipText: "Close prompt preview"; onClicked: root.promptPreviewOpen = false }
                     }
                     ScrollView {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
                         contentWidth: availableWidth
-                        UiText {
+                        ErrorText {
                             objectName: "promptPreviewText"
                             width: card.width - Style.space(120)
                             textFormat: Text.PlainText

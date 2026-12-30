@@ -5,7 +5,7 @@ import QtQuick
 import qs.Commons
 import qs.Commons as Commons
 
-// One side's audio level in the compact view (#159): a label and the last `bars` samples, newest on
+// One side's audio level in the compact view (#159) and the header (#253): a label and the last `bars` samples, newest on
 // the right. Muted, paused or stopped draws flat and dim; Reduce motion shows only the current level.
 Item {
     id: root
@@ -14,13 +14,14 @@ Item {
     required property var theme
     property string side: "mic"   // "mic" (You) or "system" (Them)
     property int bars: 24
+    property bool labelled: true   // the header has the icon instead
     property var history: []
 
     readonly property bool off: !root.daemon.recording || root.daemon.state.paused === true || root.daemon.state[root.side] === false
     readonly property bool still: Style.reduceMotion || root.daemon.reduceMotion
     readonly property real level: root.off ? 0 : (root.side === "mic" ? root.daemon.micLevel : root.daemon.systemLevel)
     readonly property color tint: root.off ? Qt.alpha(Commons.Color.popups.text, 0.35) : root.side === "mic" ? Commons.Color.accent : Commons.Color.popups.text   // off: flat grey
-    readonly property real labelW: root.theme.caption * 3
+    readonly property real labelW: root.labelled ? root.theme.caption * 3 : 0
 
     objectName: "meter_" + root.side
     opacity: root.off ? root.theme.dim : 1
@@ -38,6 +39,7 @@ Item {
     }
 
     UiText {
+        visible: root.labelled
         width: root.labelW; height: root.height
         verticalAlignment: Text.AlignVCenter
         textFormat: Text.PlainText

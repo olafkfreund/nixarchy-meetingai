@@ -95,7 +95,7 @@ Item {
         opacity: root.theme.dim
         font.pixelSize: root.theme.caption
     }
-    component Err: UiText {   // the section's last failure
+    component Err: ErrorText {   // the section's last failure
         property string section
         visible: !!root.errors[section]
         width: parent.width
@@ -162,7 +162,7 @@ Item {
                         enabled: newName.text.trim() !== ""; opacity: enabled ? 1 : 0.5
                         onClicked: root.client.send("candidate.create", { name: newName.text.trim() }, function(r) { root.fail(r, "candidate"); if (!r.ok) return; newName.text = ""; root.newOpen = false; root.client.refreshCandidates(); root.pickCandidate(r.data.id, true); })
                     }
-                    IconButton { ts: root.theme.ts; text: "Cancel"; onClicked: { newName.text = ""; root.newOpen = false; } }
+                    IconButton { bordered: true; ts: root.theme.ts; text: "Cancel"; onClicked: { newName.text = ""; root.newOpen = false; } }
                 }
                 Rectangle {   // an interview that already happened
                     visible: root.linked
@@ -243,7 +243,7 @@ Item {
                             enabled: apath.text.trim() !== ""; opacity: enabled ? 1 : 0.5
                             onClicked: root.client.send("candidate.attach", { id: root.cand.candidate.id, kind: root.attachKind, path: apath.text.trim() }, function(r) { root.fail(r, "documents"); if (r.ok) { apath.text = ""; root.attachKind = ""; root.client.refreshCand(); } })
                         }
-                        IconButton { ts: root.theme.ts; text: "Cancel"; onClicked: { apath.text = ""; root.attachKind = ""; } }
+                        IconButton { bordered: true; ts: root.theme.ts; text: "Cancel"; onClicked: { apath.text = ""; root.attachKind = ""; } }
                     }
                 }
 

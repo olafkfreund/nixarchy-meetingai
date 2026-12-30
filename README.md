@@ -131,7 +131,8 @@ These are the module's default keys; the overlay controls work too.
 | Region screenshot | `SUPER + ALT + SHIFT + S` | The camera button |
 | Bookmark this moment | `SUPER + ALT + SHIFT + K` | The line's **⋯**, then **Bookmark** |
 | Catch me up | `SUPER + ALT + SHIFT + U` | — |
-| Copy | — | **Copy** under an answer, or a line's **⋯**, then **Copy** |
+| Show all keys | — | `F1` in the overlay |
+| Copy | — | **Copy** beside **Now**, at the top of the answer, or a line's **⋯**, then **Copy** |
 
 Click the bar's dot for **Start/Stop recording**, **Pause/Resume**, **Open
 Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
@@ -139,7 +140,7 @@ Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
 at most says **Paused**, **Mic off** or **Sys off**, that an answer is ready,
 or **Cloud** when chat or speech leaves this machine.
 
-**Copy** sits under each answer, on each transcript line and on the notes.
+**Copy** sits at the top of the live answer, on each transcript line and on the notes.
 While recording, the screen does not blank or lock for idle.
 
 **Compact view.** `SUPER + ALT + SHIFT + W`, the compact button in the
@@ -337,7 +338,7 @@ The copilot helps you ask; it never judges the candidate.
   have not used yet, but only when at least one new question can be used.
   Edit, reorder, add and delete freely.
 - **During:** a question you say aloud is marked asked; mark questions
-  covered or skipped and keep an evidence note for each. After each answer
+  covered or skipped and keep an evidence note for each (**Note**). After each answer
   you get one to three follow-up probes that quote what the candidate said.
 - **After:** the recap lists each question, what the candidate said and the
   gaps to verify.
@@ -668,8 +669,14 @@ the full view is open its whole monitor shows black, so use the compact view
 while presenting ([measured](docs/eval/2026-12-screen-share-layer.md) on
 Hyprland 0.57).
 
-Inside the overlay: `1`, `2`, `3` send a suggestion; `Escape` closes a
+Inside the overlay: `F1` lists the keys; `1`, `2`, `3` send that suggestion
+when there is one and the question box is empty; `Escape` closes a
 dialog, then a drawer, then the overlay; everything is reachable with `Tab`.
+
+The word beside **Now** is the state: **Not recording**, **Listening**,
+**Waiting** (asked, no words yet), **Writing**, **Ready** or **Failed**. While
+the service is away the card is hidden, unless a question just failed. An
+error has a red sign in front.
 
 ### Calls
 
@@ -2187,7 +2194,7 @@ jobs that need only Nix:
 |---|---|
 | `rust` | `cargo test --workspace` (with `CI=1`), clippy with `-D warnings`, rustfmt check, in `nix develop` |
 | `nix` | `nix flake check -L`: the Home Manager module checks, the package and plugin builds, the overlay against the real daemon (`shell-real`), and the README options match |
-| `shell` | `nix build .#checks.x86_64-linux.shell -L`: lint, smoke, keys, every `live-shots.sh` scenario at 100 % and 150 % with the geometry check, and contrast, in a headless sway |
+| `shell` | `nix build .#checks.x86_64-linux.shell -L`: lint, smoke, states, keys, every `live-shots.sh` scenario at 100 % and 150 % with the geometry check, and contrast, in a headless sway |
 
 Run the same things locally with `nix develop -c cargo test --workspace`,
 `nix develop .#shell -c bash shell/tests/ci.sh` and `nix flake check`.

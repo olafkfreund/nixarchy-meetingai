@@ -26,7 +26,7 @@ Rectangle {
     readonly property string iDown: String.fromCodePoint(0xf0140)
     readonly property string iRight: String.fromCodePoint(0xf0142)
 
-    readonly property real extras: (nowWait.visible ? nowWait.height + nowCol.spacing : 0) + (nowErr.visible ? nowErr.implicitHeight + nowCol.spacing : 0) + (nowSrc.visible ? nowSrc.height + nowCol.spacing : 0) + (nowRenamed.visible ? nowRenamed.implicitHeight + nowCol.spacing : 0) + (copyAnswer.visible ? copyAnswer.implicitHeight + nowCol.spacing : 0) + (draftGmail.visible ? draftGmail.implicitHeight + nowCol.spacing : 0)
+    readonly property real extras: (nowWait.visible ? nowWait.height + nowCol.spacing : 0) + (nowErr.visible ? nowErr.implicitHeight + nowCol.spacing : 0) + (nowSrc.visible ? nowSrc.height + nowCol.spacing : 0) + (nowRenamed.visible ? nowRenamed.implicitHeight + nowCol.spacing : 0) + (draftGmail.visible ? draftGmail.implicitHeight + nowCol.spacing : 0)
     readonly property real answerRoom: nowFlick.visible ? nowFlick.height : 0   // tests: how much of the answer is on screen (#138)
     readonly property real qH: nowQ.visible ? nowQ.implicitHeight + nowCol.spacing : 0
     readonly property real nowWant: !root.open ? nowHead.height + root.pad * 2 : root.headH + root.qH + answerText.height + root.extras + root.pad * 2
@@ -67,7 +67,7 @@ Rectangle {
             font.pixelSize: root.theme.body
             font.bold: true
         }
-        Rectangle {   // "Writing…": between the question being sent and the first words of the answer
+        Rectangle {   // "Waiting": between the question being sent and the first words of the answer
             id: nowWait
             visible: root.open && root.daemon.answering && root.daemon.now.body === "" && !root.daemon.now.error
             width: parent.width
@@ -76,7 +76,7 @@ Rectangle {
             color: Qt.alpha(Commons.Color.accent, 0.25)
             clip: true
             Accessible.role: Accessible.ProgressBar
-            Accessible.name: "Writing the answer"
+            Accessible.name: "Waiting for the answer"
             Rectangle {
                 id: sweep
                 width: parent.width * 0.3; height: parent.height; radius: height / 2
@@ -89,7 +89,7 @@ Rectangle {
             visible: root.open && !!root.daemon.now.error
             width: parent.width
             spacing: root.theme.gap
-            UiText { Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + String(root.daemon.now.error || ""); color: Commons.Color.popups.text; font.pixelSize: root.theme.body }
+            ErrorText { objectName: "nowError"; surface: root.compact ? Commons.Color.popups.background : Qt.tint(Commons.Color.popups.background, root.color); Layout.fillWidth: true; Layout.alignment: Qt.AlignVCenter; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: " + String(root.daemon.now.error || ""); color: Commons.Color.popups.text; font.pixelSize: root.theme.body }
             IconButton { objectName: "retry"; ts: root.theme.ts; Layout.alignment: Qt.AlignVCenter; visible: root.daemon.lastAsk !== null && !root.daemon.now.automatic; text: "Retry"; bordered: true; tooltipText: "Ask the same question again"; onClicked: root.daemon.retry() }
         }
         Flickable {
@@ -116,18 +116,8 @@ Rectangle {
                 onLinkActivated: function(link) { root.daemon.openAnswerLink(link); }
             }
         }
-        IconButton {   // shown once the answer has text, while it streams too
-            id: copyAnswer
-            objectName: "copyAnswer"
-            property bool copied: false
-            visible: root.open && !root.compact && root.daemon.now.body !== ""   // compact: in its header
-            ts: root.theme.ts
-            text: copied ? "Copied" : "Copy"
-            tooltipText: "Copy the answer"
-            onClicked: { root.copyNow(); copied = true; copiedAnswer.restart(); }
-            Timer { id: copiedAnswer; interval: 1500; onTriggered: copyAnswer.copied = false }
-        }
         IconButton {   // a finished follow-up email as a Gmail draft, never sent (#154)
+            bordered: true
             id: draftGmail
             objectName: "draftGmail"
             property string result: ""
@@ -170,5 +160,18 @@ Rectangle {
             font.italic: true
             font.pixelSize: root.theme.caption
         }
+    }
+    IconButton {   // shown once the answer has text, while it streams too
+        bordered: true
+        id: copyAnswer
+        objectName: "copyAnswer"
+        anchors.right: parent.right; anchors.rightMargin: root.theme.padX; y: nowCol.y   // in the title line
+        property bool copied: false
+        visible: root.open && !root.compact && root.daemon.now.body !== ""   // compact: in its header
+        ts: root.theme.ts
+        text: copied ? "Copied" : "Copy"
+        tooltipText: "Copy the answer"
+        onClicked: { root.copyNow(); copied = true; copiedAnswer.restart(); }
+        Timer { id: copiedAnswer; interval: 1500; onTriggered: copyAnswer.copied = false }
     }
 }

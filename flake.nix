@@ -67,6 +67,7 @@
           quickshell
           sway
           grim
+          wtype # real key presses for states.sh
           (python3.withPackages (ps: [ ps.pillow ]))
         ];
       shellTestEnv = pkgs: {
