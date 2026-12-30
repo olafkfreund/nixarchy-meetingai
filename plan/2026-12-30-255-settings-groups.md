@@ -61,7 +61,7 @@ The groups are one list in `Library.qml`: name, keys, and search words for its c
 `settingsControls` into one component per group and hands them over by name. Four rows go, because
 the same setting has a better control: `text_scale`, `inactivity_stop_minutes`, `voice_commands` and `voice_command_phrase`.
 The sliders move in steps of 10% and 5 minutes, so 115% or 7 minutes can no longer be typed there; a value stored earlier
-stays until the slider is moved. "Other model id" is off when the chat model is locked, which it is not today.
+stays until the slider is moved. "Other model id" becomes locked together with the chat model; today it stays open.
 
 The tab becomes a `Flickable` with a `Column`: per group a heading, its controls and its rows. The rows are made again only
 when the list of keys changes, not when a value changes; that is what keeps the place and the keyboard (O4).
