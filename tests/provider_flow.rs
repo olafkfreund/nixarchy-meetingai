@@ -327,7 +327,9 @@ async fn batch_live_transcription_flushes_the_system_channel_on_stop() {
     let mut lines = Vec::new();
     while let Some(event) = timeout(HANG, live.next_event()).await.unwrap() {
         match event {
-            LiveEvent::Failed(message) => panic!("live transcription failed: {message}"),
+            LiveEvent::Failed(message) | LiveEvent::Dropped(message) => {
+                panic!("live transcription failed: {message}")
+            }
             LiveEvent::Transcript(line) => lines.push(line),
             _ => {}
         }

@@ -37,7 +37,7 @@ fn key_text(key: &[u8; 32]) -> String {
 
 fn unlock(path: &Path, key: &[u8; 32]) -> Result<Connection> {
     let connection = Connection::open(path)?;
-    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    connection.busy_timeout(super::BUSY_WAIT)?;
     connection.pragma_update(None, "key", key_text(key))?;
     connection.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
         r.get::<_, i64>(0)

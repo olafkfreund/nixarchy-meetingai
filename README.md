@@ -53,7 +53,7 @@ show how it looks and not how good the answers of your AI provider will be. `she
 ```nix
 {
   inputs.nixarchy-meetingai = {
-    url = "github:olafkfreund/nixarchy-meetingai/refactor/omarchy-quickshell-rewrite";
+    url = "github:olafkfreund/nixarchy-meetingai";
     inputs.nixpkgs.follows = "nixpkgs";
     # Optional: only if you already have this input, so both share one copy.
     inputs.nixarchy-meeting-mode.follows = "nixarchy-meeting-mode";
@@ -112,7 +112,7 @@ service is not running, no provider is ready, speech-to-text is down), a
 
 1. Pick a mode in the header (see [Modes](#modes)).
 2. Press the record button (or `SUPER + ALT + R`). A red dot and **REC**
-   timer show in the header and on the bar while recording.
+   timer show in the overlay and on the bar while recording.
 3. Ask anything in the composer at the bottom, or let the copilot answer the
    questions the other side asks.
 4. Stop (`SUPER + ALT + SHIFT + R`). The notes are written when you stop.
@@ -154,7 +154,8 @@ These are the module's default keys; the overlay controls work too.
 | Region screenshot | `SUPER + ALT + SHIFT + S` | The camera button |
 | Bookmark this moment | `SUPER + ALT + SHIFT + K` | The line's **⋯**, then **Bookmark** |
 | Catch me up | `SUPER + ALT + SHIFT + U` | — |
-| Copy | — | **Copy** under an answer, or a line's **⋯**, then **Copy** |
+| Show all keys | — | `F1` in the overlay |
+| Copy | — | **Copy** beside **Now**, at the top of the answer, or a line's **⋯**, then **Copy** |
 
 Click the bar's dot for **Start/Stop recording**, **Pause/Resume**, **Open
 Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
@@ -162,7 +163,7 @@ Meeting AI**, **Meetings** (past meetings), **New** and **Quit Meeting AI…**
 at most says **Paused**, **Mic off** or **Sys off**, that an answer is ready,
 or **Cloud** when chat or speech leaves this machine.
 
-**Copy** sits under each answer, on each transcript line and on the notes.
+**Copy** sits at the top of the live answer, on each transcript line and on the notes.
 While recording, the screen does not blank or lock for idle.
 
 **Compact view.** `SUPER + ALT + SHIFT + W`, the compact button in the
@@ -178,6 +179,13 @@ motion each meter shows only the current level. Drag its top bar to move it (dou
 own size and place, and the overlay reopens in the view you used last.
 **Full view** (or the same key) goes back. Past meetings, a meeting from
 Notes ready and Settings always open the full view.
+
+**Not saved yet.** A transcript line with this mark could not be saved, for
+example because the disk is full. The app tries again every few seconds and
+removes the mark once the line is saved. Until then the line is only in
+memory: quitting, a crash or a power cut loses it. If lines are still
+waiting when the meeting ends, or are lost when the app quits, it tells you
+how many.
 
 **Typed notes.** While recording, a line that starts with `-` in the
 question box is saved as your own note, not asked:
@@ -353,7 +361,7 @@ The copilot helps you ask; it never judges the candidate.
   have not used yet, but only when at least one new question can be used.
   Edit, reorder, add and delete freely.
 - **During:** a question you say aloud is marked asked; mark questions
-  covered or skipped and keep an evidence note for each. After each answer
+  covered or skipped and keep an evidence note for each (**Note**). After each answer
   you get one to three follow-up probes that quote what the candidate said.
 - **After:** the recap lists each question, what the candidate said and the
   gaps to verify.
@@ -454,6 +462,23 @@ Deepgram can do Norwegian, but it sends the audio to the cloud. If you use it,
 set `deepgram.region = "eu"` to keep processing in the EU. Every request opts
 out of model improvement.
 
+**When the connection to Deepgram drops,** the recording goes on. **No transcript**
+in the header shows that recognition is away. The app connects again by itself, and
+speech from the time without a connection is added in its place, up to 5 minutes
+of it. What could not be recognised is named with its times, for example "No
+transcript from 12:40 to 13:55"; the message is not stored, and the notes do not
+know about it. Good to know:
+
+- After a drop Deepgram numbers the speakers anew, so give names again. Added
+  speech has no speaker number.
+- Deepgram may bill the seconds around a drop twice.
+- After an error that trying again cannot solve, such as a refused key, the
+  recording goes on only if **Keep meeting audio** is on. Otherwise it stops. At
+  the start of a recording it always stops.
+
+An own streaming service works the same way. If it takes no files at its address,
+the time without a connection stays without a transcript.
+
 The local Norwegian engine (NB-Whisper) was removed. A saved `whisper-nb-local`
 choice becomes `parakeet-local` once, with a notice, and a saved Norwegian speech
 language is cleared on Parakeet; it stays on Deepgram and other engines that accept
@@ -505,6 +530,11 @@ them locked with "Set in Nix". Profiles and prompts stay in the app.
 
 ### In the app (Settings)
 
+The Settings tab has its settings under the headings Models, Answers and help,
+Recording, Speech to text, Your voice, Export, AI agents and Window. The search
+field finds a setting by the name you see. Prompts, Profiles and Providers have
+tabs of their own.
+
 - **Providers and models:** the provider and model for typed questions and
   for live answers, separately.
 - **Pace:** how quickly the copilot answers what the other side asks.
@@ -515,7 +545,8 @@ them locked with "Set in Nix". Profiles and prompts stay in the app.
   meeting's glossary as hotwords; off by default (see Team meetings).
 - **Keep meeting audio** and **Hours to keep meeting audio:** for Transcribe
   again; off by default (see Privacy and data).
-- **Text size** and **Reduce motion**.
+- **Text size**, and **Reduce motion**: no fading and no moving marks. The
+  desktop's own setting for this counts too.
 - **Auto-record calls:** start notes by itself when a call is detected
   (never in Interview someone mode).
 - **Let AI agents start recording:** off by default.
@@ -594,10 +625,11 @@ written again whenever its notes are regenerated:
   or **Not now**). Change it later in Settings, or fix it with
   `settings.exportFolder`. Any folder works, including an Obsidian vault:
   the links are standard Markdown.
-- In the Library's Restore tab, select a meeting to read its notes. On a wide
+- In the Library's Meetings tab, select a meeting to read its notes. On a wide
   card they appear in a column to the right of the list; on a narrow one they
-  replace the list, with **Back to sessions** (or Escape) to return. Restore
-  is still one click on the row.
+  replace the list, with **Back to sessions** (or Escape) to return. **Open**
+  in the row's "⋯" menu brings a meeting or chat back into the live view; so do
+  **Open transcript** and **Open chat** on its page.
 - **Export now** in the Library exports any meeting on demand. Screenshots
   and original documents are only kept from this version on, so older
   meetings export without them (a document's text is exported as `.md`).
@@ -667,8 +699,17 @@ the full view is open its whole monitor shows black, so use the compact view
 while presenting ([measured](docs/eval/2026-12-screen-share-layer.md) on
 Hyprland 0.57).
 
-Inside the overlay: `1`, `2`, `3` send a suggestion; `Escape` closes a
+Inside the overlay: `F1` lists the keys; `1`, `2`, `3` send that suggestion
+when there is one and the question box is empty; `Escape` closes a
 dialog, then a drawer, then the overlay; everything is reachable with `Tab`.
+
+The transcript is a log: time, speaker, text. Click a speaker's name to change
+it; the line's **⋯** has the rest. The line at the bottom shows the state, the
+recording time, the model and the keys that work now. The states are **Not
+recording**, **Listening**, **Waiting** (asked, no words yet), **Writing**,
+**Ready**, **Failed** and **Not connected**. While the service is away the
+answer is hidden, unless a question just failed. An error has a red sign in
+front.
 
 ### Calls
 
@@ -2033,7 +2074,7 @@ The same commands work from a shell: `nixarchy-meetingai ctl state.get`.
   in meetings that are not local-only. It does not cover what the app does
   itself, such as making the notes and items when an agent stops a recording
   or regenerates notes.
-- Delete a meeting from Settings, Restore. The names you gave its speakers go
+- Delete a meeting in the Library's Meetings tab, from its "⋯" menu. The names you gave its speakers go
   with it. Delete an interview's data with "Delete candidate…".
 - A database from before encryption is converted once. The old unencrypted
   file is replaced, not wiped, so its contents can stay recoverable from
@@ -2145,13 +2186,21 @@ the complete original database and matching key with their original sidecars.
 ## Troubleshooting
 
 ```bash
+nixarchy-meetingai doctor
+```
+
+This checks the daemon, speech, the chosen AI providers, the calendar, the
+overlay plugin and the keys, and says what to do about each problem. It changes
+nothing, and ends with exit code 1 when it finds a problem. To look yourself:
+
+```bash
 systemctl --user status nixarchy-meetingai
 journalctl --user -u nixarchy-meetingai -e
 nixarchy-meetingai ctl providers.status
 ```
 
-- **Overlay says the daemon is not running:** start the service with the
-  first command above.
+- **Overlay says the daemon is not running:** start the service with
+  `systemctl --user start nixarchy-meetingai`.
 - **A provider is "not logged in":** run its sign-in command from the table.
 - **No bar widget:** run the `omarchy plugin enable` step again.
 - **Keys do nothing:** check the `pcall` line in `bindings.lua`.
@@ -2177,8 +2226,8 @@ jobs that need only Nix:
 | Job | Runs |
 |---|---|
 | `rust` | `cargo test --workspace` (with `CI=1`), clippy with `-D warnings`, rustfmt check, in `nix develop` |
-| `nix` | `nix flake check -L`: the Home Manager module checks, the package and plugin builds, and the README options match |
-| `shell` | `nix build .#checks.x86_64-linux.shell -L`: lint, smoke, smoke-real, keys, every `live-shots.sh` scenario at 100 % and 150 % with the geometry check, and contrast, in a headless sway |
+| `nix` | `nix flake check -L`: the Home Manager module checks, the package and plugin builds, the overlay against the real daemon (`shell-real`), and the README options match |
+| `shell` | `nix build .#checks.x86_64-linux.shell -L`: lint, smoke, states, log, settings, keys, every `live-shots.sh` scenario at 100 % and 150 % with the geometry check, and contrast, in a headless sway |
 
 Run the same things locally with `nix develop -c cargo test --workspace`,
 `nix develop .#shell -c bash shell/tests/ci.sh` and `nix flake check`.

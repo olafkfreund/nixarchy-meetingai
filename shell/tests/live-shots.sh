@@ -307,10 +307,11 @@ sys.exit(1 if bad else 0)
 PY
 fi
 if [ "$scenario" = team-answer ]; then   # #187: half the free height for the answer; the item list scrolls only when it is cut off
-    python3 - "$work/qs.out" <<'PY'
+    python3 - "$work/qs.out" "$scale" <<'PY'
 import json, sys
 d = next((json.loads(l[l.index("TEAM_ANSWER ") + 12:]) for l in open(sys.argv[1], errors="replace") if "TEAM_ANSWER {" in l), None)
-if not d or abs(d["many"]["share"] - 0.5) > 0.01 or d["many"]["bar"] is not True or d["few"]["bar"] is not False:
+large = int(sys.argv[2]) > 100   # there the transcript's two lines and one item come first (#254), so the answer may get less
+if not d or abs(d["many"]["share"] - d["many"]["due"]) > 0.01 or (not large and abs(d["many"]["due"] - 0.5) > 0.01) or d["many"]["bar"] is not True or d["few"]["bar"] is not d["few"]["cut"] or (d["few"]["bar"] and not large):
     sys.exit(f"FAIL (team-answer): want half the height, a scroll bar over many items and none over few: {d}")
 print("team-answer:", d)
 PY

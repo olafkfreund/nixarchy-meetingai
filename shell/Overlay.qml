@@ -27,6 +27,7 @@ Item {
     property string autoShotsNotice: ""
     onLibraryChanged: { backend.libraryOpen = root.library; if (!root.library) root.promptPreviewOpen = false; if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); }); }
     property string previewText: ""
+    readonly property string keyList: "Keys\n\nEnter         send the question\nShift+Enter   new line\n1  2  3       send a suggestion, while the question box is empty\n/             recipes, at the start of the question box\n-             a note of your own, at the start of the question box\nCtrl+.        compact view\nCtrl + and -  larger and smaller text\nCtrl+0        normal text size\nTab           next button or field\nEsc           close what is open, then the overlay\nF1            this list"   // F1
 
     // MarkdownText ignores linkColor and paints links web-blue; inline HTML keeps the theme accent.
     function themedLinks(md) {
@@ -41,7 +42,8 @@ Item {
     property bool nowOpen: true
     readonly property bool tList: root.transcriptOpen && backend.transcript.count > 0   // an empty or collapsed transcript gives its room to NOW
     readonly property bool tEmpty: root.transcriptOpen && backend.transcript.count === 0 && !root.panel   // nothing to list: NOW sits right under the hint line
-    readonly property string status: backend.answering ? "Writing" : backend.now.error ? "Failed" : backend.now.body !== "" ? "Ready" : "Listening"
+    readonly property string status: backend.answering ? (backend.now.body !== "" ? "Writing" : "Waiting") : backend.now.error ? "Failed" : backend.now.body !== "" ? "Ready"
+        : !backend.connected ? "Not connected" : backend.recording ? "Listening" : "Not recording"
 
     readonly property string pluginId: String((root.manifest && root.manifest.id) || "nixarchy.meetingai")
     // popups.background carries the theme alpha; the overlay must not show what is behind it.
@@ -59,6 +61,11 @@ Item {
     readonly property bool team: backend.settings.meeting_mode === "team_meeting"
     readonly property bool iv: backend.settings.meeting_mode === "interviewer"
     readonly property bool panel: root.team || root.iv || root.briefOpen || root.itemsOpen   // the card above NOW: Items (team / voice command), Question bank (interviewer) or the brief (#130)
+    // How many suggestions the digit keys send now: none while something else takes the keys.
+    readonly property var focused: card.Window.activeFocusItem
+    readonly property real settingsCell: Math.round(Style.space(240) * metrics.ts)   // a captioned control in Settings
+    readonly property bool typingElsewhere: !!root.focused && root.focused.cursorPosition !== undefined && root.focused.objectName !== "composerInput"   // a name, a correction, a note
+    readonly property int digits: !root.library && root.previewText === "" && composer.empty && !root.typingElsewhere ? Math.min(3, backend.suggestions.length) : 0
     property string itemsFilter: ""
     property bool itemsOpen: false
     property string toastText: ""
@@ -479,8 +486,9 @@ Item {
             Keys.onEscapePressed: root.escapePressed()
             Keys.onPressed: function(e) {
                 if (e.modifiers & Qt.ControlModifier) { e.accepted = root.ctrlKey(e.key); return; }
+                if (e.key === Qt.Key_F1) { root.previewText = root.previewText === root.keyList ? "" : root.keyList; e.accepted = true; return; }
                 // 1/2/3 pick a suggestion only when nothing is being typed
-                if (!root.library && composer.empty && e.key >= Qt.Key_1 && e.key <= Qt.Key_3 && !(e.modifiers & ~Qt.KeypadModifier)) {
+                if (e.key >= Qt.Key_1 && e.key < Qt.Key_1 + root.digits && !(e.modifiers & ~Qt.KeypadModifier)) {
                     root.pickSuggestion(e.key - Qt.Key_0);
                     e.accepted = true;
                 }
@@ -542,7 +550,6 @@ Item {
                     objectName: "compactNow"
                     daemon: backend
                     theme: metrics
-                    status: root.status
                     themedLinks: root.themedLinks
                     open: true
                     compact: true
@@ -552,11 +559,26 @@ Item {
                 }
             }
 
+            StatusLine {
+                id: statusLine
+                objectName: "statusLine"
+                visible: !root.compact
+                theme: metrics
+                status: root.status
+                elapsed: hdr.live && !hdr.finishing ? root.elapsed : ""
+                model: (backend.now.provider + " " + backend.now.model).trim()
+                digits: root.digits
+                listening: !root.picking   // a file dialog has the keyboard
+                x: Style.spacing.lg
+                y: Math.floor(parent.height - height - Style.spacing.md)
+                width: parent.width - Style.spacing.lg * 2
+                height: implicitHeight
+            }
             Column {
                 visible: !root.compact
                 x: Style.spacing.lg; y: Style.spacing.lg
                 width: parent.width - Style.spacing.lg * 2
-                height: parent.height - Style.spacing.lg * 2
+                height: statusLine.y - Style.spacing.md - y
                 spacing: Style.spacing.md
 
                 Header {
@@ -576,8 +598,8 @@ Item {
                 }
                 Rectangle { width: parent.width; height: 1; color: Qt.alpha(Commons.Color.popups.border, 0.4) }
 
-                UiText {   // only for a lost connection; every other failure shows where it happened
-                    visible: !backend.connected
+                ErrorText {   // only for a lost connection; every other failure shows where it happened
+                    visible: !backend.connected && !setup.visible   // the setup card says it too
                     width: parent.width
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap
@@ -710,7 +732,7 @@ Item {
 
                 Library {
                     id: lib
-                    settingsHeader: settingsControls
+                    settingsControls: ({ "Models": modelControls, "Answers and help": answerControls, "Recording": recordControls, "Your voice": voiceControls, "Window": windowControls })
                     onConfirmRequested: function(message, label, yes, options) { root.ask(message, label, yes, options); }
                     onCloseRequested: root.library = false
                     onPickerShown: function(name, shown) { root.pickerSeen(name, shown); }
@@ -760,6 +782,7 @@ Item {
                         onPreview: function(text) { root.previewText = text; }
                         onScreenshot: backend.send("screenshot.capture", { region: true })
                         onQuick: root.quick()
+                        picks: root.digits
                         onPick: function(n) { root.pickSuggestion(n); }
                         recipes: root.recipes
                         recording: backend.recording
@@ -842,79 +865,84 @@ Item {
                             font.bold: true
                             bottomPadding: Style.spacing.xs
                         }
-                        Repeater {
-                            model: backend.suggestions
-                            Rectangle {
-                                id: srow
-                                required property string modelData
-                                required property int index
-                                objectName: "suggestion"
-                                activeFocusOnTab: true
-                                Accessible.role: Accessible.Button
-                                Accessible.name: srow.modelData
-                                Accessible.onPressAction: root.pickSuggestion(srow.index + 1)
-                                Keys.onReturnPressed: root.pickSuggestion(srow.index + 1)
-                                Keys.onEnterPressed: root.pickSuggestion(srow.index + 1)
-                                Keys.onSpacePressed: root.pickSuggestion(srow.index + 1)
-                                border.width: srow.activeFocus ? Style.normalBorderWidth : 0
-                                border.color: Commons.Color.accent
-                                width: sugg.width
-                                height: Math.max(metrics.ctl, stext.implicitHeight + metrics.padY * 2)
-                                radius: metrics.radius
-                                color: sma.containsMouse || srow.activeFocus ? Style.controlFill(false, true, Commons.Color.foreground, Commons.Color.accent) : "transparent"
+                        Flow {   // side by side while there is room
+                            width: parent.width
+                            spacing: metrics.gap
+                            Repeater {
+                                model: backend.suggestions
                                 Rectangle {
-                                    id: badge
-                                    x: Style.spacing.md; anchors.verticalCenter: parent.verticalCenter
-                                    width: Math.round(Style.space(20) * root.ts); height: width; radius: width / 2
-                                    color: "transparent"   // monochrome badge: outline + number, no fill
-                                    border.width: Style.normalBorderWidth
-                                    border.color: Commons.Color.popups.text
-                                    UiText {
-                                        anchors.centerIn: parent
-                                        textFormat: Text.PlainText
-                                        text: String(srow.index + 1)
-                                        color: Commons.Color.popups.text
-                                        font.pixelSize: metrics.body
-                                        font.bold: true
+                                    id: srow
+                                    required property string modelData
+                                    required property int index
+                                    objectName: "suggestion"
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: srow.modelData
+                                    Accessible.onPressAction: root.pickSuggestion(srow.index + 1)
+                                    Keys.onReturnPressed: root.pickSuggestion(srow.index + 1)
+                                    Keys.onEnterPressed: root.pickSuggestion(srow.index + 1)
+                                    Keys.onSpacePressed: root.pickSuggestion(srow.index + 1)
+                                    border.width: srow.activeFocus ? Style.normalBorderWidth : 0
+                                    border.color: Commons.Color.accent
+                                    width: Math.min(sugg.width, Math.ceil(badge.width + Style.spacing.lg + stext.implicitWidth + Style.spacing.md))
+                                    height: Math.max(metrics.ctl, stext.implicitHeight + Style.spacing.xs * 2)
+                                    radius: metrics.radius
+                                    color: sma.containsMouse || srow.activeFocus ? Style.controlFill(false, true, Commons.Color.foreground, Commons.Color.accent) : "transparent"
+                                    Rectangle {
+                                        id: badge
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: Math.round(Style.space(20) * root.ts); height: width; radius: metrics.radius   // a key, not a dot
+                                        color: "transparent"   // monochrome badge: outline + number, no fill
+                                        border.width: Style.normalBorderWidth
+                                        border.color: Commons.Color.popups.text
+                                        UiText {
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: String(srow.index + 1)
+                                            color: Commons.Color.popups.text
+                                            font.pixelSize: metrics.body
+                                            font.bold: true
+                                        }
                                     }
+                                    UiText {
+                                        id: stext
+                                        anchors.left: badge.right; anchors.leftMargin: Style.spacing.lg
+                                        anchors.right: parent.right; anchors.rightMargin: Style.spacing.md
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        maximumLineCount: 2
+                                        elide: Text.ElideRight
+                                        mayCut: true
+                                        text: srow.modelData
+                                        color: Commons.Color.popups.text
+                                        font.pixelSize: metrics.subtitle
+                                    }
+                                    MouseArea { id: sma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.pickSuggestion(srow.index + 1) }
                                 }
-                                UiText {
-                                    id: stext
-                                    anchors.left: badge.right; anchors.leftMargin: Style.spacing.lg
-                                    anchors.right: parent.right; anchors.rightMargin: Style.spacing.md
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    textFormat: Text.PlainText
-                                    wrapMode: Text.Wrap
-                                    maximumLineCount: 2
-                                    elide: Text.ElideRight
-                                    mayCut: true
-                                    text: srow.modelData
-                                    color: Commons.Color.popups.text
-                                    font.pixelSize: metrics.subtitle
-                                }
-                                MouseArea { id: sma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.pickSuggestion(srow.index + 1) }
                             }
                         }
                     }
 
                     // NOW: who asked, the question, status, and the answer larger than the transcript.
                     readonly property real below: composer.height + langBox.height + Style.spacing.xs + sugg.height + Style.spacing.md * 2
-                    readonly property real avail: height - below - transcript.barHeight
+                    readonly property real avail: Math.max(0, height - below - transcript.barHeight)
+                    readonly property real room: root.tList ? Math.max(0, avail - transcript.least) : avail   // for NOW and the panel together
+                    readonly property real panelLeast: root.panel ? Math.min(itemsPanel.want, metrics.ctl * 3 + metrics.padY * 2) + Style.spacing.md : 0   // room for one item
                     NowCard {
                         id: nowPanel
                         objectName: "nowPanel"
                         daemon: backend
                         theme: metrics
-                        status: root.status
                         themedLinks: root.themedLinks
                         open: root.nowOpen
                         onToggled: root.nowOpen = !root.nowOpen
                         // Team mode: only for a typed question, above the items.
-                        visible: !root.team || (backend.now.turn >= 0 && !backend.now.automatic)
+                        visible: (!root.team || ((backend.now.turn >= 0 || !!backend.now.error) && !backend.now.automatic)) && (backend.connected || !!backend.now.error)   // away: only a failed answer and its Retry
                         anchors.bottom: sugg.top
                         anchors.bottomMargin: root.tEmpty ? Style.spacing.md + convo.avail - height : Style.spacing.md   // nothing to list: rise to the hint line
                         width: parent.width
-                        height: !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * (root.team ? 0.5 : 0.35)) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail
+                        height: Math.max(root.nowOpen ? Math.min(nowLeast, convo.avail) : nowWant, Math.min(convo.room - convo.panelLeast, !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * (root.team ? 0.5 : 0.35)) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail))
                     }
 
                     // Team meeting: replaces NOW. Last time drawer, "Earlier task?" callout, items by kind.
@@ -937,7 +965,7 @@ Item {
                         anchors.bottom: nowPanel.visible ? nowPanel.top : sugg.top
                         anchors.bottomMargin: Style.spacing.md
                         width: parent.width
-                        height: root.tList ? Math.min(want, nowPanel.visible ? !root.team ? convo.avail * 0.4 : Math.min(convo.avail * 0.45, Math.max(convo.avail * 0.25, metrics.ctl * 3 + metrics.padY * 2)) : convo.avail * 0.7) : Math.max(0, convo.avail - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0))   // team, beside an answer: a quarter, but room for one item
+                        height: root.tList ? Math.min(want, Math.max(0, convo.room - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0)), nowPanel.visible ? !root.team ? convo.avail * 0.4 : Math.min(convo.avail * 0.45, Math.max(convo.avail * 0.25, convo.panelLeast)) : convo.avail * 0.7) : Math.max(0, convo.avail - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0))   // team, beside an answer: a quarter, but room for one item
                     }
 
                     Transcript {
@@ -949,308 +977,352 @@ Item {
                         onToggled: root.transcriptOpen = !root.transcriptOpen
                         anchors.top: parent.top
                         width: parent.width
-                        height: root.tEmpty ? barHeight : (root.panel ? itemsPanel : nowPanel).y
+                        height: root.tEmpty ? barHeight : Math.max(0, (root.panel ? itemsPanel : nowPanel).y)
                     }
                 }
             }
 
-            Component {   // top of the Library's Settings tab: captioned cells, one control tall each
-                id: settingsControls
-                Column {   // the cells, then why a model list is empty
-                    id: scol
-                    width: parent ? parent.width : 0
-                Flow {
-                    id: sflow
-                    readonly property real cellW: Math.round(Style.space(240) * metrics.ts)
-                    width: scol.width
-                    spacing: metrics.gap
-                    bottomPadding: metrics.gap
-                    Cell {
-                        theme: metrics; width: sflow.cellW; label: backend.lockedLabel("chat_provider", "Chat provider")
-                        Select {
-                            objectName: "chatProvider"
-                            accessibleName: "Chat provider"
-                            theme: metrics; anchors.fill: parent
-                            enabled: !backend.isLocked("chat_provider")
-                            value: String(backend.settings.chat_provider || "")
-                            options: root.providers.filter(function(p) { return p.kind !== "speech"; }).map(function(p) { return { value: p.id, label: p.name || p.id }; })
-                            onChanged: function(v) { root.setProvider(false, v); }
-                        }
-                    }
-                    Cell {
-                        theme: metrics; width: sflow.cellW; label: backend.lockedLabel("chat_model", "Chat model")
-                        Select {   // typing filters the list
-                            objectName: "chatModel"
-                            accessibleName: "Chat model"
-                            searchable: true
-                            theme: metrics; anchors.fill: parent
-                            enabled: !backend.isLocked("chat_model")
-                            value: String(backend.settings.chat_model || "")
-                            options: root.models.map(function(m) { return String(m); })
-                            triggerLabel: "default"
-                            onChanged: function(v) { backend.setSetting("chat_model", v); }
-                        }
-                    }
-                    Cell {
-                        theme: metrics; width: sflow.cellW; label: "Other model id"
-                        Input {   // a model id the list does not have
-                            objectName: "customModel"
-                            accessibleName: "Other model id"
-                            ts: metrics.ts
-                            anchors.fill: parent
-                            placeholderText: "or type a model id"
-                            onAccepted: { if (text.trim() !== "") backend.setSetting("chat_model", text.trim()); text = ""; }
-                        }
-                    }
-                    Cell {   // automatic answers while a call is recorded
-                        theme: metrics; width: sflow.cellW; label: backend.lockedLabel("live_provider", "Live answers provider")
-                        Select {
-                            objectName: "liveProvider"
-                            accessibleName: "Live answers provider"
-                            theme: metrics; anchors.fill: parent
-                            enabled: !backend.isLocked("live_provider")
-                            value: String(backend.settings.live_provider || "")
-                            options: root.providers.filter(function(p) { return p.kind !== "speech"; }).map(function(p) { return { value: p.id, label: p.name || p.id }; })
-                            onChanged: function(v) { root.setProvider(true, v); }
-                        }
-                    }
-                    Cell {
-                        theme: metrics; width: sflow.cellW; label: backend.lockedLabel("live_model", "Live answers model")
-                        Select {
-                            objectName: "liveModel"
-                            accessibleName: "Live answers model"
-                            searchable: true
-                            theme: metrics; anchors.fill: parent
-                            enabled: !backend.isLocked("live_model")
-                            value: String(backend.settings.live_model || "")
-                            options: root.liveModels.map(function(m) { return String(m); })
-                            triggerLabel: "default"
-                            onChanged: function(v) { backend.setSetting("live_model", v); }
-                        }
-                    }
-                    Cell {
-                        theme: metrics; width: sflow.cellW; label: backend.lockedLabel("response_pace", "Pace")
-                        Select {
-                            objectName: "pace"
-                            accessibleName: "Pace"
-                            theme: metrics; anchors.fill: parent
-                            enabled: !backend.isLocked("response_pace")
-                            value: String(backend.settings.response_pace || "Balanced")
-                            options: root.paces
-                            onChanged: function(v) { backend.setSetting("response_pace", v); }
-                        }
-                    }
-                    Cell {
-                        theme: metrics; width: sflow.cellW; label: "No context"
-                        RowLayout {
-                            anchors.fill: parent
-                            Check { objectName: "noContext"; ts: metrics.ts; accessibleName: "No context"; Layout.alignment: Qt.AlignVCenter; checked: root.noContext; onToggled: root.noContext = !root.noContext }
-                        }
-                    }
-                    Cell {   // stop notes after N minutes with no sound, 0 = off
-                        theme: metrics; width: sflow.cellW
-                        label: backend.lockedLabel("inactivity_stop_minutes", Number(backend.settings.inactivity_stop_minutes) === 0 ? "Stop on silence: off" : "Stop after " + (backend.settings.inactivity_stop_minutes === undefined ? 10 : backend.settings.inactivity_stop_minutes) + " min of silence")
-                        PanelSlider {
-                            objectName: "inactivityMinutes"
-                            Accessible.role: Accessible.Slider; Accessible.name: "Stop after minutes of silence"; property string accName: "Stop after minutes of silence"
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width
-                            enabled: !backend.isLocked("inactivity_stop_minutes")
-                            minimum: 0; maximum: 240; step: 5; integer: true
-                            trackHeight: Math.max(4, Math.round(Style.spacing.controlHeight * 0.11 * metrics.ts))
-                            knobSize: Math.max(14, Math.round(Style.spacing.controlHeight * 0.38 * metrics.ts))
-                            value: backend.settings.inactivity_stop_minutes === undefined ? 10 : Number(backend.settings.inactivity_stop_minutes)
-                            trackColor: Qt.alpha(Commons.Color.popups.text, 0.2)
-                            fillColor: Commons.Color.popups.text
-                            knobColor: Commons.Color.popups.text
-                            onMoved: function(v) { var n = Math.round(v / 5) * 5; if (n !== Number(backend.settings.inactivity_stop_minutes)) backend.setSetting("inactivity_stop_minutes", n); }
-                        }
-                    }
-                    Cell {   // overlay text size, 80..160 % (Ctrl+= / Ctrl+- / Ctrl+0)
-                        theme: metrics; width: sflow.cellW; label: backend.lockedLabel("text_scale", "Text size " + Math.round(backend.textScale * 100) + "%")
-                        PanelSlider {
-                            objectName: "textSize"
-                            Accessible.role: Accessible.Slider; Accessible.name: "Text size"; property string accName: "Text size"
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width
-                            enabled: !backend.isLocked("text_scale")
-                            minimum: 80; maximum: 160; step: 10; integer: true
-                            trackHeight: Math.max(4, Math.round(Style.spacing.controlHeight * 0.11 * metrics.ts))
-                            knobSize: Math.max(14, Math.round(Style.spacing.controlHeight * 0.38 * metrics.ts))
-                            value: Math.round(backend.textScale * 100)
-                            trackColor: Qt.alpha(Commons.Color.popups.text, 0.2)
-                            fillColor: Commons.Color.popups.text
-                            knobColor: Commons.Color.popups.text
-                            onMoved: function(v) { var n = Math.round(v / 10) * 10; if (n !== Math.round(backend.textScale * 100)) backend.setSetting("text_scale", n); }
-                        }
-                    }
-                }
-                UiText { visible: root.modelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list chat models. " + root.modelsError + root.fix(root.chatProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
-                UiText { visible: root.liveModelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list live answer models. " + root.liveModelsError + root.fix(root.liveProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
-                Flow {
-                    width: parent.width
-                    spacing: metrics.gap
-                    bottomPadding: metrics.gap
-                    IconButton { objectName: "showLivePrompt"; ts: metrics.ts; text: "Show live prompt"; bordered: true; tooltipText: "Preview the full live answer prompt"; onClicked: root.openPromptPreview("live", null) }
-                    IconButton { objectName: "showRecapPrompt"; ts: metrics.ts; text: "Show recap prompt"; bordered: true; tooltipText: "Preview the full recap prompt"; onClicked: root.openPromptPreview("recap", null) }
-                }
+            // The Settings tab's own controls, by group (#255): captioned cells, one control tall each.
+            Component {   // then why a model list is empty
+                id: modelControls
                 Column {
-                    width: parent.width
-                    spacing: Style.spacing.xs
-                    bottomPadding: metrics.gap
-                    UiText {
-                        objectName: "voiceStatus"
+                    width: parent ? parent.width : 0
+                    Flow {
                         width: parent.width
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        text: backend.voiceEnrolling ? "Owner voice: recording (12 s)\u2026" : backend.voice.enrolled ? (root.voicePaused ? "Owner voice: enrolled (check paused)" : "Owner voice: enrolled") : "Owner voice: not enrolled"
-                        color: Commons.Color.popups.text
-                        font.pixelSize: metrics.body
-                        font.bold: true
-                    }
-                    UiText {
-                        objectName: "voiceSentence"
-                        visible: backend.voiceEnrolling || !backend.voice.enrolled
-                        width: parent.width
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        text: "The quick brown fox jumps over the lazy dog while I read this sentence at my usual pace. In our next meeting we will review the plan, agree on the dates and write down who does what."
-                        color: Commons.Color.popups.text
-                        opacity: metrics.dim
-                        font.italic: true
-                        font.pixelSize: metrics.caption
-                    }
-                    UiText {
-                        objectName: "voiceError"
-                        visible: backend.voiceError !== ""
-                        width: parent.width
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        text: "Error: " + backend.voiceError
-                        color: Commons.Color.popups.text
-                        font.pixelSize: metrics.caption
-                    }
-                    RowLayout {
-                        width: parent.width
-                        height: metrics.ctl
                         spacing: metrics.gap
-                        IconButton {
-                            objectName: "voiceRecord"
-                            ts: metrics.ts
-                            Layout.alignment: Qt.AlignVCenter
-                            visible: !backend.voice.enrolled
-                            enabled: !backend.voiceEnrolling && !backend.recording
-                            opacity: enabled ? 1 : 0.5
-                            text: "Record my voice"
-                            onClicked: backend.enrollVoice()
-                        }
-                        IconButton {
-                            objectName: "voiceRecordAgain"
-                            ts: metrics.ts
-                            Layout.alignment: Qt.AlignVCenter
-                            visible: backend.voice.enrolled === true
-                            enabled: !backend.voiceEnrolling && !backend.recording
-                            opacity: enabled ? 1 : 0.5
-                            text: "Record again"
-                            onClicked: backend.enrollVoice()
-                        }
-                        IconButton {
-                            objectName: "voiceDelete"
-                            ts: metrics.ts
-                            Layout.alignment: Qt.AlignVCenter
-                            visible: backend.voice.enrolled === true
-                            enabled: !backend.voiceEnrolling
-                            opacity: enabled ? 1 : 0.5
-                            text: "Delete"
-                            onClicked: backend.deleteVoice()
-                        }
-                        UiText {
-                            Layout.alignment: Qt.AlignVCenter
-                            textFormat: Text.PlainText
-                            text: backend.lockedLabel("voice_check_paused", "Pause check")
-                            color: Commons.Color.popups.text
-                            font.pixelSize: metrics.body
-                        }
-                        Check {
-                            objectName: "voicePause"
-                            ts: metrics.ts
-                            accessibleName: "Pause check"
-                            Layout.alignment: Qt.AlignVCenter
-                            enabled: !backend.isLocked("voice_check_paused")
-                            checked: root.voicePaused
-                            onToggled: backend.setVoicePaused(!root.voicePaused)
-                        }
-                        Item { Layout.fillWidth: true }
-                    }
-                    RowLayout {
-                        width: parent.width
-                        height: metrics.ctl
-                        spacing: metrics.gap
-                        UiText {
-                            Layout.alignment: Qt.AlignVCenter
-                            textFormat: Text.PlainText
-                            text: backend.lockedLabel("voice_commands", "Voice commands")
-                            color: Commons.Color.popups.text
-                            font.pixelSize: metrics.body
-                        }
-                        Check {
-                            objectName: "voiceCommandsToggle"
-                            ts: metrics.ts
-                            accessibleName: "Voice commands"
-                            Layout.alignment: Qt.AlignVCenter
-                            enabled: !backend.isLocked("voice_commands") && backend.voice.enrolled === true && !root.voicePaused
-                            checked: backend.settings.voice_commands === true
-                            onToggled: {
-                                var next = backend.settings.voice_commands !== true;
-                                backend.setSetting("voice_commands", next, function(r) {
-                                    root.voiceCmdError = r.ok ? "" : String(r.error || "Could not update voice commands.");
-                                });
+                        bottomPadding: metrics.gap
+                        Cell {
+                            theme: metrics; width: root.settingsCell; label: backend.lockedLabel("chat_provider", "Chat provider")
+                            Select {
+                                objectName: "chatProvider"
+                                accessibleName: "Chat provider"
+                                theme: metrics; anchors.fill: parent
+                                enabled: !backend.isLocked("chat_provider")
+                                value: String(backend.settings.chat_provider || "")
+                                options: root.providers.filter(function(p) { return p.kind !== "speech"; }).map(function(p) { return { value: p.id, label: p.name || p.id }; })
+                                onChanged: function(v) { root.setProvider(false, v); }
                             }
                         }
-                        UiText {
-                            Layout.alignment: Qt.AlignVCenter
-                            textFormat: Text.PlainText
-                            text: backend.lockedLabel("voice_command_phrase", "Phrase")
-                            color: Commons.Color.popups.text
-                            font.pixelSize: metrics.body
+                        Cell {
+                            theme: metrics; width: root.settingsCell; label: backend.lockedLabel("chat_model", "Chat model")
+                            Select {   // typing filters the list
+                                objectName: "chatModel"
+                                accessibleName: "Chat model"
+                                searchable: true
+                                theme: metrics; anchors.fill: parent
+                                enabled: !backend.isLocked("chat_model")
+                                value: String(backend.settings.chat_model || "")
+                                options: root.models.map(function(m) { return String(m); })
+                                triggerLabel: "default"
+                                onChanged: function(v) { backend.setSetting("chat_model", v); }
+                            }
                         }
-                        Input {
-                            id: voicePhraseInput
-                            objectName: "voiceCommandPhrase"
-                            accessibleName: "Voice command phrase"
-                            ts: metrics.ts
-                            Layout.fillWidth: true
-                            Layout.alignment: Qt.AlignVCenter
-                            enabled: !backend.isLocked("voice_command_phrase")
-                            text: String(backend.settings.voice_command_phrase !== undefined ? backend.settings.voice_command_phrase : "hey meeting")
-                            placeholderText: "hey meeting"
-                            onEditingFinished: {
-                                var cur = String(backend.settings.voice_command_phrase !== undefined ? backend.settings.voice_command_phrase : "hey meeting");
-                                if (text !== cur) backend.setSetting("voice_command_phrase", text);
+                        Cell {
+                            theme: metrics; width: root.settingsCell; label: "Other model id"
+                            Input {   // a model id the list does not have
+                                objectName: "customModel"
+                                accessibleName: "Other model id"
+                                enabled: !backend.isLocked("chat_model")
+                                ts: metrics.ts
+                                anchors.fill: parent
+                                placeholderText: "or type a model id"
+                                onAccepted: { if (text.trim() !== "") backend.setSetting("chat_model", text.trim()); text = ""; }
+                            }
+                        }
+                        Cell {   // automatic answers while a call is recorded
+                            theme: metrics; width: root.settingsCell; label: backend.lockedLabel("live_provider", "Live answers provider")
+                            Select {
+                                objectName: "liveProvider"
+                                accessibleName: "Live answers provider"
+                                theme: metrics; anchors.fill: parent
+                                enabled: !backend.isLocked("live_provider")
+                                value: String(backend.settings.live_provider || "")
+                                options: root.providers.filter(function(p) { return p.kind !== "speech"; }).map(function(p) { return { value: p.id, label: p.name || p.id }; })
+                                onChanged: function(v) { root.setProvider(true, v); }
+                            }
+                        }
+                        Cell {
+                            theme: metrics; width: root.settingsCell; label: backend.lockedLabel("live_model", "Live answers model")
+                            Select {
+                                objectName: "liveModel"
+                                accessibleName: "Live answers model"
+                                searchable: true
+                                theme: metrics; anchors.fill: parent
+                                enabled: !backend.isLocked("live_model")
+                                value: String(backend.settings.live_model || "")
+                                options: root.liveModels.map(function(m) { return String(m); })
+                                triggerLabel: "default"
+                                onChanged: function(v) { backend.setSetting("live_model", v); }
                             }
                         }
                     }
-                    UiText {
-                        objectName: "voiceCommandReason"
-                        visible: text !== ""
+                    ErrorText { visible: root.modelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list chat models. " + root.modelsError + root.fix(root.chatProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
+                    ErrorText { visible: root.liveModelsError !== ""; width: parent.width; textFormat: Text.PlainText; wrapMode: Text.Wrap; text: "Error: could not list live answer models. " + root.liveModelsError + root.fix(root.liveProvider); color: Commons.Color.popups.text; font.pixelSize: metrics.caption }
+                }
+            }
+            Component {   // how answers are made, and the prompts
+                id: answerControls
+                Column {
+                    width: parent ? parent.width : 0
+                    Flow {
                         width: parent.width
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        text: {
-                            var reason = !backend.voice.enrolled ? "Enroll your voice before turning on voice commands." : (root.voicePaused ? "Resume the voice check before turning on voice commands." : root.voiceCmdError);
-                            return (reason !== "" ? reason + " " : "") + "Commands need about 1.5 seconds of clear speech. In testing, about 1 in 20 commands from the enrolled speaker were missed.";
+                        spacing: metrics.gap
+                        bottomPadding: metrics.gap
+                        Cell {
+                            theme: metrics; width: root.settingsCell; label: backend.lockedLabel("response_pace", "Pace")
+                            Select {
+                                objectName: "pace"
+                                accessibleName: "Pace"
+                                theme: metrics; anchors.fill: parent
+                                enabled: !backend.isLocked("response_pace")
+                                value: String(backend.settings.response_pace || "Balanced")
+                                options: root.paces
+                                onChanged: function(v) { backend.setSetting("response_pace", v); }
+                            }
                         }
-                        color: Commons.Color.popups.text
-                        opacity: metrics.dim
-                        font.pixelSize: metrics.caption
+                        Cell {
+                            theme: metrics; width: root.settingsCell; label: "No context"
+                            RowLayout {
+                                anchors.fill: parent
+                                Check { objectName: "noContext"; ts: metrics.ts; accessibleName: "No context"; Layout.alignment: Qt.AlignVCenter; checked: root.noContext; onToggled: root.noContext = !root.noContext }
+                            }
+                        }
+                    }
+                    Flow {
+                        width: parent.width
+                        spacing: metrics.gap
+                        bottomPadding: metrics.gap
+                        IconButton { objectName: "showLivePrompt"; ts: metrics.ts; text: "Show live prompt"; bordered: true; tooltipText: "Preview the full live answer prompt"; onClicked: root.openPromptPreview("live", null) }
+                        IconButton { objectName: "showRecapPrompt"; ts: metrics.ts; text: "Show recap prompt"; bordered: true; tooltipText: "Preview the full recap prompt"; onClicked: root.openPromptPreview("recap", null) }
                     }
                 }
+            }
+            Component {   // when a recording stops by itself
+                id: recordControls
+                Column {
+                    width: parent ? parent.width : 0
+                    Flow {
+                        width: parent.width
+                        spacing: metrics.gap
+                        bottomPadding: metrics.gap
+                        Cell {   // stop notes after N minutes with no sound, 0 = off
+                            theme: metrics; width: root.settingsCell
+                            label: backend.lockedLabel("inactivity_stop_minutes", Number(backend.settings.inactivity_stop_minutes) === 0 ? "Stop on silence: off" : "Stop after " + (backend.settings.inactivity_stop_minutes === undefined ? 10 : backend.settings.inactivity_stop_minutes) + " min of silence")
+                            PanelSlider {
+                                objectName: "inactivityMinutes"
+                                Accessible.role: Accessible.Slider; Accessible.name: "Stop after minutes of silence"; property string accName: "Stop after minutes of silence"
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                enabled: !backend.isLocked("inactivity_stop_minutes")
+                                minimum: 0; maximum: 240; step: 5; integer: true
+                                trackHeight: Math.max(4, Math.round(Style.spacing.controlHeight * 0.11 * metrics.ts))
+                                knobSize: Math.max(14, Math.round(Style.spacing.controlHeight * 0.38 * metrics.ts))
+                                value: backend.settings.inactivity_stop_minutes === undefined ? 10 : Number(backend.settings.inactivity_stop_minutes)
+                                trackColor: Qt.alpha(Commons.Color.popups.text, 0.2)
+                                fillColor: Commons.Color.popups.text
+                                knobColor: Commons.Color.popups.text
+                                onMoved: function(v) { var n = Math.round(v / 5) * 5; if (n !== Number(backend.settings.inactivity_stop_minutes)) backend.setSetting("inactivity_stop_minutes", n); }
+                            }
+                        }
+                    }
+                }
+            }
+            Component {   // the owner's voice and voice commands
+                id: voiceControls
+                Column {
+                    width: parent ? parent.width : 0
+                    Column {
+                        width: parent.width
+                        spacing: Style.spacing.xs
+                        bottomPadding: metrics.gap
+                        UiText {
+                            objectName: "voiceStatus"
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: backend.voiceEnrolling ? "Owner voice: recording (12 s)\u2026" : backend.voice.enrolled ? (root.voicePaused ? "Owner voice: enrolled (check paused)" : "Owner voice: enrolled") : "Owner voice: not enrolled"
+                            color: Commons.Color.popups.text
+                            font.pixelSize: metrics.body
+                            font.bold: true
+                        }
+                        UiText {
+                            objectName: "voiceSentence"
+                            visible: backend.voiceEnrolling || !backend.voice.enrolled
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: "The quick brown fox jumps over the lazy dog while I read this sentence at my usual pace. In our next meeting we will review the plan, agree on the dates and write down who does what."
+                            color: Commons.Color.popups.text
+                            opacity: metrics.dim
+                            font.italic: true
+                            font.pixelSize: metrics.caption
+                        }
+                        ErrorText {
+                            objectName: "voiceError"
+                            visible: backend.voiceError !== ""
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: "Error: " + backend.voiceError
+                            color: Commons.Color.popups.text
+                            font.pixelSize: metrics.caption
+                        }
+                        RowLayout {
+                            width: parent.width
+                            height: metrics.ctl
+                            spacing: metrics.gap
+                            IconButton {
+                                bordered: true
+                                objectName: "voiceRecord"
+                                ts: metrics.ts
+                                Layout.alignment: Qt.AlignVCenter
+                                visible: !backend.voice.enrolled
+                                enabled: !backend.voiceEnrolling && !backend.recording
+                                opacity: enabled ? 1 : 0.5
+                                text: "Record my voice"
+                                onClicked: backend.enrollVoice()
+                            }
+                            IconButton {
+                                bordered: true
+                                objectName: "voiceRecordAgain"
+                                ts: metrics.ts
+                                Layout.alignment: Qt.AlignVCenter
+                                visible: backend.voice.enrolled === true
+                                enabled: !backend.voiceEnrolling && !backend.recording
+                                opacity: enabled ? 1 : 0.5
+                                text: "Record again"
+                                onClicked: backend.enrollVoice()
+                            }
+                            IconButton {
+                                bordered: true
+                                objectName: "voiceDelete"
+                                ts: metrics.ts
+                                Layout.alignment: Qt.AlignVCenter
+                                visible: backend.voice.enrolled === true
+                                enabled: !backend.voiceEnrolling
+                                opacity: enabled ? 1 : 0.5
+                                text: "Delete"
+                                onClicked: backend.deleteVoice()
+                            }
+                            UiText {
+                                Layout.alignment: Qt.AlignVCenter
+                                textFormat: Text.PlainText
+                                text: backend.lockedLabel("voice_check_paused", "Pause check")
+                                color: Commons.Color.popups.text
+                                font.pixelSize: metrics.body
+                            }
+                            Check {
+                                objectName: "voicePause"
+                                ts: metrics.ts
+                                accessibleName: "Pause check"
+                                Layout.alignment: Qt.AlignVCenter
+                                enabled: !backend.isLocked("voice_check_paused")
+                                checked: root.voicePaused
+                                onToggled: backend.setVoicePaused(!root.voicePaused)
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+                        RowLayout {
+                            width: parent.width
+                            height: metrics.ctl
+                            spacing: metrics.gap
+                            UiText {
+                                Layout.alignment: Qt.AlignVCenter
+                                textFormat: Text.PlainText
+                                text: backend.lockedLabel("voice_commands", "Voice commands")
+                                color: Commons.Color.popups.text
+                                font.pixelSize: metrics.body
+                            }
+                            Check {
+                                objectName: "voiceCommandsToggle"
+                                ts: metrics.ts
+                                accessibleName: "Voice commands"
+                                Layout.alignment: Qt.AlignVCenter
+                                enabled: !backend.isLocked("voice_commands") && backend.voice.enrolled === true && !root.voicePaused
+                                checked: backend.settings.voice_commands === true
+                                onToggled: {
+                                    var next = backend.settings.voice_commands !== true;
+                                    backend.setSetting("voice_commands", next, function(r) {
+                                        root.voiceCmdError = r.ok ? "" : String(r.error || "Could not update voice commands.");
+                                    });
+                                }
+                            }
+                            UiText {
+                                Layout.alignment: Qt.AlignVCenter
+                                textFormat: Text.PlainText
+                                text: backend.lockedLabel("voice_command_phrase", "Phrase")
+                                color: Commons.Color.popups.text
+                                font.pixelSize: metrics.body
+                            }
+                            Input {
+                                id: voicePhraseInput
+                                objectName: "voiceCommandPhrase"
+                                accessibleName: "Voice command phrase"
+                                ts: metrics.ts
+                                Layout.fillWidth: true
+                                Layout.alignment: Qt.AlignVCenter
+                                enabled: !backend.isLocked("voice_command_phrase")
+                                text: String(backend.settings.voice_command_phrase !== undefined ? backend.settings.voice_command_phrase : "hey meeting")
+                                placeholderText: "hey meeting"
+                                onEditingFinished: {
+                                    var cur = String(backend.settings.voice_command_phrase !== undefined ? backend.settings.voice_command_phrase : "hey meeting");
+                                    if (text !== cur) backend.setSetting("voice_command_phrase", text);
+                                }
+                            }
+                        }
+                        UiText {
+                            objectName: "voiceCommandReason"
+                            visible: text !== ""
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: {
+                                var reason = !backend.voice.enrolled ? "Enroll your voice before turning on voice commands." : (root.voicePaused ? "Resume the voice check before turning on voice commands." : root.voiceCmdError);
+                                return (reason !== "" ? reason + " " : "") + "Commands need about 1.5 seconds of clear speech. In testing, about 1 in 20 commands from the enrolled speaker were missed.";
+                            }
+                            color: Commons.Color.popups.text
+                            opacity: metrics.dim
+                            font.pixelSize: metrics.caption
+                        }
+                    }
+                }
+            }
+            Component {   // the look
+                id: windowControls
+                Column {
+                    width: parent ? parent.width : 0
+                    Flow {
+                        width: parent.width
+                        spacing: metrics.gap
+                        bottomPadding: metrics.gap
+                        Cell {   // overlay text size, 80..160 % (Ctrl+= / Ctrl+- / Ctrl+0)
+                            theme: metrics; width: root.settingsCell; label: backend.lockedLabel("text_scale", "Text size " + Math.round(backend.textScale * 100) + "%")
+                            PanelSlider {
+                                objectName: "textSize"
+                                Accessible.role: Accessible.Slider; Accessible.name: "Text size"; property string accName: "Text size"
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                enabled: !backend.isLocked("text_scale")
+                                minimum: 80; maximum: 160; step: 10; integer: true
+                                trackHeight: Math.max(4, Math.round(Style.spacing.controlHeight * 0.11 * metrics.ts))
+                                knobSize: Math.max(14, Math.round(Style.spacing.controlHeight * 0.38 * metrics.ts))
+                                value: Math.round(backend.textScale * 100)
+                                trackColor: Qt.alpha(Commons.Color.popups.text, 0.2)
+                                fillColor: Commons.Color.popups.text
+                                knobColor: Commons.Color.popups.text
+                                onMoved: function(v) { var n = Math.round(v / 10) * 10; if (n !== Math.round(backend.textScale * 100)) backend.setSetting("text_scale", n); }
+                            }
+                        }
+                    }
                 }
             }
 
             // Scrollable preview of a chip or a sent reference.
             Rectangle {
+                id: sheet
                 visible: root.previewText !== "" && !root.compact   // kept for the full view
+                // it takes the keys: Enter or a digit must not send what is behind it
+                onVisibleChanged: if (visible) sheet.forceActiveFocus(); else if (!root.library && !root.compact) Qt.callLater(function() { composer.focusInput(); })
                 anchors.fill: parent
                 anchors.margins: Style.space(40)
                 color: root.solid
@@ -1269,7 +1341,7 @@ Item {
                         font.pixelSize: metrics.body
                     }
                 }
-                IconButton { ts: root.ts; anchors.top: parent.top; anchors.right: parent.right; text: "Close"; tooltipText: "Close the preview"; onClicked: root.previewText = "" }
+                IconButton { bordered: true; ts: root.ts; anchors.top: parent.top; anchors.right: parent.right; text: "Close"; tooltipText: "Close the preview"; onClicked: root.previewText = "" }
             }
 
             // Read-only scrollable prompt preview dialog (recipes and AI settings).
@@ -1303,14 +1375,14 @@ Item {
                             font.pixelSize: metrics.subtitle
                             font.bold: true
                         }
-                        IconButton { objectName: "promptPreviewClose"; ts: metrics.ts; Layout.alignment: Qt.AlignVCenter; text: "Close"; tooltipText: "Close prompt preview"; onClicked: root.promptPreviewOpen = false }
+                        IconButton { bordered: true; objectName: "promptPreviewClose"; ts: metrics.ts; Layout.alignment: Qt.AlignVCenter; text: "Close"; tooltipText: "Close prompt preview"; onClicked: root.promptPreviewOpen = false }
                     }
                     ScrollView {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
                         contentWidth: availableWidth
-                        UiText {
+                        ErrorText {
                             objectName: "promptPreviewText"
                             width: card.width - Style.space(120)
                             textFormat: Text.PlainText

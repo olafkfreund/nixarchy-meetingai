@@ -10,6 +10,13 @@ impl Daemon {
         CalendarRunning(self.clone())
     }
 
+    /// Whether the calendar tool answers with an event list; for `doctor`. Changes nothing.
+    pub(super) async fn calendar_works(&self) -> bool {
+        super::calendar::fetch(&self.gog_program, now_ms())
+            .await
+            .is_some_and(|out| super::calendar::starts(&out).is_some())
+    }
+
     pub async fn calendar_refresh(self: &Arc<Self>, idle_only: bool) {
         let _running = self.calendar_running();
         if let Some(spans) = self.calendar_lookup(idle_only).await {
@@ -116,7 +123,7 @@ impl Daemon {
         let now = now_ms();
         let (enabled, lookup) = {
             let mut g = self.inner.lock();
-            g.settings = Settings::load(&g.db).unwrap_or_default();
+            g.reload_settings();
             if idle_only && g.recording.is_some() {
                 return None;
             }
@@ -784,6 +791,11 @@ impl Daemon {
         let _serial = self.notes.lock().await;
         let mut guard = self.inner.lock();
         let g = &mut *guard;
+        // A split moves stored lines only. The marks stay, for when it is next recorded and stopped.
+        if g.unsaved.waiting(meeting) {
+            tracing::warn!(event = "split_skipped", reason = "unsaved lines");
+            return Vec::new();
+        }
         let c = g.db.connection();
         // Keep as one may have removed one while the events were fetched.
         let now = meetings::boundaries(c, meeting).unwrap_or_default();
@@ -1016,7 +1028,10 @@ impl Daemon {
 
     /// Stop recording (finishing the meeting), then ask the server to exit.
     pub fn quit(self: &Arc<Self>) {
-        self.quitting.store(true, Ordering::Release);
+        // Only the first call: a second one would exit before the first has told what was lost.
+        if self.quitting.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let me = self.clone();
         tokio::spawn(async move {
             {
@@ -1037,6 +1052,7 @@ impl Daemon {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            me.quit_unsaved().await;
             me.shutdown.notify_one();
         });
     }

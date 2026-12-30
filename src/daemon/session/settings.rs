@@ -40,7 +40,7 @@ impl Daemon {
         match super::nix_settings::apply(&g.db, &nix) {
             Ok(locked) => {
                 *self.locked.lock() = locked;
-                g.settings = Settings::load(&g.db).unwrap_or_default();
+                g.reload_settings();
             }
             Err(error) => tracing::warn!(%error, "could not apply Nix settings"),
         }
@@ -526,7 +526,7 @@ impl Daemon {
                     return Err(locked_error(&key));
                 }
                 Settings::set(&g.db, &key, &text).map_err(|e| e.to_string())?;
-                g.settings = Settings::load(&g.db).unwrap_or_default();
+                g.reload_settings();
             }
             None => {
                 let mode = store::listen_modes(g.db.connection())

@@ -23,6 +23,25 @@ Item {
     readonly property string iDown: String.fromCodePoint(0xf0140)
     readonly property string iRight: String.fromCodePoint(0xf0142)
 
+    // The log's columns. Widths follow the font; with too little left for the text, time and speaker stand above it.
+    FontMetrics { id: fm; font.family: Style.font.family; font.pixelSize: root.theme.bodySmall }
+    // TextMetrics, not fm.advanceWidth(): a function's result does not follow a new text size
+    TextMetrics { id: timeTm; font: fm.font; text: "0:00:00" }
+    TextMetrics { id: nameTm; font.family: Style.font.family; font.pixelSize: root.theme.bodySmall; font.bold: true; text: "0".repeat(14) }
+    TextMetrics { id: leastTm; font: fm.font; text: "0".repeat(40) }
+    readonly property real colGap: Math.round(Style.space(10) * root.theme.ts)
+    readonly property real timeW: Math.ceil(timeTm.advanceWidth)
+    readonly property real nameW: Math.ceil(nameTm.advanceWidth)
+    readonly property real textX: root.timeW + root.nameW + root.colGap * 2
+    readonly property real textW: Math.floor(root.width - root.textX - root.theme.ctl - root.colGap)   // the row's button stands at the end
+    readonly property bool folded: root.textW < leastTm.advanceWidth
+    readonly property real lineH: Math.ceil(fm.height * root.theme.leading)
+    readonly property real lineTop: Math.max(0, Math.round((root.theme.ctl - root.lineH) / 2))   // the first line stands level with the row's button
+
+    // What the parent leaves the list at least, below the toggle: one speaker and two lines (#254). From font sizes only, never from
+    // this item's own height, which hangs on the cards below.
+    readonly property real least: (root.folded ? root.theme.ctl + Style.spacing.xs : root.lineTop * 2) + root.lineH * 2 + Style.spacing.md + (root.daemon.viewingPast ? backBtn.height + Style.spacing.xs : 0)
+
     Row {   // transcript toggle
         id: tbar
         anchors.top: parent.top
@@ -31,7 +50,7 @@ Item {
 
     UiText {   // nothing yet: one line under the toggle, and NOW moves up to it
         id: hint
-        visible: root.open && root.daemon.transcript.count === 0
+        visible: root.open && root.daemon.connected && root.daemon.transcript.count === 0
         anchors { left: parent.left; right: parent.right; top: tbar.bottom; topMargin: Style.spacing.xs }
         textFormat: Text.PlainText
         text: root.daemon.recording ? "Listening for speech\u2026" : "Press record to start"
@@ -63,7 +82,7 @@ Item {
     }
 
     Item {
-        visible: root.open
+        visible: root.open && root.height > tbar.height + Style.spacing.md   // the smallest window at large text has no room
         anchors { top: tbar.bottom; left: parent.left; right: parent.right; bottom: parent.bottom; bottomMargin: Style.spacing.md }
         IconButton {   // the rows are a window around a searched line; live lines are only counted
             id: backBtn
@@ -83,7 +102,7 @@ Item {
             property real fitH: 0
             height: Math.min(fitH, parent.height - (backBtn.visible ? backBtn.height + Style.spacing.xs : 0))
             clip: true
-            spacing: root.theme.section
+            spacing: Style.space(2)   // a row is a control tall already
             model: root.daemon.transcript
             property bool follow: true
             // Exact bottom; positionViewAtEnd works from estimated delegate heights.
@@ -108,6 +127,7 @@ Item {
                 required property string heard
                 required property bool bookmarked
                 required property bool shortened
+                required property string unsaved   // not stored yet (#242)
                 required property bool flash
                 property bool expanded: false
                 property bool editing: false
@@ -116,60 +136,107 @@ Item {
                 readonly property bool actionable: lineId !== "" && !partial && !answer
                 readonly property bool renamable: who === "system" && speakerKey !== "" && !partial
                 readonly property bool answer: who === "answer"
-                readonly property bool mine: who === "mic" || who === "asked"
-                readonly property bool bubble: who === "mic" || who === "system" || who === "room" || who === "asked"
-                readonly property string label: who === "asked" ? "You · Asked" : who === "mic" ? "You · Spoke" : who === "room" ? "Room" : (speaker !== "" ? speaker : "Them")
-                readonly property string stamp: !partial && t0 >= 0 && who !== "asked" ? " \u00b7 " + root.daemon.fmtTime(t0) : ""
+                readonly property bool said: who === "mic" || who === "system" || who === "room" || who === "asked"
+                readonly property string label: who === "asked" ? "You asked" : who === "mic" ? "You" : who === "room" ? "Room" : (speaker !== "" ? speaker : "Them")
+                readonly property string stamp: !partial && t0 >= 0 && who !== "asked" ? root.daemon.fmtTime(t0) : ""
                 readonly property string shown: root.daemon.stripCites(body, citeMax, citeNotes)
                 width: ListView.view.width
-                height: answer ? card2.height : bubble ? bub.height : err.implicitHeight
+                height: answer ? card2.height : said ? logRow.height : err.implicitHeight
                 // Markdown and line height settle after layout; keep the end pinned while following.
                 onHeightChanged: Qt.callLater(tlist.toEnd)
-                Rectangle {   // flat, borderless bubble
-                    id: bub
-                    visible: row.bubble
-                    x: row.mine ? row.width - width : 0
-                    width: Math.min(row.width * 0.8, Math.max(btxt.implicitWidth, hdr.implicitWidth, row.more ? acts.implicitWidth : 0, row.editing || row.correcting ? Style.space(160) * root.theme.ts : 0) + root.theme.padX * 1.5)
-                    height: bcol.implicitHeight + root.theme.padY * 1.5
+                Rectangle {   // one line of the talk: time, speaker, text (#254); the frame only marks a line that was jumped to
+                    id: logRow
+                    objectName: "logRow"
+                    visible: row.said
+                    width: parent.width
+                    height: Math.ceil(lcol.y + lcol.implicitHeight + (root.folded ? Style.spacing.xs : root.lineTop))
                     radius: root.theme.radius
                     border.width: row.flash ? 2 : 0
                     border.color: Commons.Color.accent
-                    color: row.mine ? Qt.alpha(Commons.Color.accent, 0.14) : Qt.alpha(Commons.Color.foreground, 0.06)
+                    color: "transparent"
+                    // While the start of a long line is scrolled away, its speaker stays at the top of the list.
+                    readonly property real stick: Math.round(Math.max(0, Math.min(tlist.contentY - row.y, logRow.height - root.theme.ctl)))
+                    Rectangle { visible: root.folded && logRow.stick > 0; z: 1; y: logRow.stick; width: parent.width; height: root.theme.ctl; color: Commons.Color.popups.background }   // the text goes under it
+                    UiText {
+                        id: rowTime
+                        z: 2
+                        objectName: "rowTime"
+                        visible: text !== ""
+                        y: root.lineTop + logRow.stick
+                        width: root.folded ? implicitWidth : root.timeW
+                        horizontalAlignment: Text.AlignRight
+                        textFormat: Text.PlainText
+                        text: row.stamp
+                        color: Commons.Color.popups.text
+                        opacity: root.theme.dim
+                        font.pixelSize: root.theme.bodySmall
+                        lineHeight: root.theme.leading
+                    }
+                    UiText {
+                        id: blabel
+                        objectName: "bubbleLabel"
+                        x: !root.folded ? root.timeW + root.colGap : rowTime.visible ? rowTime.width + root.colGap : 0
+                        y: root.lineTop + logRow.stick
+                        z: 2
+                        width: Math.min(Math.ceil(implicitWidth), root.nameW)
+                        elide: Text.ElideRight
+                        mayCut: true   // a long name; the hint has it in full
+                        textFormat: Text.PlainText
+                        text: row.label
+                        color: Commons.Color.popups.text
+                        font.pixelSize: root.theme.bodySmall
+                        lineHeight: root.theme.leading
+                        font.bold: true
+                        font.underline: row.renamable && lmouse.containsMouse
+                        Accessible.role: row.renamable ? Accessible.Button : Accessible.StaticText
+                        Accessible.name: row.renamable ? "Rename " + row.label : row.label
+                        Accessible.onPressAction: { if (row.renamable) row.editing = true; }
+                        MouseArea {
+                            id: lmouse
+                            objectName: "renameLabel"
+                            readonly property string tip: [blabel.truncated ? row.label : "", row.renamable && row.speakerKey === "them" ? "All remote speakers (this engine does not tell them apart)" : ""].filter(function(h) { return h !== ""; }).join("\n")
+                            anchors.fill: parent
+                            enabled: row.renamable || blabel.truncated
+                            hoverEnabled: true
+                            cursorShape: row.renamable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            onClicked: { if (row.renamable) { row.more = false; row.editing = true; } }
+                            ToolTip.visible: containsMouse && tip !== ""
+                            ToolTip.text: tip
+                        }
+                    }
+                    IconButton {
+                        objectName: "rowMore"
+                        visible: row.actionable
+                        anchors.right: parent.right
+                        y: logRow.stick; z: 2
+                        ts: root.theme.ts
+                        text: "\u22ef"
+                        Accessible.name: "more"
+                        tooltipText: "Correct, bookmark or ask about this line"
+                        onClicked: { row.more = !row.more; row.correcting = false; }
+                    }
                     Column {
-                        id: bcol
-                        x: root.theme.padX * 0.75; y: root.theme.padY * 0.75
-                        width: parent.width - root.theme.padX * 1.5
+                        id: lcol
+                        x: root.folded ? 0 : root.textX
+                        y: root.folded ? root.theme.ctl : root.lineTop
+                        width: root.folded ? parent.width : root.textW
                         spacing: Style.space(3)
-                        Row {
-                            id: hdr
-                            visible: !row.editing
-                            spacing: Style.spacing.xs
-                            UiText {
-                                id: blabel
-                                objectName: "bubbleLabel"
-                                anchors.verticalCenter: parent.verticalCenter
-                                textFormat: Text.PlainText
-                                text: row.label + row.stamp
-                                color: Commons.Color.popups.text
-                                opacity: root.theme.dim
-                                font.pixelSize: root.theme.caption
-                                font.bold: true
-                                font.underline: row.renamable && lmouse.containsMouse
-                                Accessible.role: row.renamable ? Accessible.Button : Accessible.StaticText
-                                Accessible.name: row.renamable ? "Rename " + row.label : text
-                                Accessible.onPressAction: { if (row.renamable) row.editing = true; }
-                                MouseArea {
-                                    id: lmouse
-                                    objectName: "renameLabel"
-                                    anchors.fill: parent
-                                    enabled: row.renamable
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: { row.more = false; row.editing = true; }
-                                    ToolTip.visible: containsMouse && row.speakerKey === "them"
-                                    ToolTip.text: "All remote speakers (this engine does not tell them apart)"
-                                }
-                            }
+                        UiText {
+                            id: btxt
+                            objectName: "rowText"
+                            visible: !row.correcting
+                            width: parent.width
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: row.body
+                            color: Commons.Color.popups.text
+                            font.italic: row.partial
+                            font.pixelSize: root.theme.bodySmall
+                            lineHeight: root.theme.leading
+                        }
+                        Row {   // only what is true of this line
+                            visible: row.bookmarked || row.unsaved !== "" || row.edited
+                            spacing: Style.spacing.md
                             UiText {
                                 objectName: "bookmarkStar"
                                 visible: row.bookmarked
@@ -180,6 +247,19 @@ Item {
                                 font.pixelSize: root.theme.caption
                                 Accessible.role: Accessible.StaticText
                                 Accessible.name: "Bookmarked"
+                            }
+                            UiText {
+                                objectName: "unsavedMark"
+                                visible: row.unsaved !== ""
+                                anchors.verticalCenter: parent.verticalCenter
+                                textFormat: Text.PlainText
+                                text: "Not saved yet"
+                                color: Commons.Color.popups.text
+                                opacity: root.theme.dim
+                                font.italic: true
+                                font.pixelSize: root.theme.caption
+                                Accessible.role: Accessible.StaticText
+                                Accessible.name: "Not saved yet"
                             }
                             UiText {
                                 objectName: "editedMark"
@@ -199,16 +279,6 @@ Item {
                                     ToolTip.visible: containsMouse && row.heard !== ""
                                     ToolTip.text: "Heard: " + row.heard
                                 }
-                            }
-                            IconButton {
-                                objectName: "rowMore"
-                                visible: row.actionable
-                                anchors.verticalCenter: parent.verticalCenter
-                                ts: root.theme.ts
-                                text: "\u22ef"
-                                Accessible.name: "more"
-                                tooltipText: "Correct, bookmark or ask about this line"
-                                onClicked: { row.more = !row.more; row.correcting = false; }
                             }
                         }
                         Input {
@@ -241,15 +311,17 @@ Item {
                             onActiveFocusChanged: { if (!activeFocus) row.correcting = false; }
                             Keys.onEscapePressed: function(e) { row.correcting = false; e.accepted = true; }
                         }
-                        Row {
+                        Flow {
                             id: acts
                             visible: row.more && row.actionable && !row.correcting
+                            width: parent.width
                             spacing: Style.spacing.xs
                             IconButton {
                                 id: copyLine
                                 objectName: "copyLine"
                                 property bool copied: false
                                 ts: root.theme.ts
+                                bordered: true
                                 text: copied ? "Copied" : "Copy"
                                 tooltipText: "Copy this line"
                                 function done(t) { root.daemon.copy(t); copied = true; copiedLine.restart(); }
@@ -263,21 +335,9 @@ Item {
                                 }
                                 Timer { id: copiedLine; interval: 1500; onTriggered: { copyLine.copied = false; row.more = false; } }
                             }
-                            IconButton { objectName: "correctLine"; ts: root.theme.ts; visible: !row.shortened; text: "Correct"; tooltipText: "Fix what was heard"; onClicked: row.correcting = true }
-                            IconButton { objectName: "bookmarkLine"; ts: root.theme.ts; text: "Bookmark"; tooltipText: row.bookmarked ? "Remove the bookmark" : "Mark this moment"; onClicked: { root.daemon.send("bookmark.set", { line: row.lineId, on: !row.bookmarked }); row.more = false; } }
-                            IconButton { objectName: "askLine"; ts: root.theme.ts; text: "Ask"; tooltipText: "Ask about this line"; onClicked: { root.daemon.quote = { line: row.lineId, label: (row.speaker !== "" ? row.speaker : row.label) + " \u00b7 " + root.daemon.fmtTime(row.t0) + " \u00b7 " + row.body.slice(0, 80) }; row.more = false; } }
-                        }
-                        UiText {
-                            id: btxt
-                            visible: !row.correcting
-                            width: parent.width
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            text: row.body
-                            color: Commons.Color.popups.text
-                            font.italic: row.partial
-                            font.pixelSize: root.theme.bodySmall
-                            lineHeight: root.theme.leading
+                            IconButton { objectName: "correctLine"; ts: root.theme.ts; bordered: true; visible: !row.shortened; text: "Correct"; tooltipText: "Fix what was heard"; onClicked: row.correcting = true }
+                            IconButton { objectName: "bookmarkLine"; ts: root.theme.ts; bordered: true; text: "Bookmark"; tooltipText: row.bookmarked ? "Remove the bookmark" : "Mark this moment"; onClicked: { root.daemon.send("bookmark.set", { line: row.lineId, on: !row.bookmarked }); row.more = false; } }
+                            IconButton { objectName: "askLine"; ts: root.theme.ts; bordered: true; text: "Ask"; tooltipText: "Ask about this line"; onClicked: { root.daemon.quote = { line: row.lineId, label: (row.speaker !== "" ? row.speaker : row.label) + " \u00b7 " + root.daemon.fmtTime(row.t0) + " \u00b7 " + row.body.slice(0, 80) }; row.more = false; } }
                         }
                     }
                 }
@@ -299,7 +359,7 @@ Item {
                         RowLayout {
                             width: parent.width
                             UiText { Layout.fillWidth: true; textFormat: Text.PlainText; text: "Suggested answer"; color: Commons.Color.popups.text; opacity: root.theme.dim; font.pixelSize: root.theme.caption; font.bold: true; }
-                            IconButton { objectName: "answerToggle"; ts: root.theme.ts; visible: row.expanded || ansText.truncated; text: row.expanded ? "Hide" : "Show"; tooltipText: row.expanded ? "Collapse the answer" : "Show the whole answer"; onClicked: row.expanded = !row.expanded }
+                            IconButton { objectName: "answerToggle"; ts: root.theme.ts; bordered: true; visible: row.expanded || ansText.truncated; text: row.expanded ? "Hide" : "Show"; tooltipText: row.expanded ? "Collapse the answer" : "Show the whole answer"; onClicked: row.expanded = !row.expanded }
                         }
                         UiText {
                             id: ansText
@@ -341,9 +401,10 @@ Item {
                         }
                     }
                 }
-                UiText {
+                ErrorText {
                     id: err
-                    visible: !row.answer && !row.bubble
+                    failed: row.who === "error"
+                    visible: !row.answer && !row.said
                     width: parent.width
                     textFormat: Text.PlainText
                     wrapMode: Text.Wrap

@@ -141,7 +141,9 @@ impl Daemon {
             {
                 return Err("This meeting is being deleted.".into());
             }
-            g.settings = Settings::load(&g.db).unwrap_or_default();
+            g.settings = Settings::load(&g.db).map_err(|e| {
+                format!("Could not read the settings, so recording did not start: {e}")
+            })?;
             let chosen = if new && g.resume_meeting.is_some() {
                 None
             } else {
@@ -217,7 +219,11 @@ impl Daemon {
             };
             self.interrupt(g);
             // Play reconnects capture in the current conversation. Only New clears it.
-            g.meeting_offset = g.last_elapsed.max(g.meeting_offset);
+            let (unsaved_end, unsaved_speaker) = g
+                .resume_meeting
+                .as_deref()
+                .map_or((0.0, 0), |m| g.unsaved.after(m));
+            g.meeting_offset = g.last_elapsed.max(g.meeting_offset).max(unsaved_end);
             g.speaker_offset = g
                 .transcript
                 .iter()
@@ -225,6 +231,7 @@ impl Daemon {
                 .max()
                 .map_or(0, |s| s + 1)
                 .max(next_speaker)
+                .max(unsaved_speaker)
                 .max(g.speaker_offset);
             g.last_elapsed = g.meeting_offset;
             g.live_turns = LiveTurns::default();
@@ -592,17 +599,21 @@ impl Daemon {
         let mut text =
             "Transcription did not finish in time, so the end of the transcript may be missing."
                 .to_owned();
-        let recoverable = g.audio_writer.as_ref().is_some_and(|w| {
-            self.audio.as_ref().is_some_and(|a| a.complete(w.meeting()))
-                && g.candidate.is_none()
-                && meetings::mode(g.db.connection(), w.meeting()) != MeetingMode::Interviewer
-        });
-        if recoverable {
+        if self.recoverable(&g) {
             text.push_str(" Transcribe again on the meeting's page may recover it.");
         }
         tracing::warn!(event = "drain_cut", quitting, waiting);
         self.emit("notice", json!({"text": text}));
         true
+    }
+
+    /// Whether "transcribe again" will be able to make the whole transcript from kept audio.
+    pub(super) fn recoverable(&self, g: &Inner) -> bool {
+        g.audio_writer.as_ref().is_some_and(|w| {
+            self.audio.as_ref().is_some_and(|a| a.complete(w.meeting()))
+                && g.candidate.is_none()
+                && meetings::mode(g.db.connection(), w.meeting()) != MeetingMode::Interviewer
+        })
     }
 
     /// Everything on this computer that uses captured audio, with the controls as they are now.
@@ -642,7 +653,14 @@ impl Daemon {
         // Capture runs while this connects; what the service is owed waits in `owed` (#195).
         let mut connecting = None;
         let mut owed: std::collections::VecDeque<Vec<f32>> = std::collections::VecDeque::new();
-        if let (Some(_), Some(config)) = (&session, &speech) {
+        // A streaming service instead: it connects again by itself (#251).
+        let mut stream = None;
+        if let (Some(_), Some(config)) = (&session, &speech)
+            && config.speech_streaming()
+        {
+            let offset = self.inner.lock().meeting_offset;
+            stream = Some(stream::Stream::new(config.clone(), &meeting, offset));
+        } else if let (Some(_), Some(config)) = (&session, &speech) {
             let hints = {
                 let g = self.inner.lock();
                 let terms = crate::ai::glossary::for_meeting(g.db.connection(), &meeting);
@@ -671,9 +689,7 @@ impl Daemon {
         let mut last_tick = Instant::now();
         while !done {
             if let Some(connection) = &mut connecting
-                && let std::task::Poll::Ready(result) =
-                    std::future::poll_fn(|cx| std::task::Poll::Ready(connection.as_mut().poll(cx)))
-                        .await
+                && let Some(result) = stream::ready(connection).await
             {
                 connecting = None;
                 match result {
@@ -690,7 +706,7 @@ impl Daemon {
             if stopping && !closing {
                 closing = true;
                 let now = Instant::now();
-                drain = Some((now, live.as_ref().map_or(0, LiveTranscriber::finished), now));
+                drain = Some((now, 0, now));
                 {
                     let mut g = self.inner.lock();
                     let g = &mut *g;
@@ -750,7 +766,9 @@ impl Daemon {
                 match event {
                     SessionEvent::Audio(mut samples) => {
                         self.take_audio(&mut samples, &mut levels, &mut last_tick);
-                        if connecting.is_some() || live.is_some() {
+                        if let Some(s) = &mut stream {
+                            s.push(&samples);
+                        } else if connecting.is_some() || live.is_some() {
                             owed.push_back(samples);
                         }
                     }
@@ -764,6 +782,9 @@ impl Daemon {
                     SessionEvent::Notice(m) => self.error(m),
                     _ => {}
                 }
+            }
+            if let Some(s) = &mut stream {
+                self.run_stream(s, closing).await;
             }
             if let Some(l) = &live {
                 // A few at a time, so a backlog never keeps the microphone waiting.
@@ -805,11 +826,16 @@ impl Daemon {
                 }
             }
             self.answer_pending_question();
-            if closing && live.is_none() && connecting.is_none() {
+            if closing
+                && live.is_none()
+                && connecting.is_none()
+                && stream.as_ref().is_none_or(stream::Stream::done)
+            {
                 done = true;
             }
             if !done && let Some((stopped, finished, progress)) = &mut drain {
-                let count = live.as_ref().map_or(0, LiveTranscriber::finished);
+                let count = live.as_ref().map_or(0, LiveTranscriber::finished)
+                    + stream.as_ref().map_or(0, stream::Stream::finished);
                 if count != *finished {
                     (*finished, *progress) = (count, Instant::now());
                 }
@@ -833,6 +859,9 @@ impl Daemon {
             }
         }
         drop(live);
+        if let Some(s) = stream {
+            self.close_stream(s).await;
+        }
         self.finish_recording(&meeting).await;
     }
 
@@ -1055,6 +1084,8 @@ impl Daemon {
             let g = &mut *guard;
             meetings::replace_lines(g.db.connection(), m, &lines)
                 .map_err(|e| format!("Could not replace the transcript: {e}"))?;
+            // The new lines cover them: `audio_covers` checked.
+            g.unsaved.forget(m);
             self.emit("transcript.replaced", json!({"meeting": m}));
             if g.resume_meeting.as_deref() == Some(m) {
                 // Only what comes from the lines: the chat and its attachments stay (#199).
@@ -1080,7 +1111,7 @@ impl Daemon {
         Ok((!written).then(|| notes_failed.to_owned()))
     }
 
-    async fn recognise(
+    pub(super) async fn recognise(
         &self,
         config: &ProviderConfig,
         samples: Vec<f32>,
@@ -1214,10 +1245,11 @@ impl Daemon {
         ) else {
             return false;
         };
-        lines.iter().all(|l| {
+        let unsaved = g.unsaved.of(meeting).map(|l| l.start);
+        lines.iter().map(|l| l.start_time).chain(unsaved).all(|at| {
             spans
                 .iter()
-                .any(|(start, end)| (start - 1.0..=end + 1.0).contains(&l.start_time))
+                .any(|(start, end)| (start - 1.0..=end + 1.0).contains(&at))
         })
     }
 
@@ -1411,6 +1443,7 @@ impl Daemon {
             }
         }
         self.settle_checks(meeting).await;
+        self.save_all_unsaved().await;
         let work = {
             let mut g = self.inner.lock();
             if let Some(tap) = g.tap.take() {
@@ -1481,6 +1514,7 @@ impl Daemon {
                     None
                 }
             };
+            self.tell_unsaved(&g, meeting);
             g.recording = None;
             g.finishing_meeting = None;
             g.meeting_id = None;

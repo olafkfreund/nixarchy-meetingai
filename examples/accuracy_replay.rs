@@ -576,7 +576,7 @@ async fn replay(
                     drain_requests(started, &mut seen_requests, &mut ticks_since_request);
                     break;
                 }
-                Some(LiveEvent::Failed(why)) => return Err(why.into()),
+                Some(LiveEvent::Failed(why) | LiveEvent::Dropped(why)) => return Err(why.into()),
                 Some(LiveEvent::Transcript(line)) => {
                     drain_requests(started, &mut seen_requests, &mut ticks_since_request);
                     let released_at = started.elapsed().as_secs_f64();

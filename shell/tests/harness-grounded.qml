@@ -46,7 +46,7 @@ ShellRoot {
                 var readySources = root.find(readyCard, "nowSources");
                 var readyChip0 = root.find(readySources, "sourceChip0");
                 var readyChip1 = root.find(readySources, "sourceChip1");
-                var readyLabel = root.find(readyCard, "bubbleLabel");
+                var readyLabel = root.find(readyCard, "rowTime");
                 if (!readyChip0 || !readyChip1 || !readyChip0.text || !readyChip1.text || !readyLabel || String(readyLabel.text).indexOf("12:04") < 0) return;
             }
             root.phase++;
@@ -57,7 +57,7 @@ ShellRoot {
                 root.out.lineChip = chip ? String(chip.text) : "";
                 chip = root.find(src, "sourceChip1");
                 root.out.notesChip = chip ? String(chip.text) : "";
-                label = root.find(card, "bubbleLabel");
+                label = root.find(card, "rowTime");
                 root.out.bubbleStamp = !!label && String(label.text).indexOf("12:04") >= 0;
                 var shown = root.visibleText(card, "Launch Friday");
                 root.out.markersHidden = shown !== "" && shown.indexOf("[1]") < 0 && shown.indexOf("[N1]") < 0;

@@ -122,6 +122,7 @@ pub(super) async fn client(stream: UnixStream, daemon: Arc<Daemon>) {
                 | "recipes.run"
                 | "autoshots.start"
                 | "calendar.refresh"
+                | "calendar.check"
                 | "screenshot.capture"
                 | "screenshots.delete"
                 | "series.suggest"

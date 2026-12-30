@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::{
     Message,
     client::IntoClientRequest,
     http::{HeaderName, HeaderValue},
-    protocol::WebSocketConfig,
+    protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
 };
 
 /// A provider result placed on the session audio clock.
@@ -32,8 +32,8 @@ pub struct TranscriptLine {
     pub end: f64,
 }
 
-/// The push error once the speech worker is gone; its own `Failed` event carries the reason.
-pub const STREAM_ENDED: &str = "Speech stream ended; start recording again";
+/// The push error once the speech worker is gone; its own last event carries the reason.
+pub const STREAM_ENDED: &str = "Speech stream ended";
 
 /// An error returned while preparing or using speech recognition.
 #[derive(Debug, thiserror::Error)]
@@ -52,9 +52,20 @@ pub enum SttError {
     Protocol(String),
     #[error("Speech stream stopped: {0}")]
     Socket(String),
+    /// The streaming service turned the connection down.
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl SttError {
+    /// Whether trying the same again cannot help.
+    pub fn lasting(&self) -> bool {
+        matches!(
+            self,
+            Self::NotConfigured | Self::MissingKey | Self::Protocol(_) | Self::Refused(_)
+        )
+    }
+
     /// Drops the request URL and masks `key` in the messages that may echo it.
     fn scrubbed(self, key: &str) -> Self {
         match self {
@@ -75,9 +86,23 @@ impl SttError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveEvent {
     Transcript(TranscriptLine),
-    SpeechStarted { channel: u8 },
-    UtteranceEnd { channel: u8, last_word_end: f64 },
+    SpeechStarted {
+        channel: u8,
+    },
+    UtteranceEnd {
+        channel: u8,
+        last_word_end: f64,
+    },
     Notice(String),
+    /// Everything of `channel` before `until` (seconds of this connection) has its final text;
+    /// comes with the lines of that result.
+    Covered {
+        channel: u8,
+        until: f64,
+    },
+    /// The connection is gone; a new one can help.
+    Dropped(String),
+    /// Recognition is over; trying again does not help.
     Failed(String),
 }
 
@@ -234,7 +259,7 @@ async fn transcribe_deepgram(
     let text = response_text(response).await?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| SttError::Protocol("Speech service sent malformed JSON".into()))?;
-    Ok(extract_transcript(provider, &value).unwrap_or_default())
+    extract_transcript(provider, &value)
 }
 /// JSON body of the `json-wav` request format.
 #[derive(serde::Serialize)]
@@ -353,15 +378,28 @@ async fn transcribe_custom(
     let text = response_text(reply).await?;
     custom.text(&text).map_err(SttError::Protocol)
 }
-fn extract_transcript(provider: &SttProvider, value: &Value) -> Option<String> {
-    let text = match provider.wire {
-        SttWire::RawAudio => value.pointer("/results/channels/0/alternatives/0/transcript"),
+/// The text of a finished-recording reply; empty is silence, a reply without the field is a fault.
+fn extract_transcript(provider: &SttProvider, value: &Value) -> Result<String, SttError> {
+    let field = match provider.wire {
+        SttWire::RawAudio => {
+            match value
+                .pointer("/results/channels/0/alternatives")
+                .and_then(Value::as_array)
+            {
+                Some(list) if list.is_empty() => return Ok(String::new()),
+                list => list.and_then(|list| list[0].get("transcript")),
+            }
+        }
         SttWire::OpenAiMultipart => value.get("text"),
         SttWire::InProcess => None,
-    }?
-    .as_str()?
-    .trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    };
+    match field {
+        Some(Value::String(text)) => Ok(text.trim().to_owned()),
+        Some(Value::Null) => Ok(String::new()),
+        _ => Err(SttError::Protocol(
+            "the reply has no transcript text".into(),
+        )),
+    }
 }
 fn to_wav(samples: &[f32]) -> Result<Vec<u8>, SttError> {
     encode_wav(samples).map_err(|e| SttError::Encode(e.to_string()))
@@ -526,7 +564,7 @@ async fn transcribe_openai(
     let value: Value = serde_json::from_str(&text)
         .map_err(|_| SttError::Protocol("response was not JSON".into()))?;
     // Empty text is silence (a cough), not a failure.
-    Ok(extract_transcript(provider, &value).unwrap_or_default())
+    extract_transcript(provider, &value)
 }
 
 /// Quiet samples (0.6 s) that end an utterance.
@@ -709,6 +747,21 @@ fn event_lines(text: &str) -> Vec<LiveEvent> {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
+    let mut events = message_events(&value);
+    // An answer that cannot be read is no answer: its speech must not count as recognised.
+    if value["is_final"] == true
+        && value["channel"]["alternatives"].is_array()
+        && let (Some(start), Some(duration)) = (value["start"].as_f64(), value["duration"].as_f64())
+    {
+        events.push(LiveEvent::Covered {
+            channel: channel_number(value.get("channel_index")),
+            until: start + duration,
+        });
+    }
+    events
+}
+
+fn message_events(value: &Value) -> Vec<LiveEvent> {
     match value.get("type").and_then(Value::as_str) {
         Some("SpeechStarted") => {
             return vec![LiveEvent::SpeechStarted {
@@ -729,8 +782,8 @@ fn event_lines(text: &str) -> Vec<LiveEvent> {
             let reason = ["description", "message"]
                 .iter()
                 .find_map(|key| value[*key].as_str())
-                .unwrap_or("Speech service reported an error; start recording again");
-            return vec![LiveEvent::Failed(reason.to_owned())];
+                .unwrap_or("Speech service reported an error");
+            return vec![LiveEvent::Dropped(reason.to_owned())];
         }
         _ => {}
     }
@@ -878,6 +931,18 @@ type Socket =
 /// Events a consumer may fall behind by before the worker waits.
 const EVENT_BACKLOG: usize = 96;
 
+/// Samples as the streaming services get them.
+pub fn pcm16(samples: &[f32]) -> impl Iterator<Item = i16> {
+    samples.iter().map(|x| {
+        let level = if x.is_finite() {
+            x.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        (level * 32767.0) as i16
+    })
+}
+
 pub struct LiveTranscriber {
     pcm_tx: mpsc::Sender<Vec<u8>>,
     updates: mpsc::Receiver<LiveEvent>,
@@ -966,7 +1031,7 @@ impl LiveTranscriber {
         crate::core::install_tls_provider();
         let mut request = url
             .into_client_request()
-            .map_err(|e| SttError::Socket(format!("Cannot prepare speech connection: {e}")))?;
+            .map_err(|e| SttError::Protocol(format!("Cannot prepare speech connection: {e}")))?;
         if let Some((name, value)) = auth {
             let name = HeaderName::try_from(name.as_str())
                 .map_err(|_| SttError::Protocol("Invalid speech authentication header".into()))?;
@@ -981,18 +1046,22 @@ impl LiveTranscriber {
         tokio::select! {
             joined = connecting => match joined {
                 Ok((socket, _)) => Ok(Self::spawn_socket(socket)),
-                Err(e) => Err(SttError::Socket(format!("Could not connect to speech service: {e}"))),
+                Err(e) => Err(connect_error(e)),
             },
             () = tokio::time::sleep(Duration::from_secs(10)) => Err(SttError::Socket(
-                "Speech connection timed out; start recording again".into(),
+                "Speech connection timed out".into(),
             )),
         }
     }
     fn spawn_socket(socket: Socket) -> Self {
+        Self::spawn_socket_with(socket, SILENCE_LIMIT)
+    }
+
+    fn spawn_socket_with(socket: Socket, silence: Duration) -> Self {
         let (pcm_tx, pcm_rx) = mpsc::channel(32);
         let (notify, updates) = mpsc::channel(EVENT_BACKLOG);
         let (finish_tx, finish_rx) = watch::channel(false);
-        let worker = tokio::spawn(socket_task(socket, pcm_rx, notify, finish_rx));
+        let worker = tokio::spawn(socket_task(socket, pcm_rx, notify, finish_rx, silence));
         Self {
             pcm_tx,
             updates,
@@ -1023,23 +1092,22 @@ impl LiveTranscriber {
         }
     }
     pub async fn push(&self, samples: &[f32]) -> Result<(), SttError> {
-        let bytes: Vec<u8> = samples
-            .iter()
-            .flat_map(|x| {
-                let level = if x.is_finite() {
-                    x.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                ((level * 32767.0) as i16).to_le_bytes()
-            })
-            .collect();
+        let bytes = pcm16(samples).flat_map(i16::to_le_bytes).collect();
         match self.pcm_tx.send_timeout(bytes, SEND_LIMIT).await {
             Ok(()) => Ok(()),
             Err(SendTimeoutError::Timeout(_)) => Err(SttError::Socket(
                 "Speech audio queue fell behind; start recording again".into(),
             )),
             Err(SendTimeoutError::Closed(_)) => Err(SttError::Socket(STREAM_ENDED.into())),
+        }
+    }
+    /// Hand over `pcm` without waiting; `false` when the queue is full.
+    pub fn try_push(&self, pcm: &[i16]) -> Result<bool, SttError> {
+        let bytes = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        match self.pcm_tx.try_send(bytes) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SttError::Socket(STREAM_ENDED.into())),
         }
     }
     pub async fn next_event(&mut self) -> Option<LiveEvent> {
@@ -1064,6 +1132,8 @@ const WS_LIMIT: usize = 1024 * 1024;
 const SEND_LIMIT: Duration = Duration::from_secs(1);
 /// Pause between keep-alive messages.
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(3);
+/// A connection on which nothing arrives for this long, not even the answer to a ping, is dead.
+const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 /// Time from the first stop request until the server must have closed.
 const FINISH_LIMIT: Duration = Duration::from_secs(4);
 
@@ -1084,37 +1154,74 @@ enum Phase {
 /// How the socket task ended.
 enum End {
     Quiet,
+    /// The connection is gone.
     Fail(String),
+    /// The service will not take this audio, on any connection.
+    Refuse(String),
+}
+
+/// Why no connection came about, without the address, which may hold private parts.
+fn connect_error(error: tokio_tungstenite::tungstenite::Error) -> SttError {
+    use tokio_tungstenite::tungstenite::Error;
+    match error {
+        Error::Http(response) => {
+            let status = response.status().as_u16();
+            let reason = match status {
+                401 | 403 => "The speech service refused the key",
+                402 => "The speech service reports no credit",
+                400 | 404 => "The speech service did not accept the request",
+                _ => {
+                    return SttError::Socket(format!(
+                        "Could not connect to speech service: HTTP {status}"
+                    ));
+                }
+            };
+            SttError::Refused(format!("{reason} (HTTP {status})"))
+        }
+        Error::Url(_) => SttError::Protocol("Speech service URL cannot be used".into()),
+        other => SttError::Socket(format!("Could not connect to speech service: {other}")),
+    }
+}
+
+/// How the service's close frame ends a running stream.
+fn closed(frame: Option<CloseFrame>) -> End {
+    if frame.is_some_and(|f| f.code == CloseCode::Policy) {
+        return End::Refuse("The speech service cannot read this audio".into());
+    }
+    End::Fail("Speech service disconnected".into())
 }
 
 async fn send_socket(socket: &mut Socket, message: Message) -> Result<(), String> {
     match tokio::time::timeout(SEND_LIMIT, socket.send(message)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(format!("Speech connection failed: {e}")),
-        Err(_) => Err("Speech service stopped accepting audio; start recording again".to_owned()),
+        Err(_) => Err("Speech service stopped accepting audio".to_owned()),
     }
 }
 
-/// Hands the events of one server message to the consumer, waiting for room until
-/// `until` (a fresh one-second window per event when `None`).
+/// Hands the events of one server message to the consumer, all or none, waiting for room until
+/// `until` (one second when `None`).
 async fn deliver(
     tx: &mpsc::Sender<LiveEvent>,
     text: &str,
     until: Option<Instant>,
 ) -> Result<(), End> {
-    for event in event_lines(text) {
-        let limit = until.unwrap_or_else(|| Instant::now() + SEND_LIMIT);
-        match tokio::time::timeout_at(limit, tx.send(event)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err(End::Quiet),
-            Err(_) => {
-                return Err(End::Fail(
-                    "Speech event consumer fell behind; start recording again".into(),
-                ));
-            }
-        }
+    let events = event_lines(text);
+    if tx.is_closed() {
+        return Err(End::Quiet);
     }
-    Ok(())
+    let limit = until.unwrap_or_else(|| Instant::now() + SEND_LIMIT);
+    match tokio::time::timeout_at(limit, tx.reserve_many(events.len())).await {
+        Ok(Ok(room)) => {
+            for (place, event) in room.zip(events) {
+                place.send(event);
+            }
+            Ok(())
+        }
+        // Not the consumer hanging up: a message with more events than there is room for at all.
+        Ok(Err(_)) => Err(End::Fail("Speech result was too large".into())),
+        Err(_) => Err(End::Fail("Speech event consumer fell behind".into())),
+    }
 }
 
 /// Resolves once finishing was requested (or the requesting side is gone).
@@ -1138,33 +1245,43 @@ async fn socket_task(
     mut pcm_rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<LiveEvent>,
     mut finish_rx: watch::Receiver<bool>,
+    silence: Duration,
 ) {
+    // Pings are answered by any service, so silence means that the network is gone.
+    let mut heard = Instant::now();
     let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE_EVERY, KEEPALIVE_EVERY);
     let mut phase = Phase::Streaming;
-    let end = loop {
+    let end = 'life: loop {
         match phase {
             Phase::Streaming => tokio::select! {
                 biased;
-                message = socket.next() => match message {
+                message = socket.next() => {
+                    heard = Instant::now();
+                    match message {
                     Some(Ok(Message::Text(text))) => {
                         if let Err(end) = deliver(&tx, &text, None).await {
                             break end;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => {
-                        break End::Fail("Speech service disconnected; start recording again".into());
-                    }
+                    Some(Ok(Message::Close(frame))) => break closed(frame),
+                    None => break closed(None),
                     Some(Err(e)) => break End::Fail(format!("Speech connection failed: {e}")),
                     Some(Ok(_)) => {}
+                    }
                 },
+                () = tokio::time::sleep_until(heard + silence) => {
+                    break End::Fail("Speech service does not answer".into());
+                }
                 // A dropped sender counts as a stop request too.
                 () = stop_requested(&mut finish_rx) => {
                     phase = Phase::Finalizing { deadline: Instant::now() + FINISH_LIMIT };
                 }
                 _ = keepalive.tick() => {
                     let ping = Message::Text(r#"{"type":"KeepAlive"}"#.into());
-                    if let Err(e) = send_socket(&mut socket, ping).await {
-                        break End::Fail(e);
+                    for message in [ping, Message::Ping(Default::default())] {
+                        if let Err(e) = send_socket(&mut socket, message).await {
+                            break 'life End::Fail(e);
+                        }
                     }
                 }
                 block = pcm_rx.recv() => match block {
@@ -1181,9 +1298,7 @@ async fn socket_task(
                     Ok(Ok(())) => phase = Phase::AwaitingClose { deadline },
                     Ok(Err(e)) => break End::Fail(e),
                     Err(_) => {
-                        break End::Fail(
-                            "Speech finalisation timed out; start recording again".into(),
-                        );
+                        break End::Fail("Speech finalisation timed out".into());
                     }
                 }
             }
@@ -1201,16 +1316,19 @@ async fn socket_task(
                 },
                 () = tokio::time::sleep_until(deadline) => {
                     break End::Fail(
-                        "Speech service did not close after finalisation; start recording again".into(),
+                        "Speech service did not close after finalisation".into(),
                     );
                 }
             },
         }
     };
-    if let End::Fail(message) = end {
-        let _ = tx
-            .send_timeout(LiveEvent::Failed(message), SEND_LIMIT)
-            .await;
+    let last = match end {
+        End::Quiet => None,
+        End::Fail(message) => Some(LiveEvent::Dropped(message)),
+        End::Refuse(message) => Some(LiveEvent::Failed(message)),
+    };
+    if let Some(event) = last {
+        let _ = tx.send_timeout(event, SEND_LIMIT).await;
         let _ = tokio::time::timeout(SEND_LIMIT, socket.close(None)).await;
     }
 }
@@ -1600,7 +1718,18 @@ mod tests {
         );
         assert_eq!(
             event_lines(r#"{"type":"Error","message":"oops"}"#),
-            vec![LiveEvent::Failed("oops".into())]
+            vec![LiveEvent::Dropped("oops".into())]
+        );
+        assert!(event_lines(r#"{"is_final":true,"start":4.0,"duration":0.5}"#).is_empty());
+        // An empty final result still says how far recognition is.
+        assert_eq!(
+            event_lines(
+                r#"{"channel_index":[1],"start":4.0,"duration":0.5,"is_final":true,"channel":{"alternatives":[{"transcript":""}]}}"#
+            ),
+            vec![LiveEvent::Covered {
+                channel: 1,
+                until: 4.5
+            }]
         );
     }
 
@@ -1614,24 +1743,29 @@ mod tests {
         }
         let deepgram = SttProvider::by_id("deepgram-stt").unwrap();
         let openai = SttProvider::by_id("openai-compatible-stt").unwrap();
-        assert_eq!(
-            extract_transcript(
-                deepgram,
-                &json!({"results":{"channels":[{"alternatives":[{"transcript":"  line  "}]}]}})
-            ),
-            Some("line".into())
-        );
-        assert_eq!(
-            extract_transcript(
-                deepgram,
-                &json!({"results":{"channels":[{"alternatives":[{"transcript":"  "}]}]}})
-            ),
-            None
-        );
-        assert_eq!(
-            extract_transcript(openai, &json!({"text":"answer"})),
-            Some("answer".into())
-        );
+        let text = |provider, value| extract_transcript(provider, &value).ok();
+        let alternatives = |list: Value| json!({"results": {"channels": [{"alternatives": list}]}});
+        for (field, want) in [
+            (json!("  line  "), Some("line")),
+            (json!(""), Some("")),
+            (json!("  "), Some("")),
+            (Value::Null, Some("")),
+            (json!(7), None),
+        ] {
+            let want = want.map(str::to_owned);
+            assert_eq!(text(openai, json!({"text": field})), want, "{field}");
+            assert_eq!(
+                text(deepgram, alternatives(json!([{"transcript": field}]))),
+                want,
+                "{field}"
+            );
+        }
+        // A reply without the field is a fault, not silence (#244).
+        assert_eq!(text(openai, json!({"status": "processing"})), None);
+        assert_eq!(text(deepgram, alternatives(json!([{}]))), None);
+        assert_eq!(text(deepgram, alternatives(Value::Null)), None);
+        assert_eq!(text(deepgram, json!({"results": {}})), None);
+        assert_eq!(text(deepgram, alternatives(json!([]))), Some(String::new()));
     }
 
     #[test]
@@ -2422,7 +2556,7 @@ mod tests {
         live.finish();
         let mut failure = None;
         while let Some(event) = live.next_event().await {
-            if let LiveEvent::Failed(message) = event {
+            if let LiveEvent::Dropped(message) = event {
                 failure = Some(message);
             }
         }
@@ -2457,5 +2591,132 @@ mod tests {
             matches!(err, SttError::Socket(ref m) if m == STREAM_ENDED),
             "{err:?}"
         );
+    }
+
+    /// A connected pair: the client's socket and the service's.
+    async fn pair() -> (
+        Socket,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let (client, service) = tokio::join!(tokio_tungstenite::connect_async(url), async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        (client.unwrap().0, service)
+    }
+
+    async fn last_event(mut live: LiveTranscriber) -> Option<LiveEvent> {
+        let mut last = None;
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(20), live.next_event()).await
+        {
+            last = Some(event);
+        }
+        last
+    }
+
+    #[tokio::test]
+    async fn a_connection_without_any_answer_is_dropped() {
+        // Kept open and never read, like a network that went away.
+        let (socket, _service) = pair().await;
+        let live = LiveTranscriber::spawn_socket_with(socket, Duration::from_millis(500));
+        let last = last_event(live).await;
+        assert_eq!(
+            last,
+            Some(LiveEvent::Dropped("Speech service does not answer".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn answered_pings_keep_a_quiet_connection() {
+        let (socket, mut service) = pair().await;
+        tokio::spawn(async move { while let Some(Ok(_)) = service.next().await {} });
+        let mut live = LiveTranscriber::spawn_socket_with(socket, KEEPALIVE_EVERY * 2);
+        // Longer than the limit, with nothing but pings.
+        let quiet = tokio::time::timeout(KEEPALIVE_EVERY * 3, live.next_event()).await;
+        assert!(quiet.is_err(), "{quiet:?}");
+    }
+
+    #[tokio::test]
+    async fn only_unreadable_audio_makes_a_close_final() {
+        for (code, lasting) in [(CloseCode::Policy, true), (CloseCode::Error, false)] {
+            let (socket, mut service) = pair().await;
+            let live = LiveTranscriber::spawn_socket(socket);
+            let reason = CloseFrame {
+                code,
+                reason: "".into(),
+            };
+            service.close(Some(reason)).await.unwrap();
+            let last = last_event(live).await.unwrap();
+            assert_eq!(matches!(last, LiveEvent::Failed(_)), lasting, "{last:?}");
+            assert_eq!(matches!(last, LiveEvent::Dropped(_)), !lasting, "{last:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_final_and_names_no_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, lasting) in [
+            (400, true),
+            (401, true),
+            (402, true),
+            (403, true),
+            (404, true),
+            (429, false),
+            (503, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/?private=yes", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let _ = tcp.read(&mut [0; 4096]).await;
+                let head = format!("HTTP/1.1 {status} No\r\ncontent-length: 0\r\n\r\n");
+                tcp.write_all(head.as_bytes()).await.unwrap();
+            });
+            let Err(error) = LiveTranscriber::connect_url("test-key".into(), url).await else {
+                panic!("{status} connected");
+            };
+            assert_eq!(error.lasting(), lasting, "{status}: {error}");
+            let text = error.to_string();
+            assert!(text.contains(&status.to_string()), "{text}");
+            assert!(
+                !text.contains("private") && !text.contains("test-key"),
+                "{text}"
+            );
+        }
+        assert!(SttError::MissingKey.lasting());
+        assert!(!SttError::Socket("gone".into()).lasting());
+    }
+
+    /// One result is several events; a consumer that is behind gets all of them or none.
+    #[tokio::test]
+    async fn a_result_arrives_whole_or_not_at_all() {
+        let text = r#"{"channel_index":[1],"start":1.0,"duration":2.0,"is_final":true,"channel":{"alternatives":[{"transcript":"a b","words":[{"word":"a","speaker":0},{"word":"b","speaker":1}]}]}}"#;
+        assert_eq!(event_lines(text).len(), 3);
+        let (tx, mut rx) = mpsc::channel(3);
+        tx.send(LiveEvent::Notice("waiting".into())).await.unwrap();
+        let late = deliver(&tx, text, Some(Instant::now() + Duration::from_millis(50))).await;
+        assert!(matches!(late, Err(End::Fail(_))));
+        assert!(matches!(rx.try_recv(), Ok(LiveEvent::Notice(_))));
+        assert!(rx.try_recv().is_err());
+        assert!(deliver(&tx, text, None).await.is_ok());
+        assert_eq!(rx.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_is_reported_without_waiting() {
+        let (socket, _service) = pair().await;
+        let mut live = LiveTranscriber::spawn_socket(socket);
+        live.worker.abort();
+        let _ = std::mem::replace(&mut live.worker, tokio::spawn(async {})).await;
+        let (tx, _rx) = mpsc::channel(2);
+        live.pcm_tx = tx;
+        assert!(live.try_push(&[1, 2]).unwrap());
+        assert!(live.try_push(&[3, 4]).unwrap());
+        assert!(!live.try_push(&[5, 6]).unwrap());
+        drop(_rx);
+        assert!(live.try_push(&[5, 6]).is_err());
     }
 }

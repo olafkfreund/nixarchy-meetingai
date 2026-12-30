@@ -266,6 +266,7 @@ impl Daemon {
             "meeting.language.set" => {
                 self.meeting_language_set(parse::<protocol::MeetingLanguageSet>(args)?.language)
             }
+            "calendar.check" => Ok(json!({"works": self.calendar_works().await})),
             "calendar.refresh" => {
                 self.calendar_refresh(false).await;
                 Ok(json!({}))

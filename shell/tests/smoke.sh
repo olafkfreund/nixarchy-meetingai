@@ -289,7 +289,7 @@ for key in ("aboutKept", "briefUpdated", "duplicateRefused", "otherReplaced", "r
 want("recapStored", "default recap prompt")
 want("noResultsEarly", False)
 want("emptyBefore", "Select a meeting to read its notes")
-want("chatEmpty", "Chats have no notes. Use Restore to open this one.")
+want("chatEmpty", "Chats have no notes.")
 want("backSearch", "Fake")
 for key in ("writeLabel", "excludeLabel", "gmailHint", "libFiledShown", "otherLeftAlone", "selectedRefreshed", "panelFiledShown"):
     want(key, True)   # #133: the switch's label, Filed in the Library and the items panel, live refresh
@@ -322,7 +322,7 @@ if bad:
     sys.exit(1)
 print("library: selection, notes column and narrow swap, Escape, late reply, row menu, metadata, headings and no-results ok")
 PY
-grep -q "session.restore" "$work/library.log" || { echo "FAIL (library): Restore did not send session.restore" >&2; exit 1; }
+grep -q "session.restore" "$work/library.log" || { echo "FAIL (library): Open did not send session.restore" >&2; exit 1; }
 
 # Series suggestion (#124): make, earlier count, Not now and reopen, Leave, the backfill payloads, join, and a late reply.
 ln -sf "$here/tests/harness-series.qml" "$work/cfg/shell.qml"
@@ -610,15 +610,13 @@ want_rows = [
 if v["VOICE1"]["rows"] != want_rows:
     sys.exit(f"FAIL (voice): unexpected transcript rows: {v['VOICE1']['rows']}")
 t_items = geos.get("transcript", [])
-t_labels = [re.sub(r" · \d+:\d\d$", "", i["label"]) for i in t_items]   # bubble labels end in their m:ss time
-for i, l in zip(t_items, t_labels):
-    i["label"] = l
-if t_labels.count("Room") != 3 or "You · Spoke" not in t_labels:
-    sys.exit(f"FAIL (voice): Room / You · Spoke labels missing in transcript: {t_labels}")
+t_labels = [i["label"] for i in t_items]
+if t_labels.count("Room") != 3 or "You" not in t_labels:
+    sys.exit(f"FAIL (voice): Room / You labels missing in transcript: {t_labels}")
 room_xs = [i["x"] for i in t_items if i["label"] == "Room"]
-you_xs = [i["x"] for i in t_items if i["label"] == "You · Spoke"]
-if not room_xs or not you_xs or max(room_xs) >= min(you_xs):
-    sys.exit(f"FAIL (voice): Room rows must be left-aligned like Them, not right-aligned like You: room={room_xs} you={you_xs}")
+you_xs = [i["x"] for i in t_items if i["label"] == "You"]
+if not you_xs or len(set(room_xs + you_xs)) != 1:   # a log: every speaker at one edge (#254)
+    sys.exit(f"FAIL (voice): Room and You must start at one edge: room={room_xs} you={you_xs}")
 before = {i["n"]: i["label"] for i in geos.get("before-enroll", []) if i.get("n")}
 if before.get("voiceStatus") != "Owner voice: not enrolled" or "The quick brown fox" not in before.get("voiceSentence", "") or before.get("voiceRecord") != "Record my voice" or before.get("voicePause") != "Pause check":
     sys.exit(f"FAIL (voice): initial Settings voice controls wrong: {before}")
@@ -1145,7 +1143,8 @@ bad = []
 for key in ("recipeDeleteAsks", "recipesResetAsks", "regenerateHiddenWhenFresh", "shortenedHidesCorrect", "correctedText", "editedMark", "changedAfter", "bookmarkedBefore", "bookmarkReloaded", "quoteShown", "quoteCleared", "staleShown", "regenerateShownWhenStale", "timelineShown", "itemsShown", "minorCollapsed", "minorFocused", "minorShown", "bookmarksShown", "pendingKeepsNotes", "failureKeepsNotes", "retryShown", "regenerated", "chunkJump", "itemJump", "bookmarkJump", "restoredChips", "hasOpenTranscript", "openedTranscript", "interruptedKeepsNotes", "dashAloneKept", "noteCaption", "typedSection", "typedListed", "regenerateAfterTyped", "typedEditOpen", "typedEdited", "typedDeleted", "regenerateHiddenBeforeTyped", "rejectedNoteKept", "pickerListsRecipes", "catchUpWhileRecording", "pickerFilters", "enterRunsRecipe", "arrowsMove", "escapeKeepsText", "shiftEnterUnchanged", "clickRuns", "unmatchedHidesList", "attachmentHidesList", "digitStillPicks", "reconnectRefreshed", "recipesDisabledForOther", "recipesEnabledForCurrent", "currentRunsAndCloses", "otherMeetingMenu", "otherRunsAndCloses", "refusedStaysOpen", "currentAnswerShown", "otherAnswerShown", "recipesListed", "recipeSaved", "recipeEditorFills", "recipeDeleted", "recipesRestored", "cancelStopsWaiting", "editorShowsMarkdown", "cleanCancelNoAsk", "escapeAsks", "dirtyCancelAsks", "declineKeepsDraft", "switchAsks", "editedMarkShown", "regenerateShownWhenEdited", "revertShown", "regenerateAsks", "undoShown", "undoRestored", "retranscribeShown", "retranscribeWarns", "progressShown", "doneShown", "deleteAudioAsks", "audioDeleted", "incompleteNote", "audioChip", "splitShown", "keepAudioOn", "keepOffAsks", "cancelKeepsOn", "confirmTurnsOff", "researchListed", "folderShown", "folderCleared", "otherMeetingKept", "replacedKeepsNow", "splitShowsLastPart", "lateReplyIgnored", "askCancelStopsWaiting", "libraryStatusLatest", "overlayStatusLatest"):
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
-for key in ("refusedSettingBack", "settingFocusMoved", "refusedFieldBack", "unchangedFieldKeepsError", "refusedItemBack", "olderFailureApart", "refusalKeepsAnswering", "ownFailureInNow", "reloadShowsEachLineOnce", "reloadKeepsCorrection", "reloadKeepsLiveSpeaker", "jumpKeepsSpeaker", "reloadFindsStoredSpeaker", "resetForgetsSpeaker"):   # #216, #223, #233, #235
+for key in ("refusedSettingBack", "settingFocusMoved", "refusedFieldBack", "unchangedFieldKeepsError", "refusedItemBack", "olderFailureApart", "refusalKeepsAnswering", "ownFailureInNow", "reloadShowsEachLineOnce", "reloadKeepsCorrection", "reloadKeepsLiveSpeaker", "jumpKeepsSpeaker", "reloadFindsStoredSpeaker", "resetForgetsSpeaker",
+            "unsavedMarked", "unsavedNotInPast", "unsavedBackAfterJump", "otherMeetingSavedIgnored", "savedInPlace", "savedHasActions", "savedDuringRebuild", "savedBetweenPages", "latePlaced", "lateUnsavedReload", "lateStoredReload", "speechAwayShown", "speechAwayGone", "lateKeepsNewer"):   # #216, #223, #233, #235, #242
     if d.get(key) is not True:
         bad.append(f"{key}: want True, got {d.get(key)!r}")
 if d.get("replacedRows") != "asked:asked before|answer:answered before|system:new one|system:new two|system:new three":

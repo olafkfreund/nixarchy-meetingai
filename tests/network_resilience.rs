@@ -358,7 +358,9 @@ async fn openai_compatible_speech_reports_the_lost_range_and_carries_on() {
     let (config, server) = speech_mock(vec![None]).await;
     let events = run_speech(&config).await;
     assert!(
-        !events.iter().any(|e| matches!(e, LiveEvent::Failed(_))),
+        !events
+            .iter()
+            .any(|e| matches!(e, LiveEvent::Failed(_) | LiveEvent::Dropped(_))),
         "{events:?}"
     );
     assert!(

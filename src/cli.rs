@@ -15,6 +15,7 @@ use std::{
 pub fn run_cli(args: &[String]) -> Option<(String, i32)> {
     match args.first().map(String::as_str)? {
         "ctl" => Some(ctl(&args[1..])),
+        "doctor" => Some(crate::doctor::run()),
         "mcp" => Some(match crate::mcp::run() {
             Ok(()) => (String::new(), 0),
             Err(error) => (format!("nixarchy-meetingai mcp: {error}"), 1),
@@ -45,6 +46,7 @@ const USAGE: &str = concat!(
     "                                      for AI agents: reads, plus item and speaker\n",
     "                                      changes when the user allows them (setting\n",
     "                                      mcp_allow_write); local-only interviews stay hidden\n",
+    "  nixarchy-meetingai doctor           check the setup and say what to fix\n",
     "  nixarchy-meetingai mcp              MCP server over stdio, for AI agents\n",
     "  nixarchy-meetingai --version | --help",
 );
@@ -167,12 +169,19 @@ fn exchange(
     origin: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let path = socket_path().ok_or("XDG_RUNTIME_DIR is not set")?;
-    let mut stream = UnixStream::connect(&path)
-        .map_err(|_| "no running nixarchy-meetingai daemon was found".to_owned())?;
+    exchange_on(&path, &request_line(cmd, args, origin))
+}
+
+pub(crate) const NO_DAEMON: &str = "no running nixarchy-meetingai daemon was found";
+
+pub(crate) fn exchange_on(
+    path: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut stream = UnixStream::connect(path).map_err(|_| NO_DAEMON.to_owned())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(120)))
         .map_err(|e| e.to_string())?;
-    let request = request_line(cmd, args, origin);
     writeln!(stream, "{request}").map_err(|e| e.to_string())?;
     // Events share the socket; skip them until our reply arrives.
     for line in BufReader::new(stream).lines() {
@@ -185,7 +194,11 @@ fn exchange(
     Err("the daemon closed the connection".into())
 }
 
-fn request_line(cmd: &str, args: serde_json::Value, origin: Option<&str>) -> serde_json::Value {
+pub(crate) fn request_line(
+    cmd: &str,
+    args: serde_json::Value,
+    origin: Option<&str>,
+) -> serde_json::Value {
     let mut request = serde_json::json!({"id": 1, "cmd": cmd, "args": args});
     if let Some(origin) = origin {
         request["origin"] = origin.into();

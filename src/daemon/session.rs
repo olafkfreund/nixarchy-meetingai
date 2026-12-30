@@ -24,6 +24,7 @@ use tokio::{
 
 mod artifacts;
 mod autoshots;
+mod backlog;
 mod calls;
 mod chat;
 mod config;
@@ -35,6 +36,8 @@ mod notes;
 mod owner_voice;
 mod recording;
 mod settings;
+mod stream;
+mod unsaved;
 
 use super::{
     ask, calendar,
@@ -256,6 +259,8 @@ struct Entry {
     speaker: Option<i64>,
     /// Stored row, to find the line again when it is relabelled.
     id: Option<String>,
+    /// The id it gets once it is saved (#242). Apart from `id`, because answers cite any row with one.
+    pending: Option<String>,
     /// Start time in the meeting, in seconds. Read by the citation window (plan step 4).
     t0: f64,
 }
@@ -784,6 +789,7 @@ struct Inner {
     /// The last boundary marked in the recording, for the shell's Keep as one (#112).
     split_pending: Option<SplitPending>,
     split_seq: u64,
+    unsaved: unsaved::Unsaved,
     deleting_meeting: Option<String>,
     /// Keep only the latest confirmation and its pinned filesystem handles.
     delete_preview: Option<DeletePreview>,
@@ -796,6 +802,8 @@ struct Inner {
     meeting_offset: f64,
     speaker_offset: i64,
     last_elapsed: f64,
+    /// The recording goes on without speech recognition for now (#251).
+    speech_away: bool,
     /// Bumped by pause and resume: a screenshot that spans either is dropped.
     pause_gen: u64,
     /// `record.tap` copy of the audio the transcriber receives.
@@ -857,6 +865,17 @@ struct Inner {
     series_starts: Option<Arc<Vec<(i64, String)>>>,
     /// A meeting with an explicit or calendar title that the notes preserve.
     named_meeting: Option<String>,
+}
+impl Inner {
+    /// Takes the stored settings; when they cannot be read, the ones in use stay (#244).
+    fn reload_settings(&mut self) {
+        match Settings::load(&self.db) {
+            Ok(settings) => self.settings = settings,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the settings; keeping the current ones")
+            }
+        }
+    }
 }
 
 /// Least time between two "Earlier task?" callouts.
@@ -953,6 +972,7 @@ pub struct Daemon {
     /// Serialises calendar lookups so an older `gog` result never overwrites a newer one.
     calendar_gate: tokio::sync::Mutex<()>,
     gog_program: String,
+    notify_program: String,
     voice: VoiceCheck,
     enrolling: AtomicBool,
     inner: Mutex<Inner>,
@@ -2100,6 +2120,7 @@ impl Daemon {
             exporting: Arc::new(tokio::sync::Mutex::new(())),
             calendar_gate: tokio::sync::Mutex::new(()),
             gog_program: "gog".into(),
+            notify_program: "notify-send".into(),
             voice: {
                 let v = VoiceCheck::default();
                 if let Some(path) = std::env::var_os("MEETINGAI_SPEAKER_MODEL").map(PathBuf::from) {
@@ -2147,6 +2168,7 @@ impl Daemon {
                 boundary_gen: 0,
                 split_pending: None,
                 split_seq: 0,
+                unsaved: Default::default(),
                 deleting_meeting: None,
                 delete_preview: None,
                 artifacts: BTreeMap::new(),
@@ -2159,6 +2181,7 @@ impl Daemon {
                 pause_gen: 0,
                 speaker_offset: 0,
                 last_elapsed: 0.0,
+                speech_away: false,
                 tap: None,
                 audio_writer: None,
                 retranscribing: std::collections::HashSet::new(),
@@ -2543,6 +2566,7 @@ impl Daemon {
             "agent_writes": g.settings.mcp_allow_write,   // agents cannot read settings (#133)
             "consent": g.consent,
             "finishing": g.finishing_meeting.is_some() || g.recording.as_ref().is_some_and(|r| r.stop.load(Ordering::Relaxed)),
+            "speech_away": g.speech_away,
             "resume_blocked": g.resume_meeting.as_ref().is_some_and(|id| g.artifacts.contains_key(id)),
             "autoshots": {"on": g.autoshots.as_ref().is_some_and(|a| !a.at_limit), "count": g.autoshots.as_ref().map_or(0, |a| a.count), "at_limit": g.autoshots.as_ref().is_some_and(|a| a.at_limit), "paused": g.autoshots.as_ref().and_then(|a| Self::auto_eligible(g, &a.target, true).err().or(a.paused))},
             "capture": g.pending_capture.is_some(),   // a screenshot waits for the next question
@@ -2750,6 +2774,9 @@ mod citation_tests;
 
 #[cfg(test)]
 mod levels_tests;
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod routing_tests;

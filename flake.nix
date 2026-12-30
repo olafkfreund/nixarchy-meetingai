@@ -67,6 +67,7 @@
           quickshell
           sway
           grim
+          wtype # real key presses for states.sh
           (python3.withPackages (ps: [ ps.pillow ]))
         ];
       shellTestEnv = pkgs: {
@@ -261,18 +262,39 @@
                 shellTestEnv pkgs
                 // {
                   nativeBuildInputs = shellTools pkgs;
-                  MEETINGAI_BIN = "${sysPkgs.default}/bin/nixarchy-meetingai";
                 }
               )
               ''
                 cp -r ${
                   lib.fileset.toSource {
-                    root = ./shell;
-                    fileset = ./shell;
+                    root = ./.;
+                    # The two Rust files say which settings there are (shell/tests/settings.py).
+                    fileset = lib.fileset.unions [
+                      ./shell
+                      ./src/core/models/settings.rs
+                      ./src/daemon/session.rs
+                    ];
                   }
-                } shell
-                chmod -R u+w shell
+                }/. .
+                chmod -R u+w .
                 bash shell/tests/ci.sh $out
+              '';
+          # The overlay against the real daemon. Apart from `shell`, so that job does not build the app (#243).
+          shell-real =
+            pkgs.runCommand "shell-real-check"
+              (
+                shellTestEnv pkgs
+                // {
+                  nativeBuildInputs = shellTools pkgs;
+                  MEETINGAI_BIN = "${sysPkgs.default}/bin/nixarchy-meetingai";
+                }
+              )
+              ''
+                cp -r ${./shell} shell
+                chmod -R u+w shell
+                export HOME=$(mktemp -d)
+                bash shell/tests/smoke-real.sh
+                touch $out
               '';
           # The package's decode test against the real model and a clip shipped in its archive: a
           # nixpkgs bump of sherpa-onnx/onnxruntime that breaks the crate (2.0.1 vs library 1.13.x) fails here.
