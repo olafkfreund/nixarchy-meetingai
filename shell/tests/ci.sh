@@ -17,6 +17,7 @@ step lint;       bash "$here/lint.sh"
 step smoke;      bash "$here/smoke.sh"
 step call-state; bash "$here/call-state.sh"
 step states;     bash "$here/states.sh"
+step log;        bash "$here/log.sh"
 step keys;       bash "$here/keys.sh"
 for scale in 100 150; do
     for scenario in live compact k8s team team-answer team-minor interviewer r5 first-run no-daemon error providers stopping inactivity window-states voice-command watch-alert speakers show-prompt fallback-toast; do

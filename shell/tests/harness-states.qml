@@ -56,7 +56,7 @@ ShellRoot {
         },
         function() { root.out.digitBehind = root.c.now.question === root.wasAsked && root.box().text === ""; root.ask("key Escape"); },
         function() {
-            const mine = root.all(root.card, function(i) { return i.objectName === "myBubble"; }, []);
+            const mine = root.all(root.card, function(i) { return i.objectName === "logRow"; }, []);
             root.out.bubbles = mine.length > 0 && mine.every(function(i) { return root.left(i) % 1 === 0; });
             root.out.sheetClosed = overlay.previewText === "" && root.box() !== null && root.box().focus;
             root.c.setSetting("text_scale", 150);
@@ -64,7 +64,7 @@ ShellRoot {
         function() {
             const b = root.box();
             hintText.font = b.font; hintText.text = b.placeholderText;
-            root.out.hint = b.placeholderText;
+            root.out.hint = root.all(root.card, function(i) { return i.objectName === "statusKey"; }, []).map(function(i) { return i.text; }).join("|");   // the status line names F1 (#254)
             root.out.hintFits = hintText.advanceWidth <= b.width - b.leftPadding - b.rightPadding;
             root.c.setSetting("text_scale", 100);
         },

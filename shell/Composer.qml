@@ -261,7 +261,7 @@ Item {
                     objectName: "composerInput"
                     Accessible.name: "Ask about the meeting"
                     wrapMode: TextEdit.Wrap
-                    placeholderText: "Ask about the meeting \u00b7 F1 shows the keys"
+                    placeholderText: "Ask about the meeting"
                     color: Commons.Color.popups.text
                     font.family: Style.font.family
                     placeholderTextColor: Qt.alpha(Commons.Color.popups.text, 0.5)

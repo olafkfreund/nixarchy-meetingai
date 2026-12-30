@@ -93,7 +93,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             visible: root.live
             textFormat: Text.PlainText
-            text: root.finishing ? "Finishing" : "REC " + root.elapsed
+            text: root.finishing ? "Finishing" : "REC"   // the time is in the status line (#254)
             color: Commons.Color.popups.text   // red text would need 4.5:1; the red stays on the dot
             font.bold: true
             font.pixelSize: root.theme.body

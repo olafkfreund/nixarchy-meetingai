@@ -12,7 +12,7 @@ ALLOWED = {
     "Library.qml": {"restore", "rowMore",  # on every meeting row; #255 removes "Restore" there
                     "minorToggle"},  # opens a list
     "Composer.qml": {"\\u00d7"},  # the x on a chip
-    "Transcript.qml": {"*"},  # the row actions; #254 replaces them
+    "Transcript.qml": {"\\u22ef"},  # the three dots at the end of a line
 }
 
 

@@ -89,7 +89,7 @@ service is not running, no provider is ready, speech-to-text is down), a
 
 1. Pick a mode in the header (see [Modes](#modes)).
 2. Press the record button (or `SUPER + ALT + R`). A red dot and **REC**
-   timer show in the header and on the bar while recording.
+   timer show in the overlay and on the bar while recording.
 3. Ask anything in the composer at the bottom, or let the copilot answer the
    questions the other side asks.
 4. Stop (`SUPER + ALT + SHIFT + R`). The notes are written when you stop.
@@ -673,10 +673,13 @@ Inside the overlay: `F1` lists the keys; `1`, `2`, `3` send that suggestion
 when there is one and the question box is empty; `Escape` closes a
 dialog, then a drawer, then the overlay; everything is reachable with `Tab`.
 
-The word beside **Now** is the state: **Not recording**, **Listening**,
-**Waiting** (asked, no words yet), **Writing**, **Ready** or **Failed**. While
-the service is away the card is hidden, unless a question just failed. An
-error has a red sign in front.
+The transcript is a log: time, speaker, text. Click a speaker's name to change
+it; the line's **⋯** has the rest. The line at the bottom shows the state, the
+recording time, the model and the keys that work now. The states are **Not
+recording**, **Listening**, **Waiting** (asked, no words yet), **Writing**,
+**Ready**, **Failed** and **Not connected**. While the service is away the
+answer is hidden, unless a question just failed. An error has a red sign in
+front.
 
 ### Calls
 
@@ -2194,7 +2197,7 @@ jobs that need only Nix:
 |---|---|
 | `rust` | `cargo test --workspace` (with `CI=1`), clippy with `-D warnings`, rustfmt check, in `nix develop` |
 | `nix` | `nix flake check -L`: the Home Manager module checks, the package and plugin builds, the overlay against the real daemon (`shell-real`), and the README options match |
-| `shell` | `nix build .#checks.x86_64-linux.shell -L`: lint, smoke, states, keys, every `live-shots.sh` scenario at 100 % and 150 % with the geometry check, and contrast, in a headless sway |
+| `shell` | `nix build .#checks.x86_64-linux.shell -L`: lint, smoke, states, log, keys, every `live-shots.sh` scenario at 100 % and 150 % with the geometry check, and contrast, in a headless sway |
 
 Run the same things locally with `nix develop -c cargo test --workspace`,
 `nix develop .#shell -c bash shell/tests/ci.sh` and `nix flake check`.

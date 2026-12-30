@@ -114,7 +114,10 @@ ShellRoot {
     Timer { interval: 5000; running: root.scenario === "team-answer"; onTriggered: overlay.submit("What should I say?", []) }
     function teamRoom() {
         var now = root.find(overlay.geometryRoot(), "nowPanel");
-        return { share: now ? now.height / now.parent.avail : 0, bar: !!root.find(overlay.geometryRoot(), "itemsBar") };
+        const items = root.find(overlay.geometryRoot(), "itemsPanel"), p = now ? now.parent : null;
+        // half the free height, unless the transcript's two lines and one item leave less (#254)
+        return { share: now ? now.height / p.avail : 0, due: now ? Math.min(p.avail / 2, Math.max(now.nowLeast, p.room - p.panelLeast)) / p.avail : 1,
+            bar: !!root.find(overlay.geometryRoot(), "itemsBar"), cut: !!items && items.want > items.height + 1 };
     }
     Timer {   // team-answer: a long typed answer over many items, then a short list
         interval: 9000; running: root.scenario === "team-answer"

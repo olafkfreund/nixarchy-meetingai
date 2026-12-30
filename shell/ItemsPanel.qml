@@ -48,7 +48,7 @@ Rectangle {
         ScrollBar.vertical: ScrollBar { objectName: "itemsBar"; policy: flick.contentHeight > flick.height + 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
         x: root.theme.padX; y: root.theme.padY
         width: parent.width - root.theme.padX * 2
-        height: parent.height - root.theme.padY * 2
+        height: Math.max(0, parent.height - root.theme.padY * 2)
         contentHeight: (root.bank ? qbank : icol).implicitHeight
         clip: true
         QuestionBankPanel {
