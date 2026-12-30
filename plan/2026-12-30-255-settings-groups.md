@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 255
 tiers:
   1: "light — one label, one moved button and one new button in one file, with existing checks to change"
