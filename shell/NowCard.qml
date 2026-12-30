@@ -7,16 +7,15 @@ import QtQuick.Layouts
 import qs.Commons
 import qs.Commons as Commons
 
-// NOW: who asked, the question, status, and the answer larger than the transcript.
+// NOW: who asked, the question, and the answer larger than the transcript.
 // The parent sets visibility, anchors and height; `nowWant` is the height the content wants.
 Rectangle {
     id: root
 
     required property var daemon
     required property var theme
-    required property string status
     required property var themedLinks
-    // Collapsed: only the header line (Now · status · model), so the transcript gets the room.
+    // Collapsed: only the header line, so the transcript gets the room.
     required property bool open
     property bool compact: false   // the compact view (#138): always open, no card chrome, only the question and the answer
     readonly property real pad: root.compact ? 0 : root.theme.padY
@@ -30,6 +29,10 @@ Rectangle {
     readonly property real answerRoom: nowFlick.visible ? nowFlick.height : 0   // tests: how much of the answer is on screen (#138)
     readonly property real qH: nowQ.visible ? nowQ.implicitHeight + nowCol.spacing : 0
     readonly property real nowWant: !root.open ? nowHead.height + root.pad * 2 : root.headH + root.qH + answerText.height + root.extras + root.pad * 2
+    // The least that is of use: title, question, two lines of the answer and what stands under it (#254).
+    readonly property real nowLeast: !root.open ? root.nowWant : Math.min(root.nowWant, root.headH + root.qH + root.extras + root.pad * 2 + root.answerLine * 2)
+    readonly property real answerLine: Math.ceil(answerFm.height * root.theme.leading)
+    FontMetrics { id: answerFm; font.family: root.theme.family; font.pixelSize: root.theme.nowBody }
 
     radius: root.theme.radius
     color: root.compact ? "transparent" : Qt.alpha(Commons.Color.accent, 0.12)
@@ -39,19 +42,11 @@ Rectangle {
         x: root.compact ? 0 : root.theme.padX; y: root.pad
         width: parent.width - x * 2
         spacing: Style.space(8)
-        Row {   // who and what, on one caption line: Now · Ready · provider model
+        Row {   // the state and the model are in the status line (#254)
             id: nowHead
             visible: !root.compact
             spacing: root.theme.gap
             IconButton { objectName: "nowToggle"; ts: root.theme.ts; anchors.verticalCenter: parent.verticalCenter; iconText: root.open ? root.iDown : root.iRight; text: "Now"; tooltipText: root.open ? "Collapse the answer card" : "Expand the answer card"; onClicked: root.toggled() }
-            UiText {
-                anchors.verticalCenter: parent.verticalCenter
-                textFormat: Text.PlainText
-                text: [root.status, (root.daemon.now.provider + " " + root.daemon.now.model).trim()].filter(function(x) { return x !== ""; }).join("  \u00b7  ")
-                color: Commons.Color.popups.text
-                opacity: root.theme.dim
-                font.pixelSize: root.theme.caption
-            }
         }
         UiText {
             id: nowQ

@@ -610,15 +610,13 @@ want_rows = [
 if v["VOICE1"]["rows"] != want_rows:
     sys.exit(f"FAIL (voice): unexpected transcript rows: {v['VOICE1']['rows']}")
 t_items = geos.get("transcript", [])
-t_labels = [re.sub(r" · \d+:\d\d$", "", i["label"]) for i in t_items]   # bubble labels end in their m:ss time
-for i, l in zip(t_items, t_labels):
-    i["label"] = l
-if t_labels.count("Room") != 3 or "You · Spoke" not in t_labels:
-    sys.exit(f"FAIL (voice): Room / You · Spoke labels missing in transcript: {t_labels}")
+t_labels = [i["label"] for i in t_items]
+if t_labels.count("Room") != 3 or "You" not in t_labels:
+    sys.exit(f"FAIL (voice): Room / You labels missing in transcript: {t_labels}")
 room_xs = [i["x"] for i in t_items if i["label"] == "Room"]
-you_xs = [i["x"] for i in t_items if i["label"] == "You · Spoke"]
-if not room_xs or not you_xs or max(room_xs) >= min(you_xs):
-    sys.exit(f"FAIL (voice): Room rows must be left-aligned like Them, not right-aligned like You: room={room_xs} you={you_xs}")
+you_xs = [i["x"] for i in t_items if i["label"] == "You"]
+if not you_xs or len(set(room_xs + you_xs)) != 1:   # a log: every speaker at one edge (#254)
+    sys.exit(f"FAIL (voice): Room and You must start at one edge: room={room_xs} you={you_xs}")
 before = {i["n"]: i["label"] for i in geos.get("before-enroll", []) if i.get("n")}
 if before.get("voiceStatus") != "Owner voice: not enrolled" or "The quick brown fox" not in before.get("voiceSentence", "") or before.get("voiceRecord") != "Record my voice" or before.get("voicePause") != "Pause check":
     sys.exit(f"FAIL (voice): initial Settings voice controls wrong: {before}")

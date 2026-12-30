@@ -61,6 +61,8 @@ Item {
     readonly property bool team: backend.settings.meeting_mode === "team_meeting"
     readonly property bool iv: backend.settings.meeting_mode === "interviewer"
     readonly property bool panel: root.team || root.iv || root.briefOpen || root.itemsOpen   // the card above NOW: Items (team / voice command), Question bank (interviewer) or the brief (#130)
+    // How many suggestions the digit keys send now: none while something else takes the keys.
+    readonly property int digits: !root.library && root.previewText === "" && composer.empty ? Math.min(3, backend.suggestions.length) : 0
     property string itemsFilter: ""
     property bool itemsOpen: false
     property string toastText: ""
@@ -483,7 +485,7 @@ Item {
                 if (e.modifiers & Qt.ControlModifier) { e.accepted = root.ctrlKey(e.key); return; }
                 if (e.key === Qt.Key_F1) { root.previewText = root.previewText === root.keyList ? "" : root.keyList; e.accepted = true; return; }
                 // 1/2/3 pick a suggestion only when nothing is being typed
-                if (!root.library && root.previewText === "" && composer.empty && e.key >= Qt.Key_1 && e.key < Qt.Key_1 + Math.min(3, backend.suggestions.length) && !(e.modifiers & ~Qt.KeypadModifier)) {
+                if (e.key >= Qt.Key_1 && e.key < Qt.Key_1 + root.digits && !(e.modifiers & ~Qt.KeypadModifier)) {
                     root.pickSuggestion(e.key - Qt.Key_0);
                     e.accepted = true;
                 }
@@ -545,7 +547,6 @@ Item {
                     objectName: "compactNow"
                     daemon: backend
                     theme: metrics
-                    status: root.status
                     themedLinks: root.themedLinks
                     open: true
                     compact: true
@@ -555,11 +556,25 @@ Item {
                 }
             }
 
+            StatusLine {
+                id: statusLine
+                objectName: "statusLine"
+                visible: !root.compact
+                theme: metrics
+                status: root.status
+                elapsed: hdr.live && !hdr.finishing ? root.elapsed : ""
+                model: (backend.now.provider + " " + backend.now.model).trim()
+                digits: root.digits
+                x: Style.spacing.lg
+                y: Math.floor(parent.height - height - Style.spacing.md)
+                width: parent.width - Style.spacing.lg * 2
+                height: implicitHeight
+            }
             Column {
                 visible: !root.compact
                 x: Style.spacing.lg; y: Style.spacing.lg
                 width: parent.width - Style.spacing.lg * 2
-                height: parent.height - Style.spacing.lg * 2
+                height: statusLine.y - Style.spacing.md - y
                 spacing: Style.spacing.md
 
                 Header {
@@ -763,7 +778,7 @@ Item {
                         onPreview: function(text) { root.previewText = text; }
                         onScreenshot: backend.send("screenshot.capture", { region: true })
                         onQuick: root.quick()
-                        picks: backend.suggestions.length
+                        picks: root.digits
                         onPick: function(n) { root.pickSuggestion(n); }
                         recipes: root.recipes
                         recording: backend.recording
@@ -846,57 +861,61 @@ Item {
                             font.bold: true
                             bottomPadding: Style.spacing.xs
                         }
-                        Repeater {
-                            model: backend.suggestions
-                            Rectangle {
-                                id: srow
-                                required property string modelData
-                                required property int index
-                                objectName: "suggestion"
-                                activeFocusOnTab: true
-                                Accessible.role: Accessible.Button
-                                Accessible.name: srow.modelData
-                                Accessible.onPressAction: root.pickSuggestion(srow.index + 1)
-                                Keys.onReturnPressed: root.pickSuggestion(srow.index + 1)
-                                Keys.onEnterPressed: root.pickSuggestion(srow.index + 1)
-                                Keys.onSpacePressed: root.pickSuggestion(srow.index + 1)
-                                border.width: srow.activeFocus ? Style.normalBorderWidth : 0
-                                border.color: Commons.Color.accent
-                                width: sugg.width
-                                height: Math.max(metrics.ctl, stext.implicitHeight + metrics.padY * 2)
-                                radius: metrics.radius
-                                color: sma.containsMouse || srow.activeFocus ? Style.controlFill(false, true, Commons.Color.foreground, Commons.Color.accent) : "transparent"
+                        Flow {   // side by side while there is room
+                            width: parent.width
+                            spacing: metrics.gap
+                            Repeater {
+                                model: backend.suggestions
                                 Rectangle {
-                                    id: badge
-                                    x: Style.spacing.md; anchors.verticalCenter: parent.verticalCenter
-                                    width: Math.round(Style.space(20) * root.ts); height: width; radius: metrics.radius   // a key, not a dot
-                                    color: "transparent"   // monochrome badge: outline + number, no fill
-                                    border.width: Style.normalBorderWidth
-                                    border.color: Commons.Color.popups.text
-                                    UiText {
-                                        anchors.centerIn: parent
-                                        textFormat: Text.PlainText
-                                        text: String(srow.index + 1)
-                                        color: Commons.Color.popups.text
-                                        font.pixelSize: metrics.body
-                                        font.bold: true
+                                    id: srow
+                                    required property string modelData
+                                    required property int index
+                                    objectName: "suggestion"
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: srow.modelData
+                                    Accessible.onPressAction: root.pickSuggestion(srow.index + 1)
+                                    Keys.onReturnPressed: root.pickSuggestion(srow.index + 1)
+                                    Keys.onEnterPressed: root.pickSuggestion(srow.index + 1)
+                                    Keys.onSpacePressed: root.pickSuggestion(srow.index + 1)
+                                    border.width: srow.activeFocus ? Style.normalBorderWidth : 0
+                                    border.color: Commons.Color.accent
+                                    width: Math.min(sugg.width, Math.ceil(badge.width + Style.spacing.lg + stext.implicitWidth + Style.spacing.md))
+                                    height: Math.max(metrics.ctl, stext.implicitHeight + Style.spacing.xs * 2)
+                                    radius: metrics.radius
+                                    color: sma.containsMouse || srow.activeFocus ? Style.controlFill(false, true, Commons.Color.foreground, Commons.Color.accent) : "transparent"
+                                    Rectangle {
+                                        id: badge
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: Math.round(Style.space(20) * root.ts); height: width; radius: metrics.radius   // a key, not a dot
+                                        color: "transparent"   // monochrome badge: outline + number, no fill
+                                        border.width: Style.normalBorderWidth
+                                        border.color: Commons.Color.popups.text
+                                        UiText {
+                                            anchors.centerIn: parent
+                                            textFormat: Text.PlainText
+                                            text: String(srow.index + 1)
+                                            color: Commons.Color.popups.text
+                                            font.pixelSize: metrics.body
+                                            font.bold: true
+                                        }
                                     }
+                                    UiText {
+                                        id: stext
+                                        anchors.left: badge.right; anchors.leftMargin: Style.spacing.lg
+                                        anchors.right: parent.right; anchors.rightMargin: Style.spacing.md
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        maximumLineCount: 2
+                                        elide: Text.ElideRight
+                                        mayCut: true
+                                        text: srow.modelData
+                                        color: Commons.Color.popups.text
+                                        font.pixelSize: metrics.subtitle
+                                    }
+                                    MouseArea { id: sma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.pickSuggestion(srow.index + 1) }
                                 }
-                                UiText {
-                                    id: stext
-                                    anchors.left: badge.right; anchors.leftMargin: Style.spacing.lg
-                                    anchors.right: parent.right; anchors.rightMargin: Style.spacing.md
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    textFormat: Text.PlainText
-                                    wrapMode: Text.Wrap
-                                    maximumLineCount: 2
-                                    elide: Text.ElideRight
-                                    mayCut: true
-                                    text: srow.modelData
-                                    color: Commons.Color.popups.text
-                                    font.pixelSize: metrics.subtitle
-                                }
-                                MouseArea { id: sma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.pickSuggestion(srow.index + 1) }
                             }
                         }
                     }
@@ -904,12 +923,13 @@ Item {
                     // NOW: who asked, the question, status, and the answer larger than the transcript.
                     readonly property real below: composer.height + langBox.height + Style.spacing.xs + sugg.height + Style.spacing.md * 2
                     readonly property real avail: height - below - transcript.barHeight
+                    readonly property real room: root.tList ? Math.max(0, avail - transcript.least) : avail   // for NOW and the panel together
+                    readonly property real panelLeast: root.panel ? Math.min(itemsPanel.want, metrics.ctl * 3 + metrics.padY * 2) + Style.spacing.md : 0   // room for one item
                     NowCard {
                         id: nowPanel
                         objectName: "nowPanel"
                         daemon: backend
                         theme: metrics
-                        status: root.status
                         themedLinks: root.themedLinks
                         open: root.nowOpen
                         onToggled: root.nowOpen = !root.nowOpen
@@ -918,7 +938,7 @@ Item {
                         anchors.bottom: sugg.top
                         anchors.bottomMargin: root.tEmpty ? Style.spacing.md + convo.avail - height : Style.spacing.md   // nothing to list: rise to the hint line
                         width: parent.width
-                        height: !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * (root.team ? 0.5 : 0.35)) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail
+                        height: Math.max(Math.min(nowLeast, convo.avail), Math.min(convo.room - convo.panelLeast, !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * (root.team ? 0.5 : 0.35)) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail))
                     }
 
                     // Team meeting: replaces NOW. Last time drawer, "Earlier task?" callout, items by kind.
@@ -941,7 +961,7 @@ Item {
                         anchors.bottom: nowPanel.visible ? nowPanel.top : sugg.top
                         anchors.bottomMargin: Style.spacing.md
                         width: parent.width
-                        height: root.tList ? Math.min(want, nowPanel.visible ? !root.team ? convo.avail * 0.4 : Math.min(convo.avail * 0.45, Math.max(convo.avail * 0.25, metrics.ctl * 3 + metrics.padY * 2)) : convo.avail * 0.7) : Math.max(0, convo.avail - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0))   // team, beside an answer: a quarter, but room for one item
+                        height: root.tList ? Math.min(want, Math.max(0, convo.room - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0)), nowPanel.visible ? !root.team ? convo.avail * 0.4 : Math.min(convo.avail * 0.45, Math.max(convo.avail * 0.25, convo.panelLeast)) : convo.avail * 0.7) : Math.max(0, convo.avail - (nowPanel.visible ? nowPanel.height + Style.spacing.md : 0))   // team, beside an answer: a quarter, but room for one item
                     }
 
                     Transcript {
