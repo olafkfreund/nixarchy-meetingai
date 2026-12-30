@@ -40,8 +40,9 @@ Rectangle {
     readonly property real want: (root.bank ? qbank : icol).implicitHeight + root.theme.padY * 2
 
     radius: root.theme.radius
-    color: Qt.alpha(Commons.Color.accent, 0.12)
-    Rectangle { width: Style.space(4); height: parent.height - root.theme.radius; anchors.verticalCenter: parent.verticalCenter; x: Style.spacing.xs; radius: width / 2; color: Commons.Color.accent }
+    color: Qt.alpha(Commons.Color.foreground, 0.06)   // the accent tint is for answers only
+    border.width: 1
+    border.color: Qt.alpha(Commons.Color.foreground, 0.25)
     Flickable {
         id: flick
         ScrollBar.vertical: ScrollBar { objectName: "itemsBar"; policy: flick.contentHeight > flick.height + 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
@@ -56,12 +57,12 @@ Rectangle {
             daemon: root.daemon
             onPrepareRequested: root.prepareRequested()
             visible: root.bank
-            width: parent.width
+            width: parent.width - Style.space(10)   // room for the scroll bar
         }
         Column {
             id: icol
             visible: !root.bank
-            width: parent.width
+            width: parent.width - Style.space(10)   // room for the scroll bar
             spacing: Style.space(8)
             Column {   // the pre-meeting brief (#130): who and when, above the Last time drawer
                 objectName: "briefHeader"
@@ -204,6 +205,7 @@ Rectangle {
                                 IconButton { id: unlink; ts: root.theme.ts; iconText: root.iClose; tooltipText: "Unlink from the earlier item"; onClicked: root.daemon.updateItem(cell.modelData.id, { origin_item: "" }) }
                             }
                             IconButton {   // where an agent filed the item (#133)
+                                bordered: true
                                 objectName: "filedItem"
                                 visible: !!cell.modelData.filed
                                 x: Style.spacing.md + root.iconPx

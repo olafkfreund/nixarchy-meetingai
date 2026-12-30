@@ -31,7 +31,7 @@ Item {
 
     UiText {   // nothing yet: one line under the toggle, and NOW moves up to it
         id: hint
-        visible: root.open && root.daemon.transcript.count === 0
+        visible: root.open && root.daemon.connected && root.daemon.transcript.count === 0
         anchors { left: parent.left; right: parent.right; top: tbar.bottom; topMargin: Style.spacing.xs }
         textFormat: Text.PlainText
         text: root.daemon.recording ? "Listening for speech\u2026" : "Press record to start"
@@ -130,12 +130,13 @@ Item {
                     id: bub
                     visible: row.bubble
                     x: row.mine ? row.width - width : 0
-                    width: Math.min(row.width * 0.8, Math.max(btxt.implicitWidth, hdr.implicitWidth, row.more ? acts.implicitWidth : 0, row.editing || row.correcting ? Style.space(160) * root.theme.ts : 0) + root.theme.padX * 1.5)
+                    objectName: row.mine ? "myBubble" : "bubble"
+                    width: Math.ceil(Math.min(row.width * 0.8, Math.max(btxt.implicitWidth, hdr.implicitWidth, row.more ? acts.implicitWidth : 0, row.editing || row.correcting ? Style.space(160) * root.theme.ts : 0) + root.theme.padX * 1.5))   // whole pixels: else the right border is lost
                     height: bcol.implicitHeight + root.theme.padY * 1.5
                     radius: root.theme.radius
-                    border.width: row.flash ? 2 : 0
-                    border.color: Commons.Color.accent
-                    color: row.mine ? Qt.alpha(Commons.Color.accent, 0.14) : Qt.alpha(Commons.Color.foreground, 0.06)
+                    border.width: row.flash ? 2 : row.mine ? 1 : 0   // the accent tint is for answers only
+                    border.color: row.flash ? Commons.Color.accent : Qt.alpha(Commons.Color.foreground, 0.25)
+                    color: Qt.alpha(Commons.Color.foreground, 0.06)
                     Column {
                         id: bcol
                         x: root.theme.padX * 0.75; y: root.theme.padY * 0.75
@@ -355,8 +356,9 @@ Item {
                         }
                     }
                 }
-                UiText {
+                ErrorText {
                     id: err
+                    failed: row.who === "error"
                     visible: !row.answer && !row.bubble
                     width: parent.width
                     textFormat: Text.PlainText

@@ -84,7 +84,7 @@ BarWidget {
     SequentialAnimation on pulse {
         loops: Animation.Infinite
         running: root.pulsing
-        NumberAnimation { to: 0.6; duration: 900; easing.type: Easing.InOutSine }
+        NumberAnimation { to: 0.75; duration: 900; easing.type: Easing.InOutSine }
         NumberAnimation { to: 1; duration: 900; easing.type: Easing.InOutSine }
     }
 
@@ -156,7 +156,8 @@ BarWidget {
             color: root.busy ? rec.red : root.calls.call === "maybe" ? Commons.Color.bar.text : "transparent"
             border.width: !root.busy && root.calls.call === "call" ? Math.max(1, Math.round(Style.space(2))) : 0
             border.color: rec.red
-            opacity: root.pulsing ? root.pulse : (!root.busy && root.calls.call === "maybe" ? 0.35 : 1)
+            scale: root.pulsing ? root.pulse : 1   // the colour stays at full strength, so it always reads
+            opacity: !root.busy && root.calls.call === "maybe" ? 0.35 : 1
         }
         Text {
             visible: client.recording

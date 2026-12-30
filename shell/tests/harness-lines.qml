@@ -402,8 +402,14 @@ ShellRoot {
                 root.keyed(card).chips = [];
                 pe.text = "";
                 var one = { key: Qt.Key_1, modifiers: 0, accepted: false };
+                const had = c.suggestions;
+                c.suggestions = [];
                 root.keyed(card).fieldKey(one);
-                root.out.digitStillPicks = one.accepted;
+                const typed = !one.accepted;   // nothing to pick: the digit is typed (#253)
+                c.suggestions = ["Fake suggestion"];
+                root.keyed(card).fieldKey(one);
+                c.suggestions = had;
+                root.out.digitStillPicks = typed && one.accepted;
                 pe.text = "- noted by key";
                 root.keyed(card).fieldKey({ key: Qt.Key_Return, modifiers: 0, accepted: false });
                 if (c) c.send("test.recipes_reconnect", {});

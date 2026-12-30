@@ -49,3 +49,4 @@ if opens:
 if bad:
     sys.exit(f"FAIL (lint): Markdown without safeMarkdown: {', '.join(bad)}")
 PY
+python3 "$(dirname "$0")/buttons.py"   # a word without a border does not look like a button (#253)
