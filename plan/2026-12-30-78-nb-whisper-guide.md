@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 78
 tiers:
   1: "light — documentation in one file, checked by building and running the snippet itself"
