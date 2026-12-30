@@ -15,8 +15,9 @@ Item {
     required property string elapsed   // "" when nothing is recorded
     required property string model
     required property int digits       // how many suggestions a digit key sends now
+    required property bool listening   // the overlay gets the keys
     readonly property bool failed: root.status === "Failed" || root.status === "Not connected"
-    readonly property var keys: (root.digits > 0 ? [{ key: root.digits === 1 ? "1" : "1-" + root.digits, does: "ask next" }] : []).concat([{ key: "Esc", does: "close" }, { key: "F1", does: "all keys" }])
+    readonly property var keys: !root.listening ? [] : (root.digits > 0 ? [{ key: root.digits === 1 ? "1" : "1-" + root.digits, does: "ask next" }] : []).concat([{ key: "Esc", does: "close" }, { key: "F1", does: "all keys" }])
     readonly property real gap: Style.space(16)
 
     implicitHeight: word.implicitHeight

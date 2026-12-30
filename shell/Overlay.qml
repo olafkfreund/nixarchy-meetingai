@@ -62,7 +62,9 @@ Item {
     readonly property bool iv: backend.settings.meeting_mode === "interviewer"
     readonly property bool panel: root.team || root.iv || root.briefOpen || root.itemsOpen   // the card above NOW: Items (team / voice command), Question bank (interviewer) or the brief (#130)
     // How many suggestions the digit keys send now: none while something else takes the keys.
-    readonly property int digits: !root.library && root.previewText === "" && composer.empty ? Math.min(3, backend.suggestions.length) : 0
+    readonly property var focused: card.Window.activeFocusItem
+    readonly property bool typingElsewhere: !!root.focused && root.focused.cursorPosition !== undefined && root.focused.objectName !== "composerInput"   // a name, a correction, a note
+    readonly property int digits: !root.library && root.previewText === "" && composer.empty && !root.typingElsewhere ? Math.min(3, backend.suggestions.length) : 0
     property string itemsFilter: ""
     property bool itemsOpen: false
     property string toastText: ""
@@ -565,6 +567,7 @@ Item {
                 elapsed: hdr.live && !hdr.finishing ? root.elapsed : ""
                 model: (backend.now.provider + " " + backend.now.model).trim()
                 digits: root.digits
+                listening: !root.picking   // a file dialog has the keyboard
                 x: Style.spacing.lg
                 y: Math.floor(parent.height - height - Style.spacing.md)
                 width: parent.width - Style.spacing.lg * 2
@@ -922,7 +925,7 @@ Item {
 
                     // NOW: who asked, the question, status, and the answer larger than the transcript.
                     readonly property real below: composer.height + langBox.height + Style.spacing.xs + sugg.height + Style.spacing.md * 2
-                    readonly property real avail: height - below - transcript.barHeight
+                    readonly property real avail: Math.max(0, height - below - transcript.barHeight)
                     readonly property real room: root.tList ? Math.max(0, avail - transcript.least) : avail   // for NOW and the panel together
                     readonly property real panelLeast: root.panel ? Math.min(itemsPanel.want, metrics.ctl * 3 + metrics.padY * 2) + Style.spacing.md : 0   // room for one item
                     NowCard {
@@ -938,7 +941,7 @@ Item {
                         anchors.bottom: sugg.top
                         anchors.bottomMargin: root.tEmpty ? Style.spacing.md + convo.avail - height : Style.spacing.md   // nothing to list: rise to the hint line
                         width: parent.width
-                        height: Math.max(Math.min(nowLeast, convo.avail), Math.min(convo.room - convo.panelLeast, !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * (root.team ? 0.5 : 0.35)) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail))
+                        height: Math.max(root.nowOpen ? Math.min(nowLeast, convo.avail) : nowWant, Math.min(convo.room - convo.panelLeast, !root.nowOpen ? nowWant : root.panel ? Math.min(nowWant, convo.avail * (root.team ? 0.5 : 0.35)) : root.tEmpty ? Math.min(nowWant, convo.avail) : root.tList ? Math.min(nowWant, convo.avail * 0.7) : convo.avail))
                     }
 
                     // Team meeting: replaces NOW. Last time drawer, "Earlier task?" callout, items by kind.
@@ -973,7 +976,7 @@ Item {
                         onToggled: root.transcriptOpen = !root.transcriptOpen
                         anchors.top: parent.top
                         width: parent.width
-                        height: root.tEmpty ? barHeight : (root.panel ? itemsPanel : nowPanel).y
+                        height: root.tEmpty ? barHeight : Math.max(0, (root.panel ? itemsPanel : nowPanel).y)
                     }
                 }
             }

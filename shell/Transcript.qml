@@ -82,7 +82,7 @@ Item {
     }
 
     Item {
-        visible: root.open
+        visible: root.open && root.height > tbar.height + Style.spacing.md   // the smallest window at large text has no room
         anchors { top: tbar.bottom; left: parent.left; right: parent.right; bottom: parent.bottom; bottomMargin: Style.spacing.md }
         IconButton {   // the rows are a window around a searched line; live lines are only counted
             id: backBtn
@@ -154,11 +154,15 @@ Item {
                     border.width: row.flash ? 2 : 0
                     border.color: Commons.Color.accent
                     color: "transparent"
+                    // While the start of a long line is scrolled away, its speaker stays at the top of the list.
+                    readonly property real stick: Math.round(Math.max(0, Math.min(tlist.contentY - row.y, logRow.height - root.theme.ctl)))
+                    Rectangle { visible: root.folded && logRow.stick > 0; z: 1; y: logRow.stick; width: parent.width; height: root.theme.ctl; color: Commons.Color.popups.background }   // the text goes under it
                     UiText {
                         id: rowTime
+                        z: 2
                         objectName: "rowTime"
                         visible: text !== ""
-                        y: root.lineTop
+                        y: root.lineTop + logRow.stick
                         width: root.folded ? implicitWidth : root.timeW
                         horizontalAlignment: Text.AlignRight
                         textFormat: Text.PlainText
@@ -172,7 +176,8 @@ Item {
                         id: blabel
                         objectName: "bubbleLabel"
                         x: !root.folded ? root.timeW + root.colGap : rowTime.visible ? rowTime.width + root.colGap : 0
-                        y: root.lineTop
+                        y: root.lineTop + logRow.stick
+                        z: 2
                         width: Math.min(Math.ceil(implicitWidth), root.nameW)
                         elide: Text.ElideRight
                         mayCut: true   // a long name; the hint has it in full
@@ -203,6 +208,7 @@ Item {
                         objectName: "rowMore"
                         visible: row.actionable
                         anchors.right: parent.right
+                        y: logRow.stick; z: 2
                         ts: root.theme.ts
                         text: "\u22ef"
                         Accessible.name: "more"

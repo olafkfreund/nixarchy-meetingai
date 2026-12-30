@@ -39,8 +39,8 @@ ShellRoot {
     function keys() { return root.named("statusKey").map(function(k) { return k.text; }).join("|"); }
     function row(who, speaker, body, t0, x) { root.c.addRow(who, speaker, body, false, -1, t0, t0, x); }
     readonly property string answer: Array(30).fill("Name the owner, the date and the open risk.").join("\n\n")
-    property string longLine: ""   // as long as wraps to two lines at the text size
-    readonly property string words: "Before we close, I want to know who owns the alert for the slow consumer, and by when the new limit is live in both regions."
+    property string longLine: ""
+    readonly property string words: "Before we close, I want to know who owns the alert for the slow consumer, and by when the new limit is live in both regions. "
     readonly property string longName: "Maximiliana Featherstonehaugh"
 
     // The last line of the talk: is its speaker, and are two whole lines of its text, inside the list?
@@ -99,6 +99,8 @@ ShellRoot {
             root.now({ body: "Say it." });
             const r = root.named("logRow")[0], more = root.find("rowMore", r); more.clicked();
             root.out.actions = ["copyLine", "correctLine", "bookmarkLine", "askLine"].every(function(a) { return root.find(a, r) !== null; }); more.clicked();
+            root.find("rowMore", r).clicked(); root.find("correctLine", r).clicked(); root.out.keysCorrect = root.find("correctInput", r) !== null && root.keys(); root.find("composerInput").forceActiveFocus();
+            overlay.pickerSeen("attach", true); root.out.keysPicker = root.keys(); overlay.pickerSeen("attach", false);
             overlay.showLibrary("restore"); root.out.keysLibrary = root.keys(); root.out.libraryState = root.find("statusState") !== null; overlay.library = false;
             root.state({ recording: false, finishing: true }); root.out.finishing = root.texts("Finishing") === 1 && root.find("statusTime") === null; root.state({ recording: true, finishing: false });
             root.c.lineRequested("a1");
@@ -109,13 +111,24 @@ ShellRoot {
             root.out.folds.s160 = root.edges("rowText").join();
             root.out.timesWhole = root.named("rowTime").length === 5 && root.named("rowTime").every(function(t) { return t.contentWidth <= t.width + 0.5; });
             root.out.wide = root.named("rowText").every(function(t) { return t.contentWidth <= t.width + 0.5 && root.x(t) + t.width <= root.x(t.parent.parent) + t.parent.parent.width; });
-            overlay.live = { x: 100, y: 100, w: 560, h: 700, sized: true };
+            root.out.beside160 = root.x(root.find("rowText")) > root.x(root.find("bubbleLabel"));
+            overlay.live = { x: 100, y: 100, w: 640, h: 700, sized: true };   // folds at 160%, not at 100%
         },
         function() {
             root.out.folds.small = root.edges("rowText").join();
             root.out.foldedAbove = root.named("logRow").every(function(r) { return root.bottom(root.find("bubbleLabel", r)) <= root.top(root.find("rowText", r)) + 1; });
             root.out.wideSmall = root.named("rowText").every(function(t) { return t.contentWidth <= t.width + 0.5; });
             root.out.keysSmall = root.keys(); root.out.stateSmall = root.find("statusState").truncated === false;
+            root.c.setSetting("text_scale", 100);
+        },
+        function() {
+            root.out.unfolded100 = root.x(root.find("rowText")) > root.x(root.find("bubbleLabel"));
+            root.c.setSetting("text_scale", 160);
+            root.c.suggestions = ["Who owns the alert?", "What is the retry policy?", "How do you replay?"]; root.now({ body: root.answer });
+            overlay.live = { x: 100, y: 100, w: 520, h: 420, sized: true };
+        },
+        function() {   // the smallest window: less is shown, but no size turns negative
+            root.out.smallest = root.all(root.card, function(i) { return i.height < 0; }, []).length === 0 && root.bottom(root.find("statusState")) <= root.card.height;
             overlay.live = null; 
             root.now({ body: root.answer }); root.c.suggestions = ["Who owns the alert?", "What is the retry policy?", "How do you replay?"];
         }
@@ -124,7 +137,7 @@ ShellRoot {
             function() { root.c.setSetting("text_scale", s); },
             function() {
                 root.mode("interview");
-                root.longLine = root.words.slice(0, s === 100 ? 200 : 80);
+                root.longLine = root.words.repeat(4);   // taller than the list at large text: its end is shown, and its speaker stays
                 root.row("system", "Priya", root.longLine, 3710 + s, { lineId: "b" + s, speakerKey: "s1" });
                 root.clipper(root.find("rowText")).follow = true;
             },

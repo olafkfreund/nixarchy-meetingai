@@ -31,7 +31,7 @@ want = {"rows": 6, "names": "Priya|You|Room|You asked|Maximiliana Featherstoneha
         "keys1": "1 ask next|Esc close|F1 all keys", "keys2": "1-2 ask next|Esc close|F1 all keys", "keys3": "1-3 ask next|Esc close|F1 all keys",
         "keysQuote": "Esc close|F1 all keys", "keysCapture": "Esc close|F1 all keys", "keysLibrary": "Esc close|F1 all keys", "libraryState": True,
         "askRow": 1, "state": "Ready", "model": "claude-sub sonnet", "once": "1,1,1,1", "time": True, "spoken": True, "failed": "Failed1",
-        "actions": True, "finishing": True, "flash": 1, "timesWhole": True, "wide": True, "wideSmall": True, "foldedAbove": True, "stateSmall": True}
+        "actions": True, "finishing": True, "flash": 1, "timesWhole": True, "wide": True, "wideSmall": True, "foldedAbove": True, "beside160": True, "unfolded100": True, "smallest": True, "keysCorrect": "Esc close|F1 all keys", "keysPicker": "", "stateSmall": True}
 bad = [f"{k}: want {v!r}, got {d.get(k)!r}" for k, v in want.items() if d.get(k) != v]
 edges = d.get("edges", "").split(",")
 if len(edges) != 5 or len(set(edges)) != 1:
