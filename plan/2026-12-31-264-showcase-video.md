@@ -40,19 +40,24 @@ invented "Release planning" meeting of #240. A second script inside the VM turns
 screen with `wf-recorder`. The host script then adds captions and title cards with `ffmpeg` and removes the VM.
 
 What is real: the desktop, the plugin and every view. What is not: the meeting, its transcript and the answers, which the
-replay program sends. The video says so on screen, as the README does for the pictures.
+replay program sends. A small line, "Invented meeting, replayed by a test program", stays on screen in every scene with
+the app.
+
+Nothing private can reach the video, because the VM never has any: it is new for each run, made with no shared folder and
+no credentials, and started with `--no-ssh-agent --no-gpg-agent`. Only the plugin, the replay program and the guest script
+are copied in, and the recorder runs inside the VM. Notifications stay off there.
 
 Scenes, about 60 seconds, no sound, one short caption each:
 
 | Seconds | On screen | Caption |
 |---|---|---|
 | 0-4 | title card | nixarchy-meetingai: a meeting copilot for Omarchy on NixOS |
-| 4-16 | the overlay opens and lines arrive | Live transcript, made on your own machine |
+| 4-16 | the overlay opens and lines arrive | Follow the call as a live transcript |
 | 16-24 | actions, decision and question | Actions, decisions and questions, collected as you talk |
 | 24-38 | "What should I say?" is typed and answered | Ask while the call goes on |
 | 38-45 | the compact view over the desktop | A small card when you need the screen |
 | 45-56 | the library, then the notes of one meeting | Notes you can search later |
-| 56-60 | end card with the repository address | Invented meeting, replayed by a test program |
+| 56-60 | end card with the repository address | github.com/olafkfreund/nixarchy-meetingai |
 
 Settings, from a trial in such a VM on 2026-12-31:
 
@@ -61,6 +66,9 @@ Settings, from a trial in such a VM on 2026-12-31:
 - Views change through the commands behind the keys (`omarchy-shell shell summon nixarchy.meetingai`,
   `omarchy-shell meetingai compact` and `meetings`). A simulated SUPER + ALT + M did nothing in the trial, because the
   keys were not installed there.
+- The question is typed with `wtype`. The notes open with `omarchy-shell shell summon nixarchy.meetingai '{"meeting":"1"}'`,
+  which the installed plugin supports (`Overlay.qml:229`).
+- The transcript caption does not say "on your own machine": the names Maya and Jonas need a speech engine such as Deepgram.
 - A calm wallpaper from the stock theme. The compact card is see-through and hard to read over the default one.
 
 The file is H.264 MP4, at most 10 MB (GitHub's limit for a video attachment on a free plan). GitHub does not play a video
@@ -78,8 +86,8 @@ memory and 4 processor cores for a few minutes on p620.
 
 | Outcome | Proven by | When |
 |---|---|---|
-| O1 a video of about a minute in the repository | `ffprobe` on the file: H.264, 1920x1080, 50 to 75 seconds, at most 10 MB | pre-merge |
-| O2 invented, throwaway and repeatable | the script makes the file from nothing; a frame of every second was looked at; the VM is gone afterwards | pre-merge |
+| O1 a video of about a minute in the repository | `ffprobe` on the file: one H.264 stream, 1920x1080, no audio, 50 to 75 seconds, at most 10 MB; the whole video shows the desktop, arriving lines, the items, the typed question and its answer, the compact card and opened notes | pre-merge |
+| O2 invented, throwaway and repeatable | the script makes the file from nothing; the list of files copied into the VM; every changed frame and the poster were looked at; no VM is left after a good run, a failed run or a name that is taken | pre-merge |
 | O3 near the top of the README | the branch's README on GitHub shows the poster and its link opens the video | pre-merge |
 | O4 plays on the GitHub page | the README on main shows a player that plays the video | post-merge |
 
@@ -87,13 +95,14 @@ memory and 4 processor cores for a few minutes on p620.
 
 1. `shell/tests/showcase-video.sh` (host) and `shell/tests/showcase-video-guest.sh` (VM), and in
    `shell/tests/fake-daemon.py` only what the scenes need, behind `--showcase`. → verify with `shellcheck` on both
-   scripts, one full run, and `shell/tests/showcase.sh` into a scratch folder (its pictures must still work).
+   scripts, one full run, one run made to fail after the VM
+   exists (no VM left), one run with a name that is taken (refused, and that VM is still there), and `shell/tests/showcase.sh` into a scratch folder (its pictures must still work).
    Deps: none
    Traps: remove only the VM this run made, also when it fails. Share no folder of the owner's with the VM. Nothing may
    start quickshell on the owner's desktop. No stress load on p620.
    Skills: nixarchy-vm:microvm-sandbox
-2. `docs/video/showcase.mp4` and `docs/video/poster.png`. → verify with `ffprobe`, and by looking at one frame for
-   every second, for private content, unreadable text and wrong captions.
+2. `docs/video/showcase.mp4` and `docs/video/poster.png`. → verify with `ffprobe`, and by looking at the poster and at
+   every frame that differs from the one before (contact sheets), for private content, unreadable text and wrong captions.
    Deps: 1
    Traps: public repository, invented content only. Commit the final version once.
    Skills: none
@@ -123,3 +132,9 @@ None yet.
 ## Evidence
 
 ## Review triage
+
+- codex-plan r1: 4 findings
+- codex-plan r1 F1 [blocker] the checks do not prove where everything in the video comes from => fixed (plan/2026-12-31-264-showcase-video.md)
+- codex-plan r1 F2 [blocker] the transcript caption claims more than the README => fixed (plan/2026-12-31-264-showcase-video.md)
+- codex-plan r1 F3 [blocker] O1 could pass with scenes missing => fixed (plan/2026-12-31-264-showcase-video.md)
+- codex-plan r1 F4 clean-up is checked only after a good run => fixed (plan/2026-12-31-264-showcase-video.md)
