@@ -110,6 +110,9 @@ is the second line of defence.
 - 2: `nix run --inputs-from . nixpkgs#cargo-audit -- audit` → exit 0, no vulnerability
 - O4: `nix run --inputs-from . nixpkgs#cargo-audit -- audit` → exit 0, no vulnerability
 - O5: `cargo test --test mcp_flow` → 3 passed
+- 3 red: `probe absent`, the crashed database without its `-wal` file → the new line is missing, in both directions
+- 3: `probe`, new build `1a1272c` (SQLite 3.54.1) against old build `c5c9f42` (SQLite 3.51.3) → cases (a) to (f) passed
+- O3: `probe`, the same run → cases (a) to (f) passed
 
 ## Review triage
 
