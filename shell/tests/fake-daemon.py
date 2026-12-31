@@ -816,7 +816,7 @@ class Handler(socketserver.StreamRequestHandler):
             ("system", "Jonas", "I am away on Saturday, so not me.", 652),
         ]:
             self.say(role, name, text, at, 0.09 if showcase_video else 0)
-        if showcase_video:
+        if showcase_video and SHOW_LATE not in DATA["items.list"]:
             DATA["items.list"].append(SHOW_LATE)
             self.send({"event": "items.updated", "meeting": "m2"})
         time.sleep(1)

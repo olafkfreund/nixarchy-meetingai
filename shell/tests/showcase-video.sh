@@ -5,7 +5,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-out=${1:-$repo/docs/video}
+out=$(realpath -m "${1:-$repo/docs/video}")
 vm=${VM_NAME:-meetingai-video-$$}
 calc() { awk "BEGIN { printf \"%.3f\", $1 }"; }
 pkg() { nix build --no-link --print-out-paths --inputs-from "$repo" "nixpkgs#$1" | head -1; }
@@ -16,12 +16,16 @@ font=$(find "$fonts" -name 'JetBrainsMonoNerdFont-Regular.ttf' | head -1)
 bold=$(find "$fonts" -name 'JetBrainsMonoNerdFont-Bold.ttf' | head -1)
 [ -f "$font" ] && [ -f "$bold" ] || { echo "FAIL: no font" >&2; exit 1; }
 
-nixarchy vm create "$vm" --template nixarchy-desktop   # refuses a name that is taken, before the clean-up below is set
 work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+nixarchy vm create "$vm" --template nixarchy-desktop   # refuses a name that is taken, before the VM's clean-up is set
 cleanup() {
+    local rc=$?
+    cd /   # not in the folder that goes away
     rm -rf "$work"
     nixarchy vm stop "$vm" >/dev/null 2>&1 || true   # not running: nothing to stop
-    nixarchy vm rm "$vm" || echo "FAIL: VM $vm is still there" >&2
+    nixarchy vm rm "$vm" || { echo "FAIL: VM $vm is still there" >&2; rc=1; }
+    exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -52,17 +56,19 @@ cp "$share/marks" "$work/"
 # wf-recorder labels its normal-range video as full range, which washes the colours out.
 ffmpeg -loglevel error -i "$share/raw.mp4" -c copy -bsf:v h264_metadata=video_full_range_flag=0 "$work/raw.mp4"
 
-# The captions sit in a band under the app's card. Text goes through files, so nothing in it needs escaping.
+# The captions sit in a band under the app's card. Text goes through files, so nothing in it needs escaping;
+# neither does the path, because ffmpeg runs inside the folder.
+cd "$work"
 declare -A at
 while read -r name t; do at[$name]=$t; done <"$work/marks"
 bg=0x1a1b26 fg=0xc0caf5 blue=0x7aa2f7 dim=0x9aa5ce
 filter="drawbox=y=1018:w=iw:h=62:color=$bg@1:t=fill"
 text() { printf '%s' "$2" >"$work/$1.txt"; }
 text note "Invented meeting, replayed by a test program"
-filter+=",drawtext=fontfile=$font:textfile=$work/note.txt:fontsize=22:fontcolor=$dim:x=w-tw-40:y=1038"
+filter+=",drawtext=fontfile=$font:textfile=note.txt:fontsize=22:fontcolor=$dim:x=w-tw-40:y=1038"
 caption() {   # scene, next scene, text
     text "$1" "$3"
-    filter+=",drawtext=fontfile=$bold:textfile=$work/$1.txt:fontsize=32:fontcolor=$fg:x=40:y=1032:enable='between(t,${at[$1]},${at[$2]})'"
+    filter+=",drawtext=fontfile=$bold:textfile=$1.txt:fontsize=32:fontcolor=$fg:x=40:y=1032:enable='between(t,${at[$1]},${at[$2]})'"
 }
 caption live items "Follow the call as a live transcript"
 caption items ask "Actions, decisions and questions, collected as you talk"
@@ -71,7 +77,7 @@ caption compact library "A small card when you need the screen"
 caption library end "Notes you can search later"
 card() {   # name, big line, small line, seconds
     text "$1-a" "$2"; text "$1-b" "$3"
-    ffmpeg -loglevel error -y -f lavfi -i "color=$bg:s=1920x1080:r=30:d=$4" -vf "drawtext=fontfile=$bold:textfile=$work/$1-a.txt:fontsize=72:fontcolor=$blue:x=(w-tw)/2:y=440,drawtext=fontfile=$font:textfile=$work/$1-b.txt:fontsize=36:fontcolor=$fg:x=(w-tw)/2:y=560,format=yuv420p" -c:v libx264 -crf 16 "$work/$1.mp4"
+    ffmpeg -loglevel error -y -f lavfi -i "color=$bg:s=1920x1080:r=30:d=$4" -vf "drawtext=fontfile=$bold:textfile=$1-a.txt:fontsize=72:fontcolor=$blue:x=(w-tw)/2:y=440,drawtext=fontfile=$font:textfile=$1-b.txt:fontsize=36:fontcolor=$fg:x=(w-tw)/2:y=560,format=yuv420p" -c:v libx264 -crf 16 "$work/$1.mp4"
 }
 card title "nixarchy-meetingai" "A meeting copilot for Omarchy on NixOS" 4
 card last "nixarchy-meetingai" "github.com/olafkfreund/nixarchy-meetingai" 4

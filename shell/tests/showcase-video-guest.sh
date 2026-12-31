@@ -16,7 +16,9 @@ overlay() { omarchy-shell shell summon nixarchy.meetingai "$1"; }
 mkdir -p ~/.config/omarchy/plugins "$(dirname "$sock")"
 cp -r "$in/plugin" ~/.config/omarchy/plugins/nixarchy.meetingai
 omarchy-shell shell rescanPlugins
-for _ in $(seq 20); do omarchy plugin enable nixarchy.meetingai --section right && break; sleep 1; done
+enabled=
+for _ in $(seq 20); do omarchy plugin enable nixarchy.meetingai --section right && enabled=1 && break; sleep 1; done
+[ -n "$enabled" ] || { echo "FAIL: the plugin was not turned on" >&2; exit 1; }
 # In the config, so that a reload keeps it.
 cat >>~/.config/hypr/monitors.lua <<'LUA'
 omarchy_monitor_panel_settings = false
@@ -37,7 +39,8 @@ mark() { echo "$1 $(date +%s%3N)" >>/tmp/marks; }
 
 sleep 1
 python3 "$in/fake-daemon.py" "$sock" /tmp/fake.log --showcase-video >/tmp/fake.out 2>&1 &
-sleep 0.5
+for _ in $(seq 50); do [ -S "$sock" ] && break; sleep 0.1; done
+[ -S "$sock" ] || { cat /tmp/fake.out >&2; echo "FAIL: the replay program did not start" >&2; exit 1; }
 mark live; overlay '{}'
 sleep 13
 mark items; sleep 7

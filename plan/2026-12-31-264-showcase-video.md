@@ -143,6 +143,10 @@ Revert the commit. The video stays in the git history.
 - 1: `shell/tests/showcase-video.sh` in four runs that failed after the VM was made (desktop not started, plugin not known,
   recorder stopped, wrong number format) → exit code not 0, VM removed each time, nothing written to the output folder
 - 1: `VM_NAME=<existing VM> shell/tests/showcase-video.sh` → "already exists", exit 1, that VM still there
+- 1: `shell/tests/showcase-video.sh` again after the review fixes, with a comma and a colon in `TMPDIR` → exit 0, same scenes,
+  VM removed. The committed video is from the take before; the fixes do not change the picture
+- 1: `shell/tests/showcase-video.sh` with a stand-in for `nixarchy` → name taken: exit 1 and nothing stopped or removed;
+  removal refused: "is still there", exit 1; start fails: exit 1 and the VM is removed
 - 1: `shell/tests/showcase.sh <scratch folder>` → exit 0, five files of the usual size
 - 2: docs/video/showcase.mp4
 - 2: docs/video/poster.png
@@ -150,8 +154,11 @@ Revert the commit. The video stays in the git history.
 - O1: `ffprobe docs/video/showcase.mp4` → one H.264 stream, 1920x1080, no audio, 67.8 seconds, 1.4 MB; all scenes are there
 - O2: list of files the script copied into the VM → the plugin, fake-daemon.py, showcase-video-guest.sh, release-notes.md and
   the path of the recorder; `hostname` was put there by the VM tool. No shared folder, no agents
-- O2: contact sheet of the frames with a clear change, one of every second of the take before, and the poster, all looked at
-  → invented content only, no notifications
+- O2: contact sheets of the final video (one frame per second, and the frames with a clear change) and the poster, looked at →
+  invented content only
+- O2: `ffmpeg` difference of every two frames of the final video, outside the app's card → only the small card (43 to 51
+  seconds) and the clock of the bar change, so no notification appeared
+- O3: README of the branch as GitHub renders it → the poster is there and links to the video; both files load (HTTP 200)
 
 ## Review triage
 
@@ -160,3 +167,11 @@ Revert the commit. The video stays in the git history.
 - codex-plan r1 F2 [blocker] the transcript caption claims more than the README => fixed (plan/2026-12-31-264-showcase-video.md)
 - codex-plan r1 F3 [blocker] O1 could pass with scenes missing => fixed (plan/2026-12-31-264-showcase-video.md)
 - codex-plan r1 F4 clean-up is checked only after a good run => fixed (plan/2026-12-31-264-showcase-video.md)
+- codex-diff r1: 7 findings
+- codex-diff r1 F1 [blocker] the VM is left behind when the temporary folder cannot be made => fixed (shell/tests/showcase-video.sh)
+- codex-diff r1 F2 [blocker] exit 0 although the VM could not be removed => fixed (shell/tests/showcase-video.sh)
+- codex-diff r1 F3 filming goes on when the plugin was not turned on => fixed (shell/tests/showcase-video-guest.sh)
+- codex-diff r1 F4 filming goes on when the replay program did not start => fixed (shell/tests/showcase-video-guest.sh)
+- codex-diff r1 F5 a comma or colon in the temporary path breaks the ffmpeg filter => fixed (shell/tests/showcase-video.sh)
+- codex-diff r1 F6 a reconnect adds the open question twice => fixed (shell/tests/fake-daemon.py)
+- codex-diff r1 F7 the checks of the final frames and of GitHub are not recorded => fixed (plan/2026-12-31-264-showcase-video.md)
