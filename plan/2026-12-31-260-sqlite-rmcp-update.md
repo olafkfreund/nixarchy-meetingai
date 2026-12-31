@@ -17,6 +17,7 @@ files:
   - Cargo.lock
   - src/daemon/session/library.rs
   - src/db/encryption.rs # one new test only
+  - tests/old_data.rs # the same content checks for both old databases
 dependencies:
   - Cargo.toml
   - Cargo.lock
@@ -32,7 +33,10 @@ which has RUSTSEC-2026-0462 in a part we do not build. Approved decisions:
 - `rmcp` `=3.9.0`, with `rmcp-macros` 3.9.0 in the lock file.
 - A test on the SQLite version that really runs, because the audit cannot see it.
 - No change to the key, the encryption settings, the tables or the Rust version (1.99).
-- p620 gets it only after a backup, and only with the owner's OK.
+- p620 gets it only after a backup that was shown to open, and only with the owner's OK.
+
+Correction to the spec: it says an old MCP server can keep the database open. It cannot; only the daemon opens it, and the
+MCP server asks the daemon. Cases (e) and (f) of step 3 stay as an extra check.
 
 ## Done when
 
@@ -46,10 +50,13 @@ which has RUSTSEC-2026-0462 in a part we do not build. Approved decisions:
 
 ## Steps
 
-1. `src/db/encryption.rs` tests: add `the_bundled_sqlite_has_the_wal_fix`, which asserts `rusqlite::version_number() >= 3_054_000`,
+1. `tests/old_data.rs`: today the plain database is checked for its header, its key file and one title only. Move the content
+   checks of `data_written_before_the_rewrite_reads_back` into a helper and run it on both old databases, the plain one after
+   it was converted, closed and opened again. See it pass with the old library. `src/db/encryption.rs` tests: add `the_bundled_sqlite_has_the_wal_fix`, which asserts `rusqlite::version_number() >= 3_054_000`,
    and see it fail. Then `Cargo.toml` `rusqlite` 0.40.2 → 0.44.0, `cargo update -p rusqlite`, and in
    `src/daemon/session/library.rs:223` compare `code.extended_code.get()` → verify by the new test, `cargo test --lib -- db::`,
-   `cargo test --test old_data --test first_open`, and the test for a series name that is taken
+   `cargo test --test old_data --test first_open`, and
+   `series_commands_accept_rechecks_and_moves_items`, which covers a series name that is taken
    Deps: #262 merged, and `main` merged into this branch
    Traps: never regenerate `tests/fixtures/old-history`; keep `cargo update` to the named crates
    Skills: none
@@ -62,7 +69,8 @@ which has RUSTSEC-2026-0462 in a part we do not build. Approved decisions:
    `tests/fixtures/old-history` between the two builds → verify that all six pass: (a) new writes, old reads; (b) new exits
    without closing and leaves a `-wal` with data, old reads; (c) the same with old and new swapped; (d) new encrypts the plain
    database, old reads; (e) old holds the database open while new writes, then reads the line; (f) the same swapped. Every read
-   checks `integrity_check`, `cipher_integrity_check`, an old line and the new line, and each build prints its SQLite version
+   checks `integrity_check`, `cipher_integrity_check`, an old line and the new line, and each build prints its SQLite version. For (b) and (c), make two copies before anything opens the result: without
+   the `-wal` file the new line must be missing, with it the line must be there. Record the commit of both builds
    Deps: 1, 2
    Traps: copies only, never the real database
    Skills: none
@@ -70,8 +78,10 @@ which has RUSTSEC-2026-0462 in a part we do not build. Approved decisions:
 ## Post-merge
 
 1. Ask the owner for the OK to deploy on p620.
-2. Stop the daemon and copy `history.db`, its `-wal` file if there is one, and its key to a private folder. Deploy.
-3. Open an old meeting, search for a word in it, and record a short test meeting. Delete the copy only when the owner agrees.
+2. Stop the daemon and copy `history.db`, its `-wal` file if there is one, and its key to a private folder.
+3. Before deploying, prove the backup: open a second copy of it with the installed old version, as a throwaway daemon with its
+   own folders. The last meeting and its transcript must be there. Leave the backup itself untouched.
+4. Deploy, then open an old meeting, search for a word in it, and record a short test meeting. Delete the copy only when the owner agrees.
 
 ## Tests
 
@@ -94,4 +104,7 @@ None yet.
 
 ## Review triage
 
-None yet.
+- codex r1: 3 findings
+- codex r1 F1 [blocker] the backup on p620 is never shown to open => fixed (plan/2026-12-31-260-sqlite-rmcp-update.md)
+- codex r1 F2 [blocker] the test of the plain database can pass although content was lost => fixed (plan/2026-12-31-260-sqlite-rmcp-update.md)
+- codex r1 F3 the crash cases can pass without recovering anything from the `-wal` file => fixed (plan/2026-12-31-260-sqlite-rmcp-update.md)
