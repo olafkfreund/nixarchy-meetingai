@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 264
 tiers:
   1: "standard — two new test-only scripts, checked by running them"
