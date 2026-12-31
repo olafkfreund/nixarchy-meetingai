@@ -96,7 +96,7 @@ is the second line of defence.
 
 ## Deviations
 
-None yet.
+- Step 2: `cargo update rmcp-macros --precise 3.9.0` had to run twice. The first run only moves `rmcp` in the lock file.
 
 ## Evidence
 
@@ -106,6 +106,10 @@ None yet.
 - 1: `cargo test --test old_data --test first_open` → 6 passed
 - O1: `cargo test --lib -- the_bundled_sqlite` → passed
 - O2: `cargo test --test old_data` → 5 passed
+- 2: `cargo test --test mcp_flow` → 3 passed
+- 2: `nix run --inputs-from . nixpkgs#cargo-audit -- audit` → exit 0, no vulnerability
+- O4: `nix run --inputs-from . nixpkgs#cargo-audit -- audit` → exit 0, no vulnerability
+- O5: `cargo test --test mcp_flow` → 3 passed
 
 ## Review triage
 
