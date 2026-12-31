@@ -2294,6 +2294,11 @@ Run the same things locally with `nix develop -c cargo test --workspace`,
 Requiring these checks on `main` is a follow-up once CI has been green for
 two weeks.
 
+`.github/workflows/audit.yml` runs `cargo audit` on `Cargo.lock` every Monday,
+and on demand from the Actions tab. A red run means a dependency has a known
+vulnerability: the log names it and the version that fixes it. It never runs on
+a pull request.
+
 ## License and history
 
 MIT (see `LICENSE`).
