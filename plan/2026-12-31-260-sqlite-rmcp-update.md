@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 260
 spec: spec/2026-12-31-260-sqlite-rmcp-update.md
 tiers:
