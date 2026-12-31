@@ -85,7 +85,8 @@ watch_alert_sc = "--watch-alert" in sys.argv
 speakers_sc = "--speakers" in sys.argv
 show_prompt_sc = "--show-prompt" in sys.argv
 fallback_toast_sc = "--fallback-toast" in sys.argv
-showcase = "--showcase" in sys.argv   # the invented meeting in the README pictures (tests/showcase.sh)
+showcase_video = "--showcase-video" in sys.argv   # the same meeting at talking speed, for tests/showcase-video.sh
+showcase = "--showcase" in sys.argv or showcase_video   # the invented meeting in the README pictures (tests/showcase.sh)
 call_win_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--call-window=")), "bound:Zoom" if window_states or stopping_arg else "")
 paused_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--autoshots-paused=")), "countdown" if stopping_arg else None)
 for_call = "--for-call" in sys.argv or bool(stopping_arg)
@@ -522,6 +523,8 @@ if showcase:   # invented people and product: these pictures are public
         {**SHOW_ITEM, "id": "i4", "kind": "decision", "text": "Ship to 10% of users first", "t0": 521.0},
         {**SHOW_ITEM, "id": "i5", "kind": "question", "text": "Who watches the error rate over the weekend?", "t0": 640.0},
     ]
+    if showcase_video:
+        SHOW_LATE = DATA["items.list"].pop()   # the open question appears once it is asked
     SHOW_PAST_ITEMS = [
         {**SHOW_ITEM, "id": "p1", "meeting_id": "1", "kind": "action", "text": "Test the update on two older phones", "owner": "Jonas", "t0": 372.0},
         {**SHOW_ITEM, "id": "p2", "meeting_id": "1", "kind": "decision", "text": "Move the release to Thursday", "t0": 834.0},
@@ -812,7 +815,10 @@ class Handler(socketserver.StreamRequestHandler):
             ("system", "Maya", "Who watches the error rate over the weekend?", 640),
             ("system", "Jonas", "I am away on Saturday, so not me.", 652),
         ]:
-            self.say(role, name, text, at, 0)
+            self.say(role, name, text, at, 0.09 if showcase_video else 0)
+        if showcase_video:
+            DATA["items.list"].append(SHOW_LATE)
+            self.send({"event": "items.updated", "meeting": "m2"})
         time.sleep(1)
         self.say("mic", "", "The help page is done, so only the tests and the notes are left.", 731, 0.06)
         time.sleep(0.8)
