@@ -158,6 +158,16 @@ mod tests {
         directory.join("history.db")
     }
 
+    /// RUSTSEC-2026-0459. `cargo audit` cannot see the SQLite inside SQLCipher.
+    #[test]
+    fn the_bundled_sqlite_has_the_wal_fix() {
+        assert!(
+            rusqlite::version_number() >= 3_054_000,
+            "{}",
+            rusqlite::version()
+        );
+    }
+
     #[test]
     fn new_database_encrypts_content_and_reopens() {
         let path = path();

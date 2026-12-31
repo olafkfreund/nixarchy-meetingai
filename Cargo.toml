@@ -29,10 +29,10 @@ pdf-extract = "0.12.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "stream", "multipart"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
-rmcp = { version = "=3.8.0", features = ["server", "transport-io", "macros"] }
+rmcp = { version = "=3.9.0", features = ["server", "transport-io", "macros"] }
 
 # Storage and crypto
-rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
+rusqlite = { version = "0.44.0", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
 aes-gcm = "0.11.1"
 rand = "0.10.3"
 sha2 = "0.11.1"

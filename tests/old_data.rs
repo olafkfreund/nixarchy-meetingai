@@ -102,15 +102,8 @@ fn a_new_database_has_the_same_schema_as_the_old_one() {
 }
 
 #[test]
-fn settings_keep_their_keys_and_values() {
+fn settings_keep_their_keys() {
     let old = Database::open(copy_fixture(&["history.db", "history.db.key"])).unwrap();
-    let loaded = Settings::load(&old).unwrap();
-    assert_eq!(loaded.chat_provider, "fixture-provider");
-    assert_eq!(loaded.speech_language, "de");
-    assert_eq!(loaded.capture_delay_seconds, 7);
-    assert_eq!(loaded.text_scale, 125);
-    assert!(loaded.auto_record_on_call);
-    assert_eq!(loaded.personal_context, "Fixture me");
     // A renamed key would leave the old key behind, unread.
     let fresh = Database::in_memory().unwrap();
     Settings::default().save(&fresh).unwrap();
@@ -137,15 +130,24 @@ fn an_old_plaintext_database_is_encrypted_and_kept() {
             .starts_with(b"SQLite format 3")
     );
     assert!(path.with_extension("db.key").exists());
-    assert_eq!(
-        meetings::list(db.connection(), 10).unwrap()[0].title,
-        "Fixture standup"
-    );
+    drop(db);
+    old_data_reads_back(&Database::open(&path).unwrap());
 }
 
 #[test]
 fn data_written_before_the_rewrite_reads_back() {
-    let db = Database::open(copy_fixture(&["history.db", "history.db.key"])).unwrap();
+    old_data_reads_back(&Database::open(copy_fixture(&["history.db", "history.db.key"])).unwrap());
+}
+
+fn old_data_reads_back(db: &Database) {
+    let loaded = Settings::load(db).unwrap();
+    assert_eq!(loaded.chat_provider, "fixture-provider");
+    assert_eq!(loaded.speech_language, "de");
+    assert_eq!(loaded.capture_delay_seconds, 7);
+    assert_eq!(loaded.text_scale, 125);
+    assert!(loaded.auto_record_on_call);
+    assert_eq!(loaded.personal_context, "Fixture me");
+
     let c = db.connection();
 
     let meeting = &meetings::list(c, 10).unwrap()[0];
