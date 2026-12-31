@@ -127,9 +127,31 @@ Revert the commit. The video stays in the git history.
 
 ## Deviations
 
-None yet.
+- Step 1: `fake-daemon.py` got its own switch, `--showcase-video`, so the README pictures keep their timing.
+- Step 1: behind the app is a terminal with invented release notes, not a calm wallpaper. It gives the small card
+  something to sit on and hides the busy wallpaper.
+- Step 1: the pointer moves to the question field before the question is typed. While recording, the app takes the keyboard
+  only when the pointer is on it.
+- Step 1: the small card is closed before the library opens. Going straight from one to the other stretches the app over the
+  whole screen for about a tenth of a second. This is the app's own behaviour, and is not fixed here.
+- Step 3: `demo.gif` moved down to "During the call", so that two similar pictures do not follow each other at the top.
 
 ## Evidence
+
+- 1: `shellcheck shell/tests/showcase-video.sh shell/tests/showcase-video-guest.sh` → clean
+- 1: `shell/tests/showcase-video.sh` → exit 0, VM removed
+- 1: `shell/tests/showcase-video.sh` in four runs that failed after the VM was made (desktop not started, plugin not known,
+  recorder stopped, wrong number format) → exit code not 0, VM removed each time, nothing written to the output folder
+- 1: `VM_NAME=<existing VM> shell/tests/showcase-video.sh` → "already exists", exit 1, that VM still there
+- 1: `shell/tests/showcase.sh <scratch folder>` → exit 0, five files of the usual size
+- 2: docs/video/showcase.mp4
+- 2: docs/video/poster.png
+- 3: README.md
+- O1: `ffprobe docs/video/showcase.mp4` → one H.264 stream, 1920x1080, no audio, 67.8 seconds, 1.4 MB; all scenes are there
+- O2: list of files the script copied into the VM → the plugin, fake-daemon.py, showcase-video-guest.sh, release-notes.md and
+  the path of the recorder; `hostname` was put there by the VM tool. No shared folder, no agents
+- O2: contact sheet of the frames with a clear change, one of every second of the take before, and the poster, all looked at
+  → invented content only, no notifications
 
 ## Review triage
 

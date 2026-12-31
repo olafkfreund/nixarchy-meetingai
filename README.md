@@ -7,9 +7,9 @@ search later. It runs on your own machine: transcription is local
 (Parakeet), and answers come from the AI subscriptions you already have,
 or from local models.
 
-![A team meeting: Maya asks what is still open, and the answer appears while the call goes on](docs/images/demo.gif)
+[![The app during a team meeting, with the answer to "What should I say?"](docs/video/poster.png)](docs/video/showcase.mp4)
 
-*An invented meeting, played by a test program.*
+*[Watch the video](docs/video/showcase.mp4) (about a minute, no sound). The meeting is invented and played by a test program.*
 
 - **Daemon:** `nixarchy-meetingai`, a Rust user service that records,
   transcribes, talks to the AI providers and keeps an encrypted local database.
@@ -21,7 +21,11 @@ or from local models.
 
 **During the call** it writes down what is said. Press **What should I say?** or type a question, and the answer uses
 what the meeting has covered so far. Up to three follow-up questions come with it. In a [team meeting](#team-meetings) it also
-collects the actions, decisions and open questions as they come up:
+collects the actions, decisions and open questions as they come up.
+
+![A team meeting: Maya asks what is still open, and the answer appears while the call goes on](docs/images/demo.gif)
+
+The actions, decisions and questions of the same meeting:
 
 ![Actions with an owner and a day, a decision and an open question, listed under the transcript](docs/images/items.png)
 
@@ -42,7 +46,8 @@ The names Maya and Jonas in the transcript need a speech engine that tells speak
 default local engine, everyone on the other side of the call is one speaker.
 
 The app in these pictures is real, but the meeting and its answers are invented, so they
-show how it looks and not how good the answers of your AI provider will be. `shell/tests/showcase.sh` makes them again.
+show how it looks and not how good the answers of your AI provider will be. `shell/tests/showcase.sh` makes them again, and
+`shell/tests/showcase-video.sh` films the video again in a virtual machine.
 
 ## Getting started
 
