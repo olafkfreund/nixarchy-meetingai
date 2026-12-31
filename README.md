@@ -2296,8 +2296,8 @@ two weeks.
 
 `.github/workflows/audit.yml` runs `cargo audit` on `Cargo.lock` every Monday,
 and on demand from the Actions tab. A red run means a dependency has a known
-vulnerability: the log names it and the version that fixes it. It never runs on
-a pull request.
+vulnerability, or the scan itself failed: the log says which, and names the
+fixed version when there is one. It never runs on a pull request.
 
 ## License and history
 
