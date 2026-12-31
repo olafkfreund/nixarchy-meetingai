@@ -112,6 +112,12 @@ is the second line of defence.
 - O5: `cargo test --test mcp_flow` → 3 passed
 - 3 red: `probe absent`, the crashed database without its `-wal` file → the new line is missing, in both directions
 - 3: `probe`, new build `1a1272c` (SQLite 3.54.1) against old build `c5c9f42` (SQLite 3.51.3) → cases (a) to (f) passed
+- 3: `probe` (a) → 3.54.1 write ok; 3.51.3 read ok
+- 3: `probe` (b) → 3.54.1 crash, wal 263712 bytes; 3.51.3 without wal: line absent; 3.51.3 with wal: read ok
+- 3: `probe` (c) → 3.51.3 crash, wal 263712 bytes; 3.54.1 without wal: line absent; 3.54.1 with wal: read ok
+- 3: `probe` (d) → 3.54.1 write ok; 3.51.3 read ok
+- 3: `probe` (e) → 3.54.1 write ok; 3.51.3 held it open, read ok
+- 3: `probe` (f) → 3.51.3 write ok; 3.54.1 held it open, read ok
 - O3: `probe`, the same run → cases (a) to (f) passed
 
 ## Review triage
@@ -120,3 +126,6 @@ is the second line of defence.
 - codex r1 F1 [blocker] the backup on p620 is never shown to open => fixed (plan/2026-12-31-260-sqlite-rmcp-update.md)
 - codex r1 F2 [blocker] the test of the plain database can pass although content was lost => fixed (plan/2026-12-31-260-sqlite-rmcp-update.md)
 - codex r1 F3 the crash cases can pass without recovering anything from the `-wal` file => fixed (plan/2026-12-31-260-sqlite-rmcp-update.md)
+- codex-diff r1: 2 findings
+- codex-diff r1 F1 [blocker] the evidence does not show what each rollback case observed => fixed (plan/2026-12-31-260-sqlite-rmcp-update.md)
+- codex-diff r1 F2 the plain database test does not check the saved settings => fixed (tests/old_data.rs)
