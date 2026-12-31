@@ -137,15 +137,16 @@ fn an_old_plaintext_database_is_encrypted_and_kept() {
             .starts_with(b"SQLite format 3")
     );
     assert!(path.with_extension("db.key").exists());
-    assert_eq!(
-        meetings::list(db.connection(), 10).unwrap()[0].title,
-        "Fixture standup"
-    );
+    drop(db);
+    old_data_reads_back(&Database::open(&path).unwrap());
 }
 
 #[test]
 fn data_written_before_the_rewrite_reads_back() {
-    let db = Database::open(copy_fixture(&["history.db", "history.db.key"])).unwrap();
+    old_data_reads_back(&Database::open(copy_fixture(&["history.db", "history.db.key"])).unwrap());
+}
+
+fn old_data_reads_back(db: &Database) {
     let c = db.connection();
 
     let meeting = &meetings::list(c, 10).unwrap()[0];

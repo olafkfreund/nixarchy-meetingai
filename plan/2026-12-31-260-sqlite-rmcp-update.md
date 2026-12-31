@@ -100,7 +100,12 @@ None yet.
 
 ## Evidence
 
-None yet.
+- 1 red: `cargo test --lib -- the_bundled_sqlite` with the old library → failed, SQLite 3.51.3
+- 1: `cargo test --test old_data` with the old library and the stronger checks → 5 passed
+- 1: `cargo test --lib -- db:: series_commands_accept` → 126 passed
+- 1: `cargo test --test old_data --test first_open` → 6 passed
+- O1: `cargo test --lib -- the_bundled_sqlite` → passed
+- O2: `cargo test --test old_data` → 5 passed
 
 ## Review triage
 

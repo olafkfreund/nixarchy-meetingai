@@ -220,7 +220,7 @@ impl Daemon {
                 }
                 items::series_create_for(&tx, &name, Some(&recurrence)).map_err(|e| match &e {
                     db::DbError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
-                        if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                        if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
                     {
                         db::DbError::Storage("That name is taken.")
                     }
